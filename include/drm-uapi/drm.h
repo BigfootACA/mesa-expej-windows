@@ -47,6 +47,8 @@ typedef unsigned int drm_handle_t;
 #include <sys/types.h>
 #if defined(__GNU__)
 #include <sys/ioctl.h>
+#elif defined(_WIN32)
+/* Windows (headless WSI via drm_fourcc.h): only the types are used. */
 #else
 #include <sys/ioccom.h>
 #endif
