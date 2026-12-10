@@ -163,18 +163,49 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_resource *res = pResource->resource;
 
+   /*
+    * A read-only lock of an allocation opened from another process failed
+    * with E_INVALIDARG on every call (1.0.0.36, DWM refreshing LogonUI and
+    * explorer surfaces). Try a few flag sets, log each result, and keep the
+    * first one that works for the rest of this process.
+    */
+   enum { kLockVariants = 4 };
+   static volatile LONG s_lockVariant = -1;   /* -1 = not found yet */
+   static const char *const kLockNames[kLockVariants] = {
+      "ReadOnly", "none", "ReadOnly|IgnoreSync", "LockEntire" };
    D3DDDICB_LOCK lockCb;
-   memset(&lockCb, 0, sizeof(lockCb));
-   lockCb.hAllocation = pResource->hAllocation;
-   lockCb.Flags.ReadOnly = 1;
-   HRESULT lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
-   if (FAILED(lockHr) || !lockCb.pData) {
-      if (InterlockedIncrement(&s_diagSkip) <= 16) {
-         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc LOCK FAILED hr=0x%08lx pData=%p alloc=0x%llx %ux%u opened=%u\n",
-                     GetCurrentProcessId(), (unsigned long)lockHr, lockCb.pData,
+   HRESULT lockHr = E_FAIL;
+   const LONG known = s_lockVariant;
+   for (int v = (known >= 0 ? known : 0); v < kLockVariants; ++v) {
+      memset(&lockCb, 0, sizeof(lockCb));
+      lockCb.hAllocation = pResource->hAllocation;
+      switch (v) {
+      case 0: lockCb.Flags.ReadOnly = 1; break;
+      case 1: break;
+      case 2: lockCb.Flags.ReadOnly = 1; lockCb.Flags.IgnoreSync = 1; break;
+      case 3: lockCb.Flags.LockEntire = 1; break;
+      }
+      lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
+      if (SUCCEEDED(lockHr) && lockCb.pData) {
+         if (known < 0) {
+            s_lockVariant = v;
+            DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc lock with %s works (alloc=0x%llx opened=%u)\n",
+                        GetCurrentProcessId(), kLockNames[v],
+                        (unsigned long long)pResource->hAllocation, pResource->wddm_opened ? 1u : 0u);
+         }
+         break;
+      }
+      if (InterlockedIncrement(&s_diagSkip) <= 24) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc lock %s FAILED hr=0x%08lx pData=%p alloc=0x%llx %ux%u opened=%u\n",
+                     GetCurrentProcessId(), kLockNames[v], (unsigned long)lockHr, lockCb.pData,
                      (unsigned long long)pResource->hAllocation, res->width0, res->height0,
                      pResource->wddm_opened ? 1u : 0u);
       }
+      if (known >= 0) {
+         break;   /* the known-good variant failed this time: do not retry others */
+      }
+   }
+   if (FAILED(lockHr) || !lockCb.pData) {
       return;
    }
 
