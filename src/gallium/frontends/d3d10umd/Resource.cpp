@@ -760,6 +760,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_shared = isShared || isPresent;
          pResource->share_token = priv.share_token;
          pResource->wddm_present = isPresent;
+         static volatile LONG s_createLog;
+         if (InterlockedIncrement(&s_createLog) <= 48) {
+            DebugPrintf("SUNXI_UMD[pid=%lu]: CreateAlloc %ux%u dxgi=%u bind=0x%x misc=0x%x usage=%u primary=%u token=0x%llx alloc=0x%x\n",
+                        GetCurrentProcessId(), w, h, (unsigned)pCreateResource->Format,
+                        (unsigned)pCreateResource->BindFlags, (unsigned)pCreateResource->MiscFlags,
+                        (unsigned)pCreateResource->Usage, isPrimary ? 1u : 0u,
+                        (unsigned long long)priv.share_token, (unsigned)allocInfo.hAllocation);
+         }
       } else if (isPrimary) {
          pipe_resource_reference(&pResource->resource, NULL);
          SetError(hDevice, E_OUTOFMEMORY);
