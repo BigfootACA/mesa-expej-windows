@@ -99,7 +99,18 @@ VkResult pvr_wddm_winsys_buffer_create(struct pvr_winsys *ws,
    wbo->base.is_imported = false;
    wbo->handle = handle;
    wbo->mmu_flags = 0u;
-   if (flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED)
+   /* Debug A/B switch: with C:\ProgramData\sunxi\slcbypass present (read
+    * once per process) every BO bypasses the GPU system level cache. */
+   static int slc_bypass_all = -1;
+   if (slc_bypass_all < 0) {
+      slc_bypass_all = GetFileAttributesA("C:\\ProgramData\\sunxi\\slcbypass") !=
+                       INVALID_FILE_ATTRIBUTES;
+      char dbg[96];
+      snprintf(dbg, sizeof(dbg), "SUNXI_VK: SLC bypass for %s BOs\n",
+               slc_bypass_all ? "all (slcbypass)" : "GPU_UNCACHED");
+      pvr_wddm_bo_dbg(dbg);
+   }
+   if ((flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) || slc_bypass_all)
       wbo->mmu_flags |= PVR_MMU_FLAG_SLC_BYPASS;
    if (flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT)
       wbo->mmu_flags |= PVR_MMU_FLAG_PM_PROTECT;
