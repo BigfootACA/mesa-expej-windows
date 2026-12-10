@@ -1093,6 +1093,9 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
 
    assert(!pResource->transfers[SubResource]);
 
+   SunxiDrawLog("Map res=%p buf=%u size=%u bind=0x%x usage=%u ddimap=%u sub=%u\n",
+                (void *)resource, pResource->buffer ? 1u : 0u, resource->width0,
+                resource->bind, (unsigned)resource->usage, (unsigned)DDIMap, SubResource);
    void *map;
    if (pResource->buffer) {
       map = pipe->buffer_map(pipe,
@@ -1489,6 +1492,9 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    }
 
    struct pipe_transfer *transfer;
+   SunxiDrawLog("UpdateSubresourceUP res=%p buf=%u size=%u x=%d w=%d\n",
+                (void *)dst_resource, pDstResource->buffer ? 1u : 0u,
+                dst_resource->width0, box.x, box.width);
    void *map;
    if (pDstResource->buffer) {
       map = pipe->buffer_map(pipe,

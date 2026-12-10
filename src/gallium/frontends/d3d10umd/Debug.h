@@ -36,6 +36,12 @@ void st_debug_parse(void);
 void
 DebugPrintf(const char *format, ...);
 
+bool
+SunxiDrawLogEnabled(void);
+
+void
+SunxiDrawLog(const char *format, ...);
+
 
 void
 CheckHResult(HRESULT hr, const char *function, unsigned line);

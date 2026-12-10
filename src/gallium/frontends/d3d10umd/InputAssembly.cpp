@@ -133,6 +133,10 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
       struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[StartBuffer + i];
       struct pipe_resource *resource = CastPipeResource(phBuffers[i]);
       Resource *res = CastResource(phBuffers[i]);
+      SunxiDrawLog("IaSetVB slot=%u res=%p size=%u stride=%u offset=%u\n",
+                   StartBuffer + i, (void *)resource,
+                   resource ? resource->width0 : 0u,
+                   resource ? pStrides[i] : 0u, resource ? pOffsets[i] : 0u);
       struct pipe_stream_output_target *so_target =
          res ? res->so_target : NULL;
 
@@ -205,6 +209,8 @@ IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice,   // IN
    Device *pDevice = CastDevice(hDevice);
    struct pipe_resource *resource = CastPipeResource(hBuffer);
 
+   SunxiDrawLog("IaSetIB res=%p size=%u fmt=%u offset=%u\n", (void *)resource,
+                resource ? resource->width0 : 0u, (unsigned)Format, Offset);
    if (resource) {
       pDevice->ib_offset = Offset;
 

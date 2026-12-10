@@ -167,6 +167,8 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
    ResolveState(pDevice);
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
+   SunxiDrawLog("Draw mode=%u count=%u start=%u\n", (unsigned)pDevice->primitive,
+                VertexCount, StartVertexLocation);
    util_draw_arrays(pDevice->pipe,
                     pDevice->primitive,
                     StartVertexLocation,
@@ -222,6 +224,10 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
    info.primitive_restart = true;
    info.restart_index = restart_index;
 
+   SunxiDrawLog("Draw%s mode=%u count=%u start=%u bias=%d isize=%u inst=%u/%u\n",
+                info.index_size ? "Indexed" : "", (unsigned)info.mode, draw.count,
+                draw.start, info.index_size ? draw.index_bias : 0,
+                info.index_size, info.start_instance, info.instance_count);
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
 
    if (null_ib) {
@@ -259,6 +265,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
    ResolveState(pDevice);
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
+   SunxiDrawLog("DrawInstanced mode=%u\n", (unsigned)pDevice->primitive);
    util_draw_arrays_instanced(pDevice->pipe,
                               pDevice->primitive,
                               StartVertexLocation,
@@ -325,6 +332,10 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
    info.primitive_restart = true;
    info.restart_index = restart_index;
 
+   SunxiDrawLog("Draw%s mode=%u count=%u start=%u bias=%d isize=%u inst=%u/%u\n",
+                info.index_size ? "Indexed" : "", (unsigned)info.mode, draw.count,
+                draw.start, info.index_size ? draw.index_bias : 0,
+                info.index_size, info.start_instance, info.instance_count);
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
 
    if (null_ib) {

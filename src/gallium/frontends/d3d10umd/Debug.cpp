@@ -2,6 +2,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 
 #if MESA_DEBUG
@@ -78,4 +79,30 @@ AssertFail(const char *expr,
 #else
    DebugBreak();
 #endif
+}
+
+
+/* Per-process draw trace to stderr, enabled with SUNXI_DRAWLOG=1 in the
+ * environment (only set by test programs, never by DWM). */
+bool
+SunxiDrawLogEnabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *v = getenv("SUNXI_DRAWLOG");
+      enabled = v && *v && *v != '0';
+   }
+   return enabled != 0;
+}
+
+void
+SunxiDrawLog(const char *format, ...)
+{
+   if (!SunxiDrawLogEnabled())
+      return;
+   va_list ap;
+   va_start(ap, format);
+   vfprintf(stderr, format, ap);
+   va_end(ap);
+   fflush(stderr);
 }
