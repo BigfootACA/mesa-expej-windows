@@ -146,9 +146,17 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
 void
 SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource)
 {
+   static volatile LONG s_diagSkip;
    if (!pDevice || !pResource || !pDevice->has_wddm_context ||
        !pResource->hAllocation || !pResource->resource || pResource->buffer ||
        !pDevice->KTCallbacks.pfnLockCb || !pDevice->KTCallbacks.pfnUnlockCb) {
+      if (pDevice && pResource && InterlockedIncrement(&s_diagSkip) <= 16) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc SKIPPED wddm=%u alloc=0x%llx res=%p buffer=%u lock=%p unlock=%p\n",
+                     GetCurrentProcessId(), pDevice->has_wddm_context ? 1u : 0u,
+                     (unsigned long long)pResource->hAllocation, (void *)pResource->resource,
+                     pResource->buffer ? 1u : 0u, (void *)pDevice->KTCallbacks.pfnLockCb,
+                     (void *)pDevice->KTCallbacks.pfnUnlockCb);
+      }
       return;
    }
 
@@ -159,7 +167,14 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
    memset(&lockCb, 0, sizeof(lockCb));
    lockCb.hAllocation = pResource->hAllocation;
    lockCb.Flags.ReadOnly = 1;
-   if (FAILED(pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb)) || !lockCb.pData) {
+   HRESULT lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
+   if (FAILED(lockHr) || !lockCb.pData) {
+      if (InterlockedIncrement(&s_diagSkip) <= 16) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc LOCK FAILED hr=0x%08lx pData=%p alloc=0x%llx %ux%u opened=%u\n",
+                     GetCurrentProcessId(), (unsigned long)lockHr, lockCb.pData,
+                     (unsigned long long)pResource->hAllocation, res->width0, res->height0,
+                     pResource->wddm_opened ? 1u : 0u);
+      }
       return;
    }
 
