@@ -79,9 +79,55 @@ update_velems(Device *pDevice)
  * state are incorrect and we need to remap them back to the correct
  * state.
  */
+/* Debug (SUNXI_DRAWLOG): FNV-1a hash of a buffer's whole contents. */
+static uint32_t
+SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res)
+{
+   if (!res || res->target != PIPE_BUFFER)
+      return 0;
+   struct pipe_transfer *xfer = NULL;
+   const uint8_t *p = (const uint8_t *)pipe_buffer_map(pipe, res, PIPE_MAP_READ, &xfer);
+   if (!p)
+      return 0xdeadbeefu;
+   uint32_t h = 2166136261u;
+   for (unsigned i = 0; i < res->width0; ++i)
+      h = (h ^ p[i]) * 16777619u;
+   pipe_buffer_unmap(pipe, xfer);
+   return h;
+}
+
+/* Debug (SUNXI_DRAWLOG): after all earlier work completed, hash every
+ * buffer the next draw reads, to tell non-deterministic inputs apart from
+ * non-deterministic execution. */
+static void
+SunxiLogDrawInputs(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_fence_handle *fence = NULL;
+   pipe->flush(pipe, &fence, 0);
+   if (fence) {
+      pipe->screen->fence_finish(pipe->screen, NULL, fence, OS_TIMEOUT_INFINITE);
+      pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+   }
+   SunxiDrawLog("inputs ib=%08x vb0=%08x vb1=%08x cb0=%08x cb1=%08x",
+                SunxiHashBuffer(pipe, pDevice->index_buffer),
+                SunxiHashBuffer(pipe, pDevice->vertex_buffers[0].is_user_buffer ? NULL : pDevice->vertex_buffers[0].buffer.resource),
+                SunxiHashBuffer(pipe, pDevice->vertex_buffers[1].is_user_buffer ? NULL : pDevice->vertex_buffers[1].buffer.resource),
+                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[0]),
+                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[1]));
+   for (unsigned i = 0; i < 4; ++i) {
+      struct pipe_sampler_view *v = pDevice->sampler_views[MESA_SHADER_VERTEX][i];
+      if (v)
+         SunxiDrawLog(" vsrv%u=%08x", i, SunxiHashBuffer(pipe, v->texture));
+   }
+   SunxiDrawLog("\n");
+}
+
 static void
 ResolveState(Device *pDevice)
 {
+   if (SunxiDrawLogEnabled())
+      SunxiLogDrawInputs(pDevice);
    /* Debug: SUNXI_DRAWFLUSH=1 (test processes only) finishes all earlier GPU
     * work before every draw, so consecutive draws never overlap. */
    static int drawflush = -1;

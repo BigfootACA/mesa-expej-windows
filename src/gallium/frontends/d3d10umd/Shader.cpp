@@ -172,6 +172,8 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
       cb.buffer = CastPipeResource(phBuffers[i]);
       cb.buffer_offset = 0;
       cb.buffer_size = cb.buffer ? cb.buffer->width0 : 0;
+      if (shader_type == MESA_SHADER_VERTEX && StartBuffer + i < 4)
+         pDevice->sunxi_vs_cb[StartBuffer + i] = cb.buffer;
       pipe->set_constant_buffer(pipe,
                                 shader_type,
                                 StartBuffer + i,

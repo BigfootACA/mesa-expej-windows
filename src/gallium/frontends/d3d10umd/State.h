@@ -74,6 +74,7 @@ struct Device
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    unsigned vertex_strides[PIPE_MAX_ATTRIBS];
    struct pipe_resource *index_buffer;
+   struct pipe_resource *sunxi_vs_cb[4];   /* debug: VS constant buffers (not referenced) */
    unsigned restart_index;
    unsigned index_size;
    unsigned ib_offset;
