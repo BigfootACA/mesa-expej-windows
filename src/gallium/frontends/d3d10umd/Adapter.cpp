@@ -47,6 +47,44 @@ d3d10_create_screen(void);
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
 
 static unsigned long numAdapters = 0;
+static SRWLOCK g_screenLock = SRWLOCK_INIT;
+static struct pipe_screen *g_sharedScreen = NULL;
+static unsigned long g_sharedScreenRefs = 0;
+
+static struct pipe_screen *
+AcquireSharedScreen(void)
+{
+   AcquireSRWLockExclusive(&g_screenLock);
+   if (!g_sharedScreen) {
+      g_sharedScreen = d3d10_create_screen();
+   }
+   if (g_sharedScreen) {
+      ++g_sharedScreenRefs;
+   }
+   struct pipe_screen *s = g_sharedScreen;
+   ReleaseSRWLockExclusive(&g_screenLock);
+   return s;
+}
+
+static void
+ReleaseSharedScreen(struct pipe_screen *screen)
+{
+   if (!screen) return;
+   AcquireSRWLockExclusive(&g_screenLock);
+   if (screen == g_sharedScreen && g_sharedScreenRefs > 0) {
+      if (--g_sharedScreenRefs == 0) {
+         struct pipe_screen *toDestroy = g_sharedScreen;
+         g_sharedScreen = NULL;
+         ReleaseSRWLockExclusive(&g_screenLock);
+         toDestroy->destroy(toDestroy);
+         return;
+      }
+      ReleaseSRWLockExclusive(&g_screenLock);
+      return;
+   }
+   ReleaseSRWLockExclusive(&g_screenLock);
+   screen->destroy(screen);
+}
 #if 0
 static unsigned long memdbg_no = 0;
 #endif
@@ -78,7 +116,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
       return E_OUTOFMEMORY;
    }
 
-   pAdaptor->screen = d3d10_create_screen();
+   pAdaptor->screen = AcquireSharedScreen();
    if (!pAdaptor->screen) {
       free(pAdaptor);
       --numAdapters;
@@ -259,8 +297,7 @@ CloseAdapter(D3D10DDI_HADAPTER hAdapter)  // IN
    LOG_ENTRYPOINT();
 
    Adapter *pAdapter = CastAdapter(hAdapter);
-   struct pipe_screen *screen = pAdapter->screen;
-   screen->destroy(screen);
+   ReleaseSharedScreen(pAdapter->screen);
    free(pAdapter);
 
    --numAdapters;

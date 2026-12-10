@@ -28,9 +28,15 @@
 
 
 #include "util/u_debug.h"
+#include <stdio.h>
+#include <signal.h>
+#include "pipe/p_screen.h"
 #include "target-helpers/inline_debug_helper.h"
 #include "llvmpipe/lp_public.h"
 #include "softpipe/sp_public.h"
+#ifdef GALLIUM_ZINK
+#include "zink/zink_public.h"
+#endif
 #include "sw/gdi/gdi_sw_winsys.h"
 
 #include "winddk_compat.h"
@@ -38,6 +44,45 @@
 
 extern struct pipe_screen *
 d3d10_create_screen(void);
+
+static void
+sunxi_sigabrt_handler(int sig)
+{
+   char line[512];
+   char proc[MAX_PATH] = {0};
+   GetModuleFileNameA(NULL, proc, MAX_PATH);
+   snprintf(line, sizeof(line), "SUNXI_UMD[pid=%lu proc=%s]: SIGABRT (%d) backtrace:\n",
+            GetCurrentProcessId(), proc, sig);
+   OutputDebugStringA(line);
+
+   void *frames[16];
+   USHORT n = CaptureStackBackTrace(0, 16, frames, NULL);
+   for (USHORT i = 0; i < n; ++i) {
+      HMODULE mod = NULL;
+      char modName[MAX_PATH] = {0};
+      uintptr_t rva = (uintptr_t)frames[i];
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCSTR)frames[i], &mod) && mod) {
+         GetModuleFileNameA(mod, modName, MAX_PATH);
+         rva = (uintptr_t)frames[i] - (uintptr_t)mod;
+      }
+      snprintf(line, sizeof(line), "  #%02u %s + 0x%llx (%p)\n",
+               (unsigned)i, modName[0] ? modName : "?", (unsigned long long)rva, frames[i]);
+      OutputDebugStringA(line);
+   }
+}
+
+BOOL WINAPI
+DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
+{
+   (void)hinstDLL;
+   (void)lpvReserved;
+   if (fdwReason == DLL_PROCESS_ATTACH) {
+      signal(SIGABRT, sunxi_sigabrt_handler);
+   }
+   return TRUE;
+}
 
 static HDC
 d3d10_gdi_acquire_hdc(void *winsys_drawable_handle) {
@@ -63,6 +108,21 @@ d3d10_create_screen(void)
    struct pipe_screen *screen = NULL;
    struct sw_winsys *winsys;
 
+#ifdef GALLIUM_ZINK
+   driver = debug_get_option("GALLIUM_DRIVER", "zink");
+   if (strcmp(driver, "zink") == 0) {
+      screen = zink_create_screen(NULL, NULL);
+      if (screen) {
+         char msg[256];
+         snprintf(msg, sizeof(msg), "SUNXI_UMD[pid=%lu]: Zink screen ready: %s\n",
+                  GetCurrentProcessId(), screen->get_name ? screen->get_name(screen) : "zink");
+         OutputDebugStringA(msg);
+         return debug_screen_wrap(screen);
+      }
+      OutputDebugStringA("SUNXI_UMD: Zink unavailable, falling back to software\n");
+   }
+#endif
+
    winsys = gdi_create_sw_winsys(d3d10_gdi_acquire_hdc, d3d10_gdi_release_hdc);
    if(!winsys)
       goto no_winsys;
@@ -85,6 +145,7 @@ d3d10_create_screen(void)
 
    if (screen == NULL) {
       screen = softpipe_create_screen( winsys );
+      fprintf(stderr, "G1 D3D10 software screen: %s\n", screen ? screen->get_name(screen) : "(unavailable)");
    }
 
    if (screen == NULL)
