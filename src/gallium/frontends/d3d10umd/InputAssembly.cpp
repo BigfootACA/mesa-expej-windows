@@ -280,6 +280,7 @@ CreateElementLayout(
    memset(pElementLayout, 0, sizeof *pElementLayout);
 
    unsigned num_elements = pCreateElementLayout->NumElements;
+   SunxiDrawLog("CreateElementLayout %p n=%u\n", (void *)pElementLayout, num_elements);
    unsigned max_elements = 0;
    for (unsigned i = 0; i < num_elements; i++) {
       const D3D10DDIARG_INPUT_ELEMENT_DESC* pVertexElement =
@@ -290,6 +291,10 @@ CreateElementLayout(
       ve->src_offset          = pVertexElement->AlignedByteOffset;
       ve->vertex_buffer_index = pVertexElement->InputSlot;
       ve->src_format          = FormatTranslate(pVertexElement->Format, false);
+      SunxiDrawLog("Element reg=%u slot=%u off=%u dxgi=%u class=%u step=%u\n",
+                   pVertexElement->InputRegister, pVertexElement->InputSlot,
+                   pVertexElement->AlignedByteOffset, (unsigned)pVertexElement->Format,
+                   (unsigned)pVertexElement->InputSlotClass, pVertexElement->InstanceDataStepRate);
 
       switch (pVertexElement->InputSlotClass) {
       case D3D10_DDI_INPUT_PER_VERTEX_DATA:
@@ -360,6 +365,7 @@ IaSetInputLayout(D3D10DDI_HDEVICE hDevice,               // IN
 
    Device *pDevice = CastDevice(hDevice);
    pDevice->element_layout = CastElementLayout(hInputLayout);
+   SunxiDrawLog("IaSetInputLayout %p\n", (void *)pDevice->element_layout);
    pDevice->velems_changed = true;
 
 }
