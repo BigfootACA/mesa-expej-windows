@@ -139,6 +139,40 @@ lower_basevertex_instr(nir_builder *b, nir_intrinsic_instr *instr, void *data)
    return true;
 }
 
+/* load_vertex_id_zero_base (TGSI VERTEXID_NOBASE, e.g. D3D SV_VertexID from
+ * d3d10umd) has no SPIR-V builtin: VertexIndex - BaseVertex is the same value
+ * (the index for indexed draws, the vertex number for non-indexed draws).
+ * Without this nir_to_spirv dropped the instruction and the shader was broken.
+ */
+static bool
+lower_vertex_id_zero_base_instr(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+{
+   if (instr->intrinsic != nir_intrinsic_load_vertex_id_zero_base)
+      return false;
+
+   b->cursor = nir_before_instr(&instr->instr);
+   nir_def *id = nir_isub(b, nir_load_vertex_id(b), nir_load_first_vertex(b));
+   nir_def_replace(&instr->def, id);
+   return true;
+}
+
+static bool
+lower_vertex_id_zero_base(nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_VERTEX ||
+       !BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE))
+      return false;
+
+   bool progress = nir_shader_intrinsics_pass(shader, lower_vertex_id_zero_base_instr,
+                                              nir_metadata_control_flow, NULL);
+   if (progress) {
+      BITSET_CLEAR(shader->info.system_values_read, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE);
+      BITSET_SET(shader->info.system_values_read, SYSTEM_VALUE_VERTEX_ID);
+      BITSET_SET(shader->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX);
+   }
+   return progress;
+}
+
 static bool
 lower_basevertex(nir_shader *shader)
 {
@@ -5682,6 +5716,7 @@ zink_shader_init(struct zink_screen *screen, struct zink_shader *zs)
    if (!mesa_shader_stage_is_compute(nir->info.stage) && nir->info.separate_shader)
       NIR_PASS(_, nir, fixup_io_locations);
 
+   NIR_PASS(_, nir, lower_vertex_id_zero_base);
    NIR_PASS(_, nir, lower_basevertex);
    NIR_PASS(_, nir, lower_baseinstance);
    NIR_PASS(_, nir, split_bitfields);
