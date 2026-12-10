@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -863,6 +866,35 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
    sub.ext_job_ref = submit_info->job_num;
    sub.cmd_bytes = (uint32_t)sizeof(geom_cmd);
    sub.wait_fence = (wait_geom > wait_frag) ? wait_geom : wait_frag;
+
+   /* The KMD makes a job wait on one fence only, and fences of different
+    * firmware queues (transfer / geometry / fragment) complete out of order:
+    * waiting on the larger of two fences on the GPU does not cover the
+    * smaller one. When both are pending, wait on the CPU until everything up
+    * to the larger one has completed (the KMD counts completion contiguously)
+    * and submit without a GPU wait. SUNXI_WAITFIX=0 restores the old
+    * behaviour for A/B tests. */
+   if (wait_geom && wait_frag && wait_geom != wait_frag) {
+      static int waitfix = -1;
+      if (waitfix < 0) {
+         const char *v = getenv("SUNXI_WAITFIX");
+         waitfix = !(v && v[0] == '0');
+      }
+      if (getenv("SUNXI_DRAWLOG")) {
+         fprintf(stderr, "pvr-wddm: render job %u waits geom=%" PRIu64 " frag=%" PRIu64 " fix=%d\n",
+                 submit_info->job_num, wait_geom, wait_frag, waitfix);
+      }
+      if (waitfix) {
+         uint64_t completed = 0ULL;
+         int32_t st = SunxiWddmFenceWait(wddm_ws->adapter, sub.wait_fence, 5000u, &completed);
+         if (st != 0) {
+            mesa_loge("pvr-wddm: render dependency wait fence=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x -> DEVICE_LOST",
+                      sub.wait_fence, completed, (uint32_t)st);
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+         }
+         sub.wait_fence = 0ULL;
+      }
+   }
 
    const void *frag_ptr = NULL;
    if (submit_info->has_fragment_job) {
