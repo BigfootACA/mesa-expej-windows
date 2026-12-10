@@ -90,4 +90,9 @@ void APIENTRY ResourceUpdateSubResourceUP(
    UINT DstSubResource, __in_opt const D3D10_DDI_BOX *pDstBox,
    __in const void *pSysMemUP, UINT RowPitch, UINT DepthPitch);
 
+struct Device;
+struct Resource;
+void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource);
+void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
+
 #endif   /* RESOURCE_H */

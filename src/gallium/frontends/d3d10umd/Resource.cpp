@@ -35,12 +35,125 @@
 #include "Format.h"
 #include "State.h"
 #include "Query.h"
+#include "sunxi_wddm_alloc_priv.h"
 
 #include "Debug.h"
 
 #include "util/u_math.h"
 #include "util/u_rect.h"
 #include "util/u_surface.h"
+#include "util/format/u_format.h"
+
+static D3DDDIFORMAT
+sunxi_dxgi_to_d3dddi_format(DXGI_FORMAT fmt)
+{
+   switch (fmt) {
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+      return D3DDDIFMT_A8R8G8B8;
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+      return D3DDDIFMT_X8R8G8B8;
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      return D3DDDIFMT_A8B8G8R8;
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+      return D3DDDIFMT_A2B10G10R10;
+   default:
+      return D3DDDIFMT_A8R8G8B8;
+   }
+}
+
+void
+SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice || !pResource || !pDevice->has_wddm_context ||
+       !pResource->hAllocation || !pResource->resource || pResource->buffer ||
+       !pDevice->KTCallbacks.pfnLockCb || !pDevice->KTCallbacks.pfnUnlockCb) {
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *res = pResource->resource;
+
+   D3DDDICB_LOCK lockCb;
+   memset(&lockCb, 0, sizeof(lockCb));
+   lockCb.hAllocation = pResource->hAllocation;
+   lockCb.Flags.WriteOnly = 1;
+   if (FAILED(pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb)) || !lockCb.pData) {
+      return;
+   }
+
+   struct pipe_box box;
+   box.x = 0;
+   box.y = 0;
+   box.z = 0;
+   box.width = res->width0;
+   box.height = res->height0;
+   box.depth = 1;
+
+   struct pipe_transfer *transfer = NULL;
+   void *srcMap = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (srcMap && transfer) {
+      util_copy_rect((uint8_t *)lockCb.pData,
+                     res->format,
+                     pResource->wddm_pitch,
+                     0, 0, box.width, box.height,
+                     (const uint8_t *)srcMap,
+                     transfer->stride,
+                     0, 0);
+      pipe_texture_unmap(pipe, transfer);
+   }
+
+   D3DDDICB_UNLOCK unlockCb;
+   memset(&unlockCb, 0, sizeof(unlockCb));
+   unlockCb.NumAllocations = 1;
+   unlockCb.phAllocations = &pResource->hAllocation;
+   pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+}
+
+void
+SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice || !pResource || !pDevice->has_wddm_context ||
+       !pResource->hAllocation || !pResource->resource || pResource->buffer ||
+       !pDevice->KTCallbacks.pfnLockCb || !pDevice->KTCallbacks.pfnUnlockCb) {
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *res = pResource->resource;
+
+   D3DDDICB_LOCK lockCb;
+   memset(&lockCb, 0, sizeof(lockCb));
+   lockCb.hAllocation = pResource->hAllocation;
+   lockCb.Flags.ReadOnly = 1;
+   if (FAILED(pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb)) || !lockCb.pData) {
+      return;
+   }
+
+   struct pipe_box box;
+   box.x = 0;
+   box.y = 0;
+   box.z = 0;
+   box.width = res->width0;
+   box.height = res->height0;
+   box.depth = 1;
+
+   pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box,
+                         lockCb.pData, pResource->wddm_pitch,
+                         pResource->wddm_pitch * box.height);
+
+   D3DDDICB_UNLOCK unlockCb;
+   memset(&unlockCb, 0, sizeof(unlockCb));
+   unlockCb.NumAllocations = 1;
+   unlockCb.phAllocations = &pResource->hAllocation;
+   pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+}
 
 
 /*
@@ -266,6 +379,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pResource->Format = pCreateResource->Format;
    pResource->MipLevels = pCreateResource->MipLevels;
+   pResource->hRTResource = hRTResource;
 
    struct pipe_resource templat;
 
@@ -308,10 +422,71 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pResource->resource = screen->resource_create(screen, &templat);
-   if (!pResource) {
+   if (!pResource->resource) {
       DebugPrintf("%s: failed to create resource\n", __func__);
       SetError(hDevice, E_OUTOFMEMORY);
       return;
+   }
+
+   Device *pDevice = CastDevice(hDevice);
+   const bool isPrimary = (pCreateResource->pPrimaryDesc != NULL);
+   const bool isShared = ((pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0);
+   const bool isPresent = ((pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) != 0);
+   if (pDevice->has_wddm_context && pDevice->KTCallbacks.pfnAllocateCb &&
+       !pResource->buffer && (isPrimary || isShared || isPresent)) {
+      const uint32_t bpp = MAX2(util_format_get_blocksize(templat.format), 4u);
+      const uint32_t w = templat.width0 ? templat.width0 : 1u;
+      const uint32_t h = templat.height0 ? templat.height0 : 1u;
+      const uint32_t pitch = (w * bpp + 63u) & ~63u;
+      const uint64_t sz = ((uint64_t)pitch * h + 4095ull) & ~4095ull;
+
+      SUNXI_WDDM_ALLOC_PRIV priv;
+      memset(&priv, 0, sizeof(priv));
+      priv.magic = SUNXI_WDDM_ALLOC_MAGIC;
+      priv.flags = (isPrimary ? SUNXI_WDDM_ALLOC_PRIMARY : 0u) |
+                   (isShared ? SUNXI_WDDM_ALLOC_SHARED : 0u) |
+                   (isPresent ? SUNXI_WDDM_ALLOC_PRESENTABLE : 0u);
+      priv.width = w;
+      priv.height = h;
+      priv.pitch = pitch;
+      priv.dxgi_format = (uint32_t)pCreateResource->Format;
+      priv.d3dddi_format = (uint32_t)sunxi_dxgi_to_d3dddi_format(pCreateResource->Format);
+      priv.mip_levels = pCreateResource->MipLevels;
+      priv.array_size = pCreateResource->ArraySize;
+      priv.bind_flags = pCreateResource->BindFlags;
+      priv.usage = pCreateResource->Usage;
+      priv.vidpn_source_id = isPrimary ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0u;
+      priv.size_bytes = sz;
+
+      D3DDDI_ALLOCATIONINFO allocInfo;
+      memset(&allocInfo, 0, sizeof(allocInfo));
+      allocInfo.pPrivateDriverData = &priv;
+      allocInfo.PrivateDriverDataSize = sizeof(priv);
+      if (isPrimary) {
+         allocInfo.Flags.Primary = 1;
+         allocInfo.VidPnSourceId = pCreateResource->pPrimaryDesc->VidPnSourceId;
+      }
+
+      D3DDDICB_ALLOCATE allocCb;
+      memset(&allocCb, 0, sizeof(allocCb));
+      allocCb.hResource = hRTResource.handle;
+      allocCb.NumAllocations = 1;
+      allocCb.pAllocationInfo = &allocInfo;
+
+      HRESULT hr = pDevice->KTCallbacks.pfnAllocateCb(pDevice->hDevice, &allocCb);
+      if (SUCCEEDED(hr) && allocInfo.hAllocation != 0) {
+         pResource->hKMResource = allocCb.hKMResource;
+         pResource->hAllocation = allocInfo.hAllocation;
+         pResource->wddm_pitch = pitch;
+         pResource->wddm_width = w;
+         pResource->wddm_height = h;
+         pResource->wddm_primary = isPrimary;
+         pResource->wddm_shared = isShared || isPresent;
+      } else if (isPrimary) {
+         pipe_resource_reference(&pResource->resource, NULL);
+         SetError(hDevice, E_OUTOFMEMORY);
+         return;
+      }
    }
 
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
@@ -378,6 +553,9 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          }
       }
    }
+   if (pResource->hAllocation && pCreateResource->pInitialDataUP) {
+      SunxiWddmSyncResourceToAlloc(pDevice, pResource);
+   }
 }
 
 
@@ -418,8 +596,75 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
              D3D10DDI_HRESOURCE hResource,                        // IN
              D3D10DDI_HRTRESOURCE hRTResource)                    // IN
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
-   SetError(hDevice, E_OUTOFMEMORY);
+   LOG_ENTRYPOINT();
+
+   Device *pDevice = CastDevice(hDevice);
+   Resource *pResource = CastResource(hResource);
+   memset(pResource, 0, sizeof *pResource);
+   pResource->hRTResource = hRTResource;
+
+   if (!pOpenResource || pOpenResource->NumAllocations == 0 ||
+       !pOpenResource->pOpenAllocationInfo ||
+       !pOpenResource->pOpenAllocationInfo[0].pPrivateDriverData ||
+       pOpenResource->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(SUNXI_WDDM_ALLOC_PRIV)) {
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+
+   const D3DDDI_OPENALLOCATIONINFO *info = &pOpenResource->pOpenAllocationInfo[0];
+   const SUNXI_WDDM_ALLOC_PRIV *priv = (const SUNXI_WDDM_ALLOC_PRIV *)info->pPrivateDriverData;
+   if (priv->magic != SUNXI_WDDM_ALLOC_MAGIC || priv->width == 0 || priv->height == 0) {
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_screen *screen = pipe->screen;
+
+   DXGI_FORMAT dxgiFmt = (DXGI_FORMAT)priv->dxgi_format;
+   if (dxgiFmt == DXGI_FORMAT_UNKNOWN) {
+      dxgiFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+   }
+
+   struct pipe_resource templat;
+   memset(&templat, 0, sizeof(templat));
+   templat.target = PIPE_TEXTURE_2D;
+   templat.format = FormatTranslate(dxgiFmt, false);
+   if (templat.format == PIPE_FORMAT_NONE) {
+      templat.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   }
+   templat.width0 = priv->width;
+   templat.height0 = priv->height;
+   templat.depth0 = 1;
+   templat.array_size = MAX2(priv->array_size, 1u);
+   templat.last_level = priv->mip_levels > 0 ? priv->mip_levels - 1u : 0u;
+   templat.nr_samples = 1;
+   templat.nr_storage_samples = 1;
+   templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+   templat.usage = PIPE_USAGE_DEFAULT;
+
+   pResource->Format = dxgiFmt;
+   pResource->MipLevels = MAX2(priv->mip_levels, 1u);
+   pResource->NumSubResources = pResource->MipLevels * templat.array_size;
+   pResource->buffer = false;
+   pResource->resource = screen->resource_create(screen, &templat);
+   if (!pResource->resource) {
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+
+   pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
+                                                          sizeof *pResource->transfers);
+   pResource->hKMResource = pOpenResource->hKMResource.handle;
+   pResource->hAllocation = info->hAllocation;
+   pResource->wddm_pitch = priv->pitch ? priv->pitch : ((priv->width * 4u + 63u) & ~63u);
+   pResource->wddm_width = priv->width;
+   pResource->wddm_height = priv->height;
+   pResource->wddm_primary = (priv->flags & SUNXI_WDDM_ALLOC_PRIMARY) != 0;
+   pResource->wddm_shared = true;
+   pResource->wddm_opened = true;
+
+   SunxiWddmSyncResourceFromAlloc(pDevice, pResource);
 }
 
 
@@ -463,6 +708,22 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
    free(pResource->transfers);
 
    pipe_resource_reference(&pResource->resource, NULL);
+
+   Device *pDevice = CastDevice(hDevice);
+   if (pDevice->has_wddm_context && pResource->hAllocation &&
+       pDevice->KTCallbacks.pfnDeallocateCb) {
+      D3DDDICB_DEALLOCATE deallocCb;
+      memset(&deallocCb, 0, sizeof(deallocCb));
+      if (pResource->hRTResource.handle) {
+         deallocCb.hResource = pResource->hRTResource.handle;
+      } else {
+         deallocCb.NumAllocations = 1;
+         deallocCb.HandleList = &pResource->hAllocation;
+      }
+      pDevice->KTCallbacks.pfnDeallocateCb(pDevice->hDevice, &deallocCb);
+      pResource->hAllocation = 0;
+      pResource->hKMResource = 0;
+   }
 }
 
 
@@ -667,6 +928,9 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
+   if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
+      SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
+   }
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
    bool compatible;
@@ -741,6 +1005,9 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
+   if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
+      SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
+   }
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
 

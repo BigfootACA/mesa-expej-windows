@@ -48,6 +48,8 @@
 #include "util/u_framebuffer.h"
 
 
+static SRWLOCK g_ctxCreateLock = SRWLOCK_INIT;
+
 static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
 static void APIENTRY RelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
                                 __in struct D3D10DDI_DEVICEFUNCS *pDeviceFunctions);
@@ -130,13 +132,44 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    Device *pDevice = CastDevice(pCreateData->hDrvDevice);
    memset(pDevice, 0, sizeof *pDevice);
 
-   struct pipe_screen *screen = pAdapter->screen;
+   struct pipe_screen *screen = pAdapter ? pAdapter->screen : NULL;
+   if (!screen || !screen->context_create) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: screen=%p\n",
+                  GetCurrentProcessId(), screen);
+      return E_OUTOFMEMORY;
+   }
+
+   AcquireSRWLockExclusive(&g_ctxCreateLock);
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   ReleaseSRWLockExclusive(&g_ctxCreateLock);
+   if (!pipe) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: context_create returned NULL (screen=%s)\n",
+                  GetCurrentProcessId(), screen->get_name ? screen->get_name(screen) : "(null)");
+      return E_OUTOFMEMORY;
+   }
+
    pDevice->pipe = pipe;
    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
+   if (!pDevice->cso) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: cso_create_context returned NULL\n",
+                  GetCurrentProcessId());
+      pipe->destroy(pipe);
+      pDevice->pipe = NULL;
+      return E_OUTOFMEMORY;
+   }
 
    pDevice->empty_vs = CreateEmptyShader(pDevice, MESA_SHADER_VERTEX);
    pDevice->empty_fs = CreateEmptyShader(pDevice, MESA_SHADER_FRAGMENT);
+   if (!pDevice->empty_vs || !pDevice->empty_fs) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: empty_vs=%p empty_fs=%p\n",
+                  GetCurrentProcessId(), pDevice->empty_vs, pDevice->empty_fs);
+      if (pDevice->empty_fs) DeleteEmptyShader(pDevice, MESA_SHADER_FRAGMENT, pDevice->empty_fs);
+      if (pDevice->empty_vs) DeleteEmptyShader(pDevice, MESA_SHADER_VERTEX, pDevice->empty_vs);
+      cso_destroy_context(pDevice->cso);
+      pipe->destroy(pipe);
+      memset(pDevice, 0, sizeof *pDevice);
+      return E_OUTOFMEMORY;
+   }
 
    pipe->bind_vs_state(pipe, pDevice->empty_vs);
    pipe->bind_fs_state(pipe, pDevice->empty_fs);
@@ -149,6 +182,20 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
    pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
    pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
+
+   pDevice->hContext = NULL;
+   pDevice->has_wddm_context = false;
+   if (pDevice->KTCallbacks.pfnCreateContextCb) {
+      D3DDDICB_CREATECONTEXT ctxCb;
+      memset(&ctxCb, 0, sizeof(ctxCb));
+      ctxCb.NodeOrdinal = 0;
+      ctxCb.EngineAffinity = 1;
+      if (SUCCEEDED(pDevice->KTCallbacks.pfnCreateContextCb(pDevice->hDevice, &ctxCb)) &&
+          ctxCb.hContext != NULL) {
+         pDevice->hContext = ctxCb.hContext;
+         pDevice->has_wddm_context = true;
+      }
+   }
 
    pDevice->draw_so_target = NULL;
 
@@ -293,13 +340,24 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       _RotateResourceIdentities;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnBlt =
       _Blt;
+   if (pCreateData->Interface == D3D10_0_7_DDI_INTERFACE_VERSION ||
+       pCreateData->Interface == D3D10_1_7_DDI_INTERFACE_VERSION) {
+      pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource =
+         _ResolveSharedResource;
+   }
 
-   if (0) {
+   static LONG s_devLog = 0;
+   if (InterlockedIncrement(&s_devLog) <= 16) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice iface=0x%08x ver=0x%08x wddm=%d screen=%s\n",
+                  GetCurrentProcessId(), pCreateData->Interface, pCreateData->Version,
+                  pDevice->has_wddm_context ? 1 : 0,
+                  screen && screen->get_name ? screen->get_name(screen) : "(null)");
+   }
+
+   if (pDevice->has_wddm_context) {
       return S_OK;
    } else {
-      // Tell DXGI to not use the shared resource presentation path when
-      // communicating with DWM:
-      // http://msdn.microsoft.com/en-us/library/windows/hardware/ff569887(v=vs.85).aspx
+      // Software-mode fallback (D3D_DRIVER_TYPE_SOFTWARE) without WDDM KMD
       return DXGI_STATUS_NO_REDIRECTION;
    }
 }
@@ -323,6 +381,9 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   if (!pDevice || !pDevice->pipe) {
+      return;
+   }
    struct pipe_context *pipe = pDevice->pipe;
 
    pipe->flush(pipe, NULL, 0);
@@ -361,6 +422,16 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
                            PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
 
    pipe->destroy(pipe);
+
+   if (pDevice->has_wddm_context && pDevice->hContext &&
+       pDevice->KTCallbacks.pfnDestroyContextCb) {
+      D3DDDICB_DESTROYCONTEXT dctx;
+      memset(&dctx, 0, sizeof(dctx));
+      dctx.hContext = pDevice->hContext;
+      pDevice->KTCallbacks.pfnDestroyContextCb(pDevice->hDevice, &dctx);
+      pDevice->hContext = NULL;
+      pDevice->has_wddm_context = false;
+   }
 }
 
 
@@ -426,9 +497,22 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
 {
    LOG_ENTRYPOINT();
 
-   struct pipe_context *pipe = CastPipeContext(hDevice);
+   Device *pDevice = CastDevice(hDevice);
+   if (!pDevice || !pDevice->pipe) {
+      return;
+   }
+   struct pipe_context *pipe = pDevice->pipe;
 
    pipe->flush(pipe, NULL, 0);
+
+   if (pDevice->has_wddm_context) {
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+         Resource *rt = pDevice->rt_resources[i];
+         if (rt && rt->hAllocation && (rt->wddm_shared || rt->wddm_primary)) {
+            SunxiWddmSyncResourceToAlloc(pDevice, rt);
+         }
+      }
+   }
 }
 
 

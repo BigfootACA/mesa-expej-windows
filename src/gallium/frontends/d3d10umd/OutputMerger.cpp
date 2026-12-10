@@ -32,6 +32,7 @@
 
 
 #include "OutputMerger.h"
+#include "Resource.h"
 #include "State.h"
 
 #include "Debug.h"
@@ -130,6 +131,7 @@ CreateRenderTargetView(
    }
 
    pRTView->surface = desc;
+   pRTView->owner_resource = CastResource(pCreateRenderTargetView->hDrvResource);
 }
 
 
@@ -477,12 +479,10 @@ translateBlend(Device *pDevice,
       switch (blend) {
       case D3D10_DDI_BLEND_SRC1_COLOR:
       case D3D10_DDI_BLEND_SRC1_ALPHA:
-         LOG_UNSUPPORTED(true);
-         return D3D10_DDI_BLEND_ZERO;
+         return PIPE_BLENDFACTOR_ZERO;
       case D3D10_DDI_BLEND_INV_SRC1_COLOR:
       case D3D10_DDI_BLEND_INV_SRC1_ALPHA:
-         LOG_UNSUPPORTED(true);
-         return D3D10_DDI_BLEND_ONE;
+         return PIPE_BLENDFACTOR_ONE;
       default:
          break;
       }
@@ -748,9 +748,21 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
 
    struct pipe_context *pipe = pDevice->pipe;
 
+   if (pDevice->has_wddm_context) {
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+         Resource *oldRt = pDevice->rt_resources[i];
+         if (oldRt && oldRt->hAllocation && oldRt->wddm_shared) {
+            pipe->flush(pipe, NULL, 0);
+            SunxiWddmSyncResourceToAlloc(pDevice, oldRt);
+         }
+      }
+   }
+
    pDevice->fb.nr_cbufs = 0;
    for (unsigned i = 0; i < RTargets; ++i) {
-      struct pipe_surface *psurf = CastPipeRenderTargetView(phRenderTargetView[i]);
+      RenderTargetView *rtv = CastRenderTargetView(phRenderTargetView[i]);
+      struct pipe_surface *psurf = rtv ? &rtv->surface : NULL;
+      pDevice->rt_resources[i] = rtv ? rtv->owner_resource : NULL;
       pipe_resource_reference(&pDevice->fb.cbufs[i].texture,
                               psurf && psurf->texture ? psurf->texture : NULL);
       if (psurf && psurf->texture) {
@@ -760,6 +772,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
    }
 
    for (unsigned i = RTargets; i < PIPE_MAX_COLOR_BUFS; ++i) {
+      pDevice->rt_resources[i] = NULL;
       pipe_resource_reference(&pDevice->fb.cbufs[i].texture, NULL);
    }
 

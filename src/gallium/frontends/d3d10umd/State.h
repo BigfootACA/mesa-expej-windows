@@ -36,7 +36,7 @@
 #include "cso_cache/cso_context.h"
 
 #define SUPPORT_MSAA 0
-#define SUPPORT_D3D10_1 0
+#define SUPPORT_D3D10_1 1
 #define SUPPORT_D3D11 0
 
 
@@ -95,6 +95,8 @@ struct Device
 
    HANDLE hDevice;
    HANDLE hContext;
+   bool has_wddm_context;
+   struct Resource *rt_resources[PIPE_MAX_COLOR_BUFS];
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -161,6 +163,17 @@ struct Resource
    struct pipe_resource *resource;
    struct pipe_transfer **transfers;
    struct pipe_stream_output_target *so_target;
+
+   /* WDDM kernel allocation backing (when running as hardware UMD) */
+   D3D10DDI_HRTRESOURCE hRTResource;
+   D3DKMT_HANDLE hKMResource;
+   D3DKMT_HANDLE hAllocation;
+   UINT wddm_pitch;
+   UINT wddm_width;
+   UINT wddm_height;
+   bool wddm_primary;
+   bool wddm_shared;
+   bool wddm_opened;
 };
 
 
@@ -209,6 +222,7 @@ struct RenderTargetView
 {
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
+   Resource *owner_resource;
 };
 
 
@@ -363,6 +377,7 @@ CastPipeSamplerState(D3D10DDI_HSAMPLER hSampler)
 struct ShaderResourceView
 {
    struct pipe_sampler_view *handle;
+   Resource *owner_resource;
 };
 
 

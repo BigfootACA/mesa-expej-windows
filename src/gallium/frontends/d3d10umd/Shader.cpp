@@ -33,6 +33,7 @@
 
 #include "Shader.h"
 #include "ShaderParse.h"
+#include "Resource.h"
 #include "State.h"
 #include "Query.h"
 
@@ -233,8 +234,12 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
 
    struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];
    for (UINT i = 0; i < NumViews; i++) {
-      struct pipe_sampler_view *sampler_view =
-            CastPipeShaderResourceView(phShaderResourceViews[i]);
+      ShaderResourceView *srv = CastShaderResourceView(phShaderResourceViews[i]);
+      struct pipe_sampler_view *sampler_view = srv ? srv->handle : NULL;
+      if (srv && srv->owner_resource && pDevice->has_wddm_context &&
+          srv->owner_resource->wddm_opened && srv->owner_resource->hAllocation) {
+         SunxiWddmSyncResourceFromAlloc(pDevice, srv->owner_resource);
+      }
       if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
          sampler_views[Offset + i] = sampler_view;
       } else {
@@ -1201,6 +1206,7 @@ CreateShaderResourceView(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
+   pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
 
@@ -1281,6 +1287,7 @@ CreateShaderResourceView1(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
+   pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
 

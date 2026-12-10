@@ -34,6 +34,7 @@
 
 #include "DxgiFns.h"
 #include "Format.h"
+#include "Resource.h"
 #include "State.h"
 
 #include "Debug.h"
@@ -60,9 +61,49 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
+   Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
 
    device->pipe->flush(device->pipe, NULL, 0);
-   device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe, 
+
+   if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
+       device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
+      SunxiWddmSyncResourceToAlloc(device, pSrcResource);
+      if (pDstResource && pDstResource->resource && pSrcResource->resource) {
+         struct pipe_box box;
+         box.x = 0;
+         box.y = 0;
+         box.z = 0;
+         box.width = MIN2(pSrcResource->resource->width0, pDstResource->resource->width0);
+         box.height = MIN2(pSrcResource->resource->height0, pDstResource->resource->height0);
+         box.depth = 1;
+         device->pipe->resource_copy_region(device->pipe,
+                                            pDstResource->resource, 0,
+                                            0, 0, 0,
+                                            pSrcResource->resource, 0,
+                                            &box);
+         device->pipe->flush(device->pipe, NULL, 0);
+         if (pDstResource->hAllocation) {
+            SunxiWddmSyncResourceToAlloc(device, pDstResource);
+         }
+      }
+
+      DXGIDDICB_PRESENT presentCb;
+      memset(&presentCb, 0, sizeof(presentCb));
+      presentCb.hSrcAllocation = pSrcResource->hAllocation;
+      presentCb.hDstAllocation = pDstResource ? pDstResource->hAllocation : 0;
+      presentCb.pDXGIContext = pPresentData->pDXGIContext;
+      presentCb.hContext = device->hContext;
+      HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &presentCb);
+      static LONG s_presentLog = 0;
+      if (FAILED(hr) || InterlockedIncrement(&s_presentLog) <= 8) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: _Present src=0x%x dst=0x%x flags=0x%x hr=0x%08lx\n",
+                     GetCurrentProcessId(), presentCb.hSrcAllocation, presentCb.hDstAllocation,
+                     pPresentData->Flags.Value, (unsigned long)hr);
+      }
+      return hr;
+   }
+
+   device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe,
       pSrcResource->resource, 0, 0, pPresentData->pDXGIContext, 0, NULL);
 
    return S_OK;
@@ -114,7 +155,17 @@ _GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *GetCaps )
 HRESULT APIENTRY
 _SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
+   LOG_ENTRYPOINT();
+
+   struct Device *device = CastDevice(SetDisplayMode->hDevice);
+   Resource *pResource = CastResource(SetDisplayMode->hResource);
+   if (device && device->has_wddm_context && pResource && pResource->hAllocation &&
+       device->KTCallbacks.pfnSetDisplayModeCb) {
+      D3DDDICB_SETDISPLAYMODE sdm;
+      memset(&sdm, 0, sizeof(sdm));
+      sdm.hPrimaryAllocation = pResource->hAllocation;
+      return device->KTCallbacks.pfnSetDisplayModeCb(device->hDevice, &sdm);
+   }
 
    return S_OK;
 }
@@ -258,5 +309,23 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
 {
    LOG_UNSUPPORTED_ENTRYPOINT();
 
+   return S_OK;
+}
+
+
+HRESULT APIENTRY
+_ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pData)
+{
+   LOG_ENTRYPOINT();
+   if (pData && pData->hDevice && pData->hResource) {
+      struct Device *device = CastDevice(pData->hDevice);
+      Resource *pRes = CastResource(pData->hResource);
+      if (device && device->pipe) {
+         device->pipe->flush(device->pipe, NULL, 0);
+         if (device->has_wddm_context && pRes && pRes->hAllocation) {
+            SunxiWddmSyncResourceToAlloc(device, pRes);
+         }
+      }
+   }
    return S_OK;
 }
