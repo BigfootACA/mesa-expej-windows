@@ -13,8 +13,10 @@
 #include "pvr_instance.h"
 
 #include <fcntl.h>
+#ifndef _WIN32
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#endif
 
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -63,6 +65,32 @@ static const struct vk_instance_extension_table pvr_instance_extensions = {
 #endif
 };
 
+#ifdef _WIN32
+static VkResult
+pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
+{
+   struct pvr_instance *const instance =
+      container_of(vk_instance, struct pvr_instance, vk);
+   struct pvr_physical_device *pdevice = vk_zalloc(
+      &vk_instance->alloc,
+      sizeof(*pdevice),
+      8,
+      VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+   if (!pdevice)
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result = pvr_physical_device_init(pdevice, instance, NULL, NULL);
+   if (result != VK_SUCCESS) {
+      vk_free(&vk_instance->alloc, pdevice);
+      if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+         return VK_SUCCESS;
+      return result;
+   }
+
+   list_add(&pdevice->vk.link, &vk_instance->physical_devices.list);
+   return VK_SUCCESS;
+}
+#else
 static VkResult pvr_get_drm_devices(void *const obj,
                                     drmDevicePtr *const devices,
                                     const int max_devices,
@@ -295,10 +323,17 @@ out_free_drm_device_ptrs:
 out:
    return result;
 }
+#endif /* _WIN32 */
 
 static bool
 pvr_get_driver_build_sha(struct pvr_instance *instance)
 {
+#ifdef _WIN32
+   static const char wddm_id[] = "mesa-" PACKAGE_VERSION "-pvr-wddm-sunxi";
+   STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+   _mesa_blake3_compute(wddm_id, sizeof(wddm_id) - 1u, instance->driver_build_sha);
+   return true;
+#else
    const struct build_id_note *note;
    unsigned build_id_len;
 
@@ -318,6 +353,7 @@ pvr_get_driver_build_sha(struct pvr_instance *instance)
    copy_build_id_to_sha1(instance->driver_build_sha, note);
 
    return true;
+#endif
 }
 
 VkResult pvr_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,

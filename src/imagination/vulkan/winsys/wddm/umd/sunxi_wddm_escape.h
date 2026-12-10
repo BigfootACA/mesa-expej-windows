@@ -1,0 +1,95 @@
+#pragma once
+/* SPDX-License-Identifier: MIT */
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "../gpu/sunxi_gpu_uapi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Shared User-Mode WDDM Escape Transport for sunxi_gpu.sys.
+ * Used by both sunxi_gpu_probe.exe and the expej-mesa Windows pvr_winsys backend.
+ * Dynamically resolves D3DKMT* entry points from gdi32.dll so it builds cleanly
+ * with MSVC, clang-cl, or MinGW without requiring kernel WDK headers.
+ */
+
+typedef struct SUNXI_WDDM_ADAPTER SUNXI_WDDM_ADAPTER;
+
+/* Discover and open the first WDDM adapter answering SunxiGpuEscDevQuery. */
+SUNXI_WDDM_ADAPTER *SunxiWddmOpenAdapter(SUNXI_GPU_ESC_DEV_QUERY *outQuery);
+void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter);
+
+/* Raw Escape call (populates hdr.magic/version/op/payload_bytes automatically). */
+int32_t SunxiWddmEscape(
+    SUNXI_WDDM_ADAPTER *adapter,
+    uint32_t op,
+    void *buf,
+    uint32_t bufBytes);
+
+/* Typed UAPI helpers (return NTSTATUS: 0 == STATUS_SUCCESS, <0 == error) */
+int32_t SunxiWddmDevQuery(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_DEV_QUERY *out);
+int32_t SunxiWddmNopPing(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_NOP_PING *out);
+int32_t SunxiWddmDisplayPlanesQuery(SUNXI_WDDM_ADAPTER *a, uint32_t sourceId, SUNXI_GPU_ESC_DISPLAY_PLANES_QUERY *out);
+
+int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t flags, uint32_t *outHandle, uint64_t *outPhys);
+int32_t SunxiWddmBoDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
+int32_t SunxiWddmBoCpuMap(SUNXI_WDDM_ADAPTER *a, uint32_t handle, void **outPtr);
+int32_t SunxiWddmBoCpuUnmap(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
+
+int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys);
+int32_t SunxiWddmVmDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
+int32_t SunxiWddmVmMap(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint32_t boHandle,
+    uint64_t gpuVa,
+    uint64_t boOffset,
+    uint64_t sizeBytes,
+    uint32_t mmuFlags);
+int32_t SunxiWddmVmUnmap(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint64_t gpuVa,
+    uint64_t sizeBytes);
+
+int32_t SunxiWddmFreeListCreate(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_FREELIST_CREATE *req);
+int32_t SunxiWddmFreeListDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t flHandle);
+
+int32_t SunxiWddmHwrtCreate(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_HWRT_CREATE *req);
+int32_t SunxiWddmHwrtDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t hwrtHandle);
+
+int32_t SunxiWddmCtxCreate(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint32_t ctxType,
+    uint32_t priority,
+    uint32_t *outHandle);
+int32_t SunxiWddmCtxDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t ctxHandle);
+
+int32_t SunxiWddmMmuFlush(SUNXI_WDDM_ADAPTER *a, uint32_t cacheFlags);
+
+int32_t SunxiWddmSubmit(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence);
+
+int32_t SunxiWddmFenceQuery(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint64_t *outCompleted,
+    bool *outSignaled);
+
+int32_t SunxiWddmFenceWait(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint32_t timeoutMs,
+    uint64_t *outCompleted);
+
+#ifdef __cplusplus
+}
+#endif

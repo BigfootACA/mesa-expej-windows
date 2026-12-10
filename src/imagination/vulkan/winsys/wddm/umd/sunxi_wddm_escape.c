@@ -1,0 +1,429 @@
+/* SPDX-License-Identifier: MIT */
+#include "sunxi_wddm_escape.h"
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+/* Minimal binary-exact D3DKMT ABI definitions (from d3dkmthk.h, zero WDK dependency). */
+typedef uint32_t SUNXI_D3DKMT_HANDLE;
+
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hAdapter;
+    LUID AdapterLuid;
+    uint32_t NumOfSources;
+    int32_t bPresentMoveRegionsPreferred;
+} SUNXI_D3DKMT_ADAPTERINFO;
+
+typedef struct {
+    uint32_t NumAdapters;
+    SUNXI_D3DKMT_ADAPTERINFO *pAdapters;
+} SUNXI_D3DKMT_ENUMADAPTERS2;
+
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hAdapter;
+} SUNXI_D3DKMT_CLOSEADAPTER;
+
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hAdapter;
+    SUNXI_D3DKMT_HANDLE hDevice;
+    uint32_t Type; /* 0 = D3DKMT_ESCAPE_DRIVERPRIVATE */
+    uint32_t Flags;
+    void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+    SUNXI_D3DKMT_HANDLE hContext;
+} SUNXI_D3DKMT_ESCAPE;
+
+typedef int32_t (WINAPI *PFN_D3DKMTEnumAdapters2)(SUNXI_D3DKMT_ENUMADAPTERS2 *);
+typedef int32_t (WINAPI *PFN_D3DKMTCloseAdapter)(const SUNXI_D3DKMT_CLOSEADAPTER *);
+typedef int32_t (WINAPI *PFN_D3DKMTEscape)(const SUNXI_D3DKMT_ESCAPE *);
+
+struct SUNXI_WDDM_ADAPTER {
+    HMODULE gdi32;
+    PFN_D3DKMTEnumAdapters2 pEnumAdapters2;
+    PFN_D3DKMTCloseAdapter  pCloseAdapter;
+    PFN_D3DKMTEscape        pEscape;
+    SUNXI_D3DKMT_HANDLE     hAdapter;
+    LUID                    luid;
+};
+
+int32_t SunxiWddmEscape(
+    SUNXI_WDDM_ADAPTER *adapter,
+    uint32_t op,
+    void *buf,
+    uint32_t bufBytes)
+{
+    if (!adapter || !adapter->pEscape || !buf || bufBytes < sizeof(SUNXI_GPU_ESC_HEADER)) {
+        return (int32_t)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    }
+    SUNXI_GPU_ESC_HEADER *hdr = (SUNXI_GPU_ESC_HEADER *)buf;
+    hdr->magic = SUNXI_GPU_UAPI_MAGIC;
+    hdr->version = SUNXI_GPU_UAPI_VERSION;
+    hdr->op = op;
+    hdr->status = 0u;
+    hdr->payload_bytes = bufBytes - (uint32_t)sizeof(SUNXI_GPU_ESC_HEADER);
+    hdr->reserved = 0u;
+
+    SUNXI_D3DKMT_ESCAPE esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.hAdapter = adapter->hAdapter;
+    esc.Type = 0u; /* D3DKMT_ESCAPE_DRIVERPRIVATE */
+    esc.pPrivateDriverData = buf;
+    esc.PrivateDriverDataSize = bufBytes;
+
+    int32_t st = adapter->pEscape(&esc);
+    if (st < 0) return st;
+    return (int32_t)hdr->status;
+}
+
+SUNXI_WDDM_ADAPTER *SunxiWddmOpenAdapter(SUNXI_GPU_ESC_DEV_QUERY *outQuery)
+{
+    HMODULE gdi = LoadLibraryA("gdi32.dll");
+    if (!gdi) return NULL;
+
+    PFN_D3DKMTEnumAdapters2 pEnum = (PFN_D3DKMTEnumAdapters2)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
+    PFN_D3DKMTCloseAdapter pClose = (PFN_D3DKMTCloseAdapter)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    PFN_D3DKMTEscape pEsc = (PFN_D3DKMTEscape)GetProcAddress(gdi, "D3DKMTEscape");
+    if (!pEnum || !pClose || !pEsc) {
+        FreeLibrary(gdi);
+        return NULL;
+    }
+
+    SUNXI_D3DKMT_ENUMADAPTERS2 ea;
+    memset(&ea, 0, sizeof(ea));
+    if (pEnum(&ea) < 0 || ea.NumAdapters == 0u) {
+        FreeLibrary(gdi);
+        return NULL;
+    }
+
+    SUNXI_D3DKMT_ADAPTERINFO *infos = (SUNXI_D3DKMT_ADAPTERINFO *)calloc(
+        ea.NumAdapters, sizeof(SUNXI_D3DKMT_ADAPTERINFO));
+    if (!infos) {
+        FreeLibrary(gdi);
+        return NULL;
+    }
+    ea.pAdapters = infos;
+    if (pEnum(&ea) < 0) {
+        free(infos);
+        FreeLibrary(gdi);
+        return NULL;
+    }
+
+    SUNXI_WDDM_ADAPTER *found = NULL;
+    for (uint32_t i = 0u; i < ea.NumAdapters; ++i) {
+        if (!found) {
+            SUNXI_WDDM_ADAPTER cand;
+            memset(&cand, 0, sizeof(cand));
+            cand.gdi32 = gdi;
+            cand.pEnumAdapters2 = pEnum;
+            cand.pCloseAdapter = pClose;
+            cand.pEscape = pEsc;
+            cand.hAdapter = infos[i].hAdapter;
+            cand.luid = infos[i].AdapterLuid;
+
+            SUNXI_GPU_ESC_DEV_QUERY q;
+            memset(&q, 0, sizeof(q));
+            if (SunxiWddmDevQuery(&cand, &q) == 0 && q.feature_mask != 0u) {
+                found = (SUNXI_WDDM_ADAPTER *)calloc(1u, sizeof(*found));
+                if (found) {
+                    *found = cand;
+                    if (outQuery) *outQuery = q;
+                    continue;
+                }
+            }
+        }
+        SUNXI_D3DKMT_CLOSEADAPTER ca;
+        ca.hAdapter = infos[i].hAdapter;
+        pClose(&ca);
+    }
+
+    free(infos);
+    if (!found) {
+        FreeLibrary(gdi);
+    }
+    return found;
+}
+
+void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter)
+{
+    if (!adapter) return;
+    if (adapter->pCloseAdapter && adapter->hAdapter) {
+        SUNXI_D3DKMT_CLOSEADAPTER ca;
+        ca.hAdapter = adapter->hAdapter;
+        adapter->pCloseAdapter(&ca);
+    }
+    if (adapter->gdi32) {
+        FreeLibrary(adapter->gdi32);
+    }
+    free(adapter);
+}
+
+static void SleepMsImpl(uint32_t ms) { Sleep(ms); }
+
+#else
+/* Host non-Windows stub for syntax/unit-test builds on Linux. */
+struct SUNXI_WDDM_ADAPTER { int dummy; };
+SUNXI_WDDM_ADAPTER *SunxiWddmOpenAdapter(SUNXI_GPU_ESC_DEV_QUERY *outQuery)
+{
+    (void)outQuery;
+    return NULL;
+}
+void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter) { free(adapter); }
+int32_t SunxiWddmEscape(SUNXI_WDDM_ADAPTER *a, uint32_t op, void *buf, uint32_t bufBytes)
+{
+    (void)a; (void)op; (void)buf; (void)bufBytes;
+    return (int32_t)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+}
+static void SleepMsImpl(uint32_t ms) { (void)ms; }
+#endif
+
+int32_t SunxiWddmDevQuery(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_DEV_QUERY *out)
+{
+    if (!out) return (int32_t)0xC000000Du;
+    memset(out, 0, sizeof(*out));
+    return SunxiWddmEscape(a, SunxiGpuEscDevQuery, out, (uint32_t)sizeof(*out));
+}
+
+int32_t SunxiWddmNopPing(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_NOP_PING *out)
+{
+    if (!out) return (int32_t)0xC000000Du;
+    memset(out, 0, sizeof(*out));
+    return SunxiWddmEscape(a, SunxiGpuEscNopPing, out, (uint32_t)sizeof(*out));
+}
+
+int32_t SunxiWddmDisplayPlanesQuery(SUNXI_WDDM_ADAPTER *a, uint32_t sourceId, SUNXI_GPU_ESC_DISPLAY_PLANES_QUERY *out)
+{
+    if (!out) return (int32_t)0xC000000Du;
+    memset(out, 0, sizeof(*out));
+    out->source_id = sourceId;
+    return SunxiWddmEscape(a, SunxiGpuEscDisplayPlanesQuery, out, (uint32_t)sizeof(*out));
+}
+
+int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t flags, uint32_t *outHandle, uint64_t *outPhys)
+{
+    SUNXI_GPU_ESC_BO_CREATE r;
+    memset(&r, 0, sizeof(r));
+    r.size_bytes = sizeBytes;
+    r.flags = flags;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscBoCreate, &r, (uint32_t)sizeof(r));
+    if (s == 0) {
+        if (outHandle) *outHandle = r.bo_handle;
+        if (outPhys) *outPhys = r.phys_addr;
+    }
+    return s;
+}
+
+int32_t SunxiWddmBoDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle)
+{
+    SUNXI_GPU_ESC_BO_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.bo_handle = handle;
+    return SunxiWddmEscape(a, SunxiGpuEscBoDestroy, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmBoCpuMap(SUNXI_WDDM_ADAPTER *a, uint32_t handle, void **outPtr)
+{
+    if (!outPtr) return (int32_t)0xC000000Du;
+    SUNXI_GPU_ESC_BO_CPU_MAP r;
+    memset(&r, 0, sizeof(r));
+    r.bo_handle = handle;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscBoCpuMap, &r, (uint32_t)sizeof(r));
+    if (s == 0) *outPtr = (void *)(uintptr_t)r.user_va;
+    return s;
+}
+
+int32_t SunxiWddmBoCpuUnmap(SUNXI_WDDM_ADAPTER *a, uint32_t handle)
+{
+    SUNXI_GPU_ESC_BO_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.bo_handle = handle;
+    return SunxiWddmEscape(a, SunxiGpuEscBoCpuUnmap, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys)
+{
+    SUNXI_GPU_ESC_VM_CREATE r;
+    memset(&r, 0, sizeof(r));
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscVmCreate, &r, (uint32_t)sizeof(r));
+    if (s == 0) {
+        if (outHandle) *outHandle = r.vm_handle;
+        if (outPcPhys) *outPcPhys = r.pc_phys_addr;
+    }
+    return s;
+}
+
+int32_t SunxiWddmVmDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle)
+{
+    SUNXI_GPU_ESC_VM_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.vm_handle = handle;
+    return SunxiWddmEscape(a, SunxiGpuEscVmDestroy, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmVmMap(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint32_t boHandle,
+    uint64_t gpuVa,
+    uint64_t boOffset,
+    uint64_t sizeBytes,
+    uint32_t mmuFlags)
+{
+    SUNXI_GPU_ESC_VM_MAP r;
+    memset(&r, 0, sizeof(r));
+    r.vm_handle = vmHandle;
+    r.bo_handle = boHandle;
+    r.gpu_va = gpuVa;
+    r.bo_offset = boOffset;
+    r.size_bytes = sizeBytes;
+    r.mmu_flags = mmuFlags;
+    return SunxiWddmEscape(a, SunxiGpuEscVmMap, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmVmUnmap(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint64_t gpuVa,
+    uint64_t sizeBytes)
+{
+    SUNXI_GPU_ESC_VM_MAP r;
+    memset(&r, 0, sizeof(r));
+    r.vm_handle = vmHandle;
+    r.gpu_va = gpuVa;
+    r.size_bytes = sizeBytes;
+    return SunxiWddmEscape(a, SunxiGpuEscVmUnmap, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmFreeListCreate(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_FREELIST_CREATE *req)
+{
+    if (!req) return (int32_t)0xC000000Du;
+    return SunxiWddmEscape(a, SunxiGpuEscFreeListCreate, req, (uint32_t)sizeof(*req));
+}
+
+int32_t SunxiWddmFreeListDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t flHandle)
+{
+    SUNXI_GPU_ESC_FREELIST_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.freelist_handle = flHandle;
+    return SunxiWddmEscape(a, SunxiGpuEscFreeListDestroy, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmHwrtCreate(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_HWRT_CREATE *req)
+{
+    if (!req) return (int32_t)0xC000000Du;
+    return SunxiWddmEscape(a, SunxiGpuEscHwrtCreate, req, (uint32_t)sizeof(*req));
+}
+
+int32_t SunxiWddmHwrtDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t hwrtHandle)
+{
+    SUNXI_GPU_ESC_HWRT_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.hwrt_handle = hwrtHandle;
+    return SunxiWddmEscape(a, SunxiGpuEscHwrtDestroy, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmCtxCreate(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint32_t ctxType,
+    uint32_t priority,
+    uint32_t *outHandle)
+{
+    SUNXI_GPU_ESC_CTX_CREATE r;
+    memset(&r, 0, sizeof(r));
+    r.vm_handle = vmHandle;
+    r.ctx_type = ctxType;
+    r.priority = priority;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscCtxCreate, &r, (uint32_t)sizeof(r));
+    if (s == 0 && outHandle) *outHandle = r.ctx_handle;
+    return s;
+}
+
+int32_t SunxiWddmCtxDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t ctxHandle)
+{
+    SUNXI_GPU_ESC_CTX_DESTROY r;
+    memset(&r, 0, sizeof(r));
+    r.ctx_handle = ctxHandle;
+    return SunxiWddmEscape(a, SunxiGpuEscCtxDestroy, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmMmuFlush(SUNXI_WDDM_ADAPTER *a, uint32_t cacheFlags)
+{
+    SUNXI_GPU_ESC_MMU_FLUSH r;
+    memset(&r, 0, sizeof(r));
+    r.cache_flags = cacheFlags;
+    return SunxiWddmEscape(a, SunxiGpuEscMmuFlush, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmSubmit(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence)
+{
+    if (!req) return (int32_t)0xC000000Du;
+    if (req->cmd_bytes > 4096u || req->frag_bytes > 4096u) return (int32_t)0xC000000Du;
+    const uint32_t total = (uint32_t)sizeof(SUNXI_GPU_ESC_SUBMIT) + req->cmd_bytes + req->frag_bytes;
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return (int32_t)0xC000009Au;
+
+    memcpy(buf, req, sizeof(*req));
+    if (req->cmd_bytes > 0u && cmdPayload) {
+        memcpy(buf + sizeof(*req), cmdPayload, req->cmd_bytes);
+    }
+    if (req->frag_bytes > 0u && fragPayload) {
+        memcpy(buf + sizeof(*req) + req->cmd_bytes, fragPayload, req->frag_bytes);
+    }
+
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscSubmit, buf, total);
+    if (s == 0 && outSignalFence) {
+        *outSignalFence = ((const SUNXI_GPU_ESC_SUBMIT *)buf)->signal_fence;
+    }
+    free(buf);
+    return s;
+}
+
+int32_t SunxiWddmFenceQuery(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint64_t *outCompleted,
+    bool *outSignaled)
+{
+    SUNXI_GPU_ESC_FENCE_QUERY r;
+    memset(&r, 0, sizeof(r));
+    r.fence_seq = fenceSeq;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscFenceQuery, &r, (uint32_t)sizeof(r));
+    if (s == 0) {
+        if (outCompleted) *outCompleted = r.completed_seq;
+        if (outSignaled) *outSignaled = (r.signaled != 0u);
+    }
+    return s;
+}
+
+int32_t SunxiWddmFenceWait(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint32_t timeoutMs,
+    uint64_t *outCompleted)
+{
+    uint32_t elapsed = 0u;
+    uint64_t done = 0ULL;
+    bool signaled = false;
+    while (true) {
+        int32_t s = SunxiWddmFenceQuery(a, fenceSeq, &done, &signaled);
+        if (s < 0) return s;
+        if (signaled) {
+            if (outCompleted) *outCompleted = done;
+            return 0;
+        }
+        if (elapsed >= timeoutMs) {
+            if (outCompleted) *outCompleted = done;
+            return (int32_t)0xC00000B5u; /* STATUS_IO_TIMEOUT */
+        }
+        SleepMsImpl(2u);
+        elapsed += 2u;
+    }
+}

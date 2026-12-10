@@ -19,7 +19,9 @@
 
 #include "pvr_physical_device.h"
 
+#ifndef _WIN32
 #include <sys/sysmacros.h>
+#endif
 
 #include "git_sha1.h"
 
@@ -49,6 +51,12 @@ void pvr_physical_device_dump_info(const struct pvr_physical_device *pdevice,
                                    char *const *comp_display,
                                    char *const *comp_render)
 {
+#ifdef _WIN32
+   (void)pdevice;
+   (void)comp_display;
+   (void)comp_render;
+   return;
+#else
    drmVersionPtr version_display = NULL, version_render;
    struct pvr_device_dump_info info = { 0 };
 
@@ -82,6 +90,7 @@ void pvr_physical_device_dump_info(const struct pvr_physical_device *pdevice,
 
    drmFreeVersion(version_display);
    drmFreeVersion(version_render);
+#endif
 }
 
 void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice)
@@ -152,11 +161,17 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = pvr_physical_device_supports_vulkan14(pdevice),
       .KHR_external_fence = true,
+#ifndef _WIN32
       .KHR_external_fence_fd = true,
+#endif
       .KHR_external_memory = true,
+#ifndef _WIN32
       .KHR_external_memory_fd = true,
+#endif
       .KHR_external_semaphore = PVR_USE_WSI_PLATFORM,
+#ifndef _WIN32
       .KHR_external_semaphore_fd = PVR_USE_WSI_PLATFORM,
+#endif
       .KHR_format_feature_flags2 = true,
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
@@ -207,11 +222,15 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_custom_border_color = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_enable = true,
+#ifndef _WIN32
       .EXT_image_drm_format_modifier = true,
+#endif
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
+#ifndef _WIN32
       .EXT_external_memory_dma_buf = true,
+#endif
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_robustness = true,
@@ -219,9 +238,13 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_inline_uniform_block = true,
       .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
+#ifndef _WIN32
       .EXT_map_memory_placed = true,
+#endif
       .EXT_non_seamless_cube_map = true,
+#ifndef _WIN32
       .EXT_physical_device_drm = true,
+#endif
       .EXT_pipeline_creation_cache_control = true,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
@@ -967,6 +990,7 @@ static bool pvr_physical_device_get_properties(
       .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = true,
 
+#ifndef _WIN32
       /* VK_EXT_physical_device_drm */
       .drmHasPrimary = pdevice->has_primary,
       .drmPrimaryMajor = (int64_t) major(pdevice->primary_devid),
@@ -974,6 +998,7 @@ static bool pvr_physical_device_get_properties(
       .drmHasRender = true,
       .drmRenderMajor = (int64_t) major(pdevice->render_devid),
       .drmRenderMinor = (int64_t) minor(pdevice->render_devid),
+#endif
 
       /* Vulkan 1.2 / VK_KHR_depth_stencil_resolve */
       .supportedDepthResolveModes =
@@ -1086,6 +1111,9 @@ static bool pvr_device_is_conformant(const struct pvr_device_info *info)
    const uint64_t bvnc = pvr_get_packed_bvnc(info);
    switch (bvnc) {
    case PVR_BVNC_PACK(36, 53, 104, 796):
+#ifdef _WIN32
+   case PVR_BVNC_PACK(36, 56, 104, 183):
+#endif
       return true;
 
    default:
@@ -1141,6 +1169,24 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    char *render_path;
    VkResult result;
 
+#ifdef _WIN32
+   (void)drm_render_device;
+   (void)drm_display_device;
+   (void)primary_stat;
+   (void)render_stat;
+   (void)primary_path;
+   render_path = vk_strdup(&instance->vk.alloc,
+                           "wddm://sunxi_gpu",
+                           VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+   if (!render_path) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto err_out;
+   }
+   display_path = NULL;
+   pdevice->has_primary = false;
+   pdevice->primary_devid = 0;
+   pdevice->render_devid = 0;
+#else
    render_path = vk_strdup(&instance->vk.alloc,
                            drm_render_device->nodes[DRM_NODE_RENDER],
                            VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -1177,6 +1223,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_vk_free_display_path;
    }
    pdevice->render_devid = render_stat.st_rdev;
+#endif
 
    result =
       pvr_winsys_create(render_path, display_path, true,

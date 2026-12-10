@@ -34,7 +34,9 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <vulkan/vulkan.h>
+#ifndef _WIN32
 #include <xf86drm.h>
+#endif
 
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -64,6 +66,7 @@ static PFN_vkVoidFunction pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice,
    return vk_instance_get_proc_addr_unchecked(&pdevice->instance->vk, pName);
 }
 
+#ifndef _WIN32
 static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
 {
    drmDevicePtr device;
@@ -77,6 +80,7 @@ static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
 
    return match;
 }
+#endif
 
 VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
 {
@@ -92,10 +96,12 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
    if (result != VK_SUCCESS)
       return result;
 
+#ifndef _WIN32
    pdevice->wsi_device.supports_modifiers = true;
    pdevice->wsi_device.headless_private_images =
       pvr_device_has_fbc(&pdevice->dev_info);
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
+#endif
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 
    return VK_SUCCESS;

@@ -21,7 +21,9 @@
 #ifndef PVR_DEVICE_H
 #define PVR_DEVICE_H
 
+#ifndef _WIN32
 #include <xf86drm.h>
+#endif
 
 #include "vk_device.h"
 #include "vk_device_memory.h"

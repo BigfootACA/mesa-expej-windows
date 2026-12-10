@@ -22,12 +22,6 @@ pvr_entrypoints = custom_target(
 )
 
 pvr_files = files(
-  'winsys/powervr/pvr_drm.c',
-  'winsys/powervr/pvr_drm_bo.c',
-  'winsys/powervr/pvr_drm_job_compute.c',
-  'winsys/powervr/pvr_drm_job_null.c',
-  'winsys/powervr/pvr_drm_job_render.c',
-  'winsys/powervr/pvr_drm_job_transfer.c',
   'winsys/pvr_winsys.c',
   'winsys/pvr_winsys_helper.c',
   'pvr_bo.c',
@@ -58,7 +52,6 @@ pvr_includes = [
 
 pvr_deps = [
   dep_csbgen,
-  dep_libdrm,
   dep_valgrind,
   idep_mesautil,
   idep_pco_uscgen_programs,
@@ -67,6 +60,25 @@ pvr_deps = [
   idep_vulkan_util,
   idep_vulkan_wsi,
 ]
+
+if host_machine.system() == 'windows'
+  pvr_files += files(
+    'winsys/wddm/umd/sunxi_wddm_escape.c',
+    'winsys/wddm/pvr_wddm.c',
+    'winsys/wddm/pvr_wddm_bo.c',
+    'winsys/wddm/pvr_wddm_sync.c',
+  )
+else
+  pvr_files += files(
+    'winsys/powervr/pvr_drm.c',
+    'winsys/powervr/pvr_drm_bo.c',
+    'winsys/powervr/pvr_drm_job_compute.c',
+    'winsys/powervr/pvr_drm_job_null.c',
+    'winsys/powervr/pvr_drm_job_render.c',
+    'winsys/powervr/pvr_drm_job_transfer.c',
+  )
+  pvr_deps += [dep_libdrm]
+endif
 
 pvr_flags = [
   imagination_c_args,
@@ -104,6 +116,12 @@ common_per_arch_files += files(
   'pvr_arch_tex_state.c',
   'pvr_arch_xfb.c',
 )
+
+if host_machine.system() == 'windows'
+  common_per_arch_files += files(
+    'winsys/wddm/pvr_arch_wddm_jobs.c',
+  )
+endif
 
 if with_imagination_srv
   pvr_files += files(
@@ -168,6 +186,8 @@ endforeach
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
   [pvr_files, pvr_entrypoints, u_format_pack_h],
+  name_prefix : host_machine.system() == 'windows' ? '' : 'lib',
+  vs_module_defs : vulkan_api_def,
   include_directories : [
     pvr_includes,
     inc_imagination,
@@ -194,7 +214,8 @@ libvulkan_powervr_mesa = shared_library(
     '-Wl,--wrap=nir_build_addr_ieq',
     ld_args_build_id,
     ld_args_bsymbolic,
-    ld_args_gc_sections
+    ld_args_gc_sections,
+    host_machine.system() == 'windows' ? ['-Wl,-Bstatic', '-lwinpthread', '-Wl,-Bdynamic'] : [],
   ],
   gnu_symbol_visibility : 'hidden',
   install : true,

@@ -25,7 +25,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
+#ifndef _WIN32
 #include <xf86drm.h>
+#endif
 
 #include "pco/pco_data.h"
 #include "pco_uscgen_programs.h"
@@ -38,6 +40,7 @@
 #include "util/u_atomic.h"
 #include "vk_log.h"
 
+#ifndef _WIN32
 VkResult pvr_winsys_helper_display_buffer_create(struct pvr_winsys *const ws,
                                                  uint64_t size,
                                                  uint32_t *const handle_out)
@@ -73,6 +76,7 @@ VkResult pvr_winsys_helper_display_buffer_destroy(struct pvr_winsys *ws,
                     &args,
                     VK_ERROR_UNKNOWN);
 }
+#endif /* !_WIN32 */
 
 bool pvr_winsys_helper_winsys_heap_finish(struct pvr_winsys_heap *const heap)
 {

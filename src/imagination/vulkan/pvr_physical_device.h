@@ -22,7 +22,11 @@
 
 #include <stdint.h>
 #include <sys/types.h>
+#ifndef _WIN32
 #include <xf86drm.h>
+#else
+typedef void *drmDevicePtr;
+#endif
 
 #include "util/mesa-blake3.h"
 

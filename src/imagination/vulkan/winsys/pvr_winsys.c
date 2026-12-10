@@ -24,6 +24,29 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <vulkan/vulkan.h>
+
+#ifdef _WIN32
+#include "wddm/pvr_wddm_public.h"
+#include "pvr_winsys.h"
+#include "vk_log.h"
+
+void pvr_winsys_destroy(struct pvr_winsys *ws)
+{
+   ws->ops->destroy(ws);
+}
+
+VkResult pvr_winsys_create(const char *render_path,
+                           const char *display_path,
+                           bool keep_display_master,
+                           const VkAllocationCallbacks *alloc,
+                           struct pvr_winsys **const ws_out)
+{
+   (void)render_path;
+   (void)display_path;
+   (void)keep_display_master;
+   return pvr_wddm_winsys_create(alloc, ws_out);
+}
+#else
 #include <xf86drm.h>
 
 #include "powervr/pvr_drm_public.h"
@@ -125,3 +148,4 @@ err_close_render_fd:
 err_out:
    return result;
 }
+#endif /* _WIN32 */

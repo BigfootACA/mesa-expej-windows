@@ -29,9 +29,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <sys/types.h>
+#ifndef _WIN32
 #include <xf86drm.h>
+#endif
 
 #include "pvr_types.h"
 #include "vk_log.h"
@@ -82,6 +86,7 @@ pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma);
 
+#ifndef _WIN32
 static inline VkResult pvr_mmap(void *addr,
                                 const size_t len,
                                 const int prot,
@@ -165,5 +170,6 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
 
 #define pvr_ioctl(fd, request, arg, error) \
    pvr_ioctlf(fd, request, arg, error, "ioctl " #request " failed")
+#endif /* !_WIN32 */
 
 #endif /* PVR_WINSYS_HELPER_H */

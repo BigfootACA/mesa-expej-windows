@@ -374,12 +374,14 @@ VkResult pvr_image_init(struct pvr_device *device,
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
 
+#ifndef _WIN32
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkResult result = pvr_pick_modifier(dev_info, pCreateInfo, pbe_stride_align,
                                           &image->vk.drm_format_mod);
       if (result != VK_SUCCESS)
          return result;
    }
+#endif
 
    pvr_image_init_memlayout(image);
 
