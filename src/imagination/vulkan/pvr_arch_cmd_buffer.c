@@ -31,6 +31,7 @@
  * Upstream commit c2713c9474f0fc64da3a4307a9decde7122a7b85.
  */
 
+#include <stdlib.h>
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -9018,6 +9019,13 @@ void pvr_arch_calculate_vertex_cam_size(const struct pvr_device_info *dev_info,
          *cam_size_out = 15U;
          *vs_max_instances_out = 16U;
       }
+   }
+
+   /* Debug A/B: SUNXI_CAMSAFE=1 uses the most conservative CAM size and one
+    * instance per task, to test UVS/CAM over-subscription. */
+   if (getenv("SUNXI_CAMSAFE")) {
+      *cam_size_out = MIN2(*cam_size_out, 15U);
+      *vs_max_instances_out = 1U;
    }
 }
 
