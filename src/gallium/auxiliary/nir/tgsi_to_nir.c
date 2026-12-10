@@ -43,6 +43,19 @@
 #include "tgsi/tgsi_scan.h"
 #include "tgsi/tgsi_from_mesa.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#define TTN_ABORT_MSG(fmt, ...) do { \
+   char _ttn_buf[256]; \
+   snprintf(_ttn_buf, sizeof(_ttn_buf), "SUNXI_TTN_ABORT: " fmt "\n", ##__VA_ARGS__); \
+   OutputDebugStringA(_ttn_buf); \
+   fprintf(stderr, fmt "\n", ##__VA_ARGS__); \
+   abort(); \
+} while (0)
+#else
+#define TTN_ABORT_MSG(fmt, ...) do { fprintf(stderr, fmt "\n", ##__VA_ARGS__); abort(); } while (0)
+#endif
+
 #define SWIZ(X, Y, Z, W) (unsigned[4]){      \
       TGSI_SWIZZLE_##X,                      \
       TGSI_SWIZZLE_##Y,                      \
@@ -69,6 +82,7 @@ struct ttn_compile {
 
    unsigned num_samp_types;
    nir_alu_type *samp_types;
+   enum tgsi_texture_type *samp_targets;
 
    nir_def *addr_reg;
 
@@ -264,6 +278,7 @@ ttn_emit_declaration(struct ttn_compile *c)
 
       for (i = 0; i < array_size; i++) {
          c->samp_types[decl->Range.First + i] = type;
+         c->samp_targets[decl->Range.First + i] = sview->Resource;
       }
    } else {
       bool is_array = (array_size > 1);
@@ -802,6 +817,7 @@ ttn_get_src(struct ttn_compile *c, struct tgsi_full_src_register *tgsi_fsrc,
    if (tgsi_src->File == TGSI_FILE_NULL) {
       return nir_imm_float(b, 0.0);
    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
+              tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||
               tgsi_src->File == TGSI_FILE_IMAGE ||
               tgsi_src->File == TGSI_FILE_BUFFER) {
       /* Only the index of the resource gets used in texturing, and it will
@@ -1483,6 +1499,215 @@ ttn_txq(struct ttn_compile *c, nir_def **src)
                                 &qlv->def, 3);
 }
 
+static nir_def *
+ttn_sample(struct ttn_compile *c, nir_def **src)
+{
+   nir_builder *b = &c->build;
+   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+   const enum tgsi_opcode opc = tgsi_inst->Instruction.Opcode;
+   nir_texop op;
+   bool is_shadow = false;
+   bool has_sampler = true;
+   unsigned num_srcs = 1; /* coord */
+
+   const unsigned sview = tgsi_inst->Src[1].Register.Index;
+   const enum tgsi_texture_type tex_target =
+      (sview < c->num_samp_types) ? c->samp_targets[sview] : TGSI_TEXTURE_2D;
+
+   enum glsl_sampler_dim dim;
+   bool target_is_shadow = false;
+   bool is_array = false;
+   get_texture_info(tex_target, &dim, &target_is_shadow, &is_array);
+   is_shadow = target_is_shadow;
+
+   switch (opc) {
+   case TGSI_OPCODE_SAMPLE:
+      op = nir_texop_tex;
+      break;
+   case TGSI_OPCODE_SAMPLE_B:
+      op = nir_texop_txb;
+      num_srcs++; /* bias */
+      break;
+   case TGSI_OPCODE_SAMPLE_L:
+      op = nir_texop_txl;
+      num_srcs++; /* lod */
+      break;
+   case TGSI_OPCODE_SAMPLE_C:
+      op = nir_texop_tex;
+      is_shadow = true;
+      num_srcs++; /* comparator */
+      break;
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+      op = nir_texop_txl;
+      is_shadow = true;
+      num_srcs += 2; /* lod=0 + comparator */
+      break;
+   case TGSI_OPCODE_SAMPLE_D:
+      op = nir_texop_txd;
+      num_srcs += 2; /* ddx + ddy */
+      break;
+   case TGSI_OPCODE_SAMPLE_I:
+      has_sampler = false;
+      if (dim == GLSL_SAMPLER_DIM_MS) {
+         op = nir_texop_txf_ms;
+         num_srcs++; /* ms_index */
+      } else {
+         op = nir_texop_txf;
+         if (dim != GLSL_SAMPLER_DIM_BUF)
+            num_srcs++; /* lod */
+      }
+      break;
+   default:
+      TTN_ABORT_MSG("unknown TGSI sample op %d", opc);
+   }
+
+   /* texture_deref (+ sampler_deref when sampled) */
+   num_srcs += has_sampler ? 2 : 1;
+   num_srcs += tgsi_inst->Texture.NumOffsets;
+
+   nir_tex_instr *instr = nir_tex_instr_create(b->shader, num_srcs);
+   instr->op = op;
+   instr->can_speculate = true;
+   instr->sampler_dim = dim;
+   instr->is_shadow = is_shadow;
+   instr->is_array = is_array;
+   instr->coord_components = glsl_get_sampler_dim_coordinate_components(dim);
+   if (is_array)
+      instr->coord_components++;
+
+   nir_alu_type sampler_type =
+      (sview < c->num_samp_types) ? c->samp_types[sview] : nir_type_float32;
+   instr->dest_type = is_shadow ? nir_type_float32 : sampler_type;
+
+   nir_variable *var =
+      get_sampler_var(c, sview, dim, is_shadow, is_array,
+                      base_type_for_alu_type(instr->dest_type), op);
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+
+   unsigned src_number = 0;
+   instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   if (has_sampler) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   }
+
+   instr->src[src_number++] =
+      nir_tex_src_for_ssa(nir_tex_src_coord,
+                          nir_trim_vector(b, src[0], instr->coord_components));
+
+   if (opc == TGSI_OPCODE_SAMPLE_B) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_bias, ttn_channel(b, src[3], X));
+   } else if (opc == TGSI_OPCODE_SAMPLE_L) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[3], X));
+   } else if (opc == TGSI_OPCODE_SAMPLE_C) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ttn_channel(b, src[3], X));
+   } else if (opc == TGSI_OPCODE_SAMPLE_C_LZ) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ttn_channel(b, src[3], X));
+   } else if (opc == TGSI_OPCODE_SAMPLE_D) {
+      instr->src[src_number] =
+         nir_tex_src_for_ssa(nir_tex_src_ddx,
+                             nir_trim_vector(b, src[3], nir_tex_instr_src_size(instr, src_number)));
+      src_number++;
+      instr->src[src_number] =
+         nir_tex_src_for_ssa(nir_tex_src_ddy,
+                             nir_trim_vector(b, src[4], nir_tex_instr_src_size(instr, src_number)));
+      src_number++;
+   } else if (opc == TGSI_OPCODE_SAMPLE_I) {
+      if (op == nir_texop_txf_ms) {
+         instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, ttn_channel(b, src[0], W));
+      } else if (dim != GLSL_SAMPLER_DIM_BUF) {
+         instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], W));
+      }
+   }
+
+   for (unsigned i = 0; i < tgsi_inst->Texture.NumOffsets; i++) {
+      struct tgsi_texture_offset *tex_offset = &tgsi_inst->TexOffsets[i];
+      nir_alu_src osrc;
+      memset(&osrc, 0, sizeof(osrc));
+      osrc.src = ttn_src_for_file_and_index(c, tex_offset->File, tex_offset->Index,
+                                            NULL, NULL, NULL, true);
+      osrc.swizzle[0] = tex_offset->SwizzleX;
+      osrc.swizzle[1] = tex_offset->SwizzleY;
+      osrc.swizzle[2] = tex_offset->SwizzleZ;
+      osrc.swizzle[3] = TGSI_SWIZZLE_W;
+      instr->src[src_number] =
+         nir_tex_src_for_ssa(nir_tex_src_offset,
+                             nir_mov_alu(b, osrc, nir_tex_instr_src_size(instr, src_number)));
+      src_number++;
+   }
+
+   assert(src_number == num_srcs);
+   nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
+   nir_builder_instr_insert(b, &instr->instr);
+
+   nir_def *res = (instr->def.num_components == 1)
+      ? nir_replicate(b, &instr->def, 4)
+      : nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+
+   const struct tgsi_src_register *sv = &tgsi_inst->Src[1].Register;
+   unsigned swiz[4] = { sv->SwizzleX, sv->SwizzleY, sv->SwizzleZ, sv->SwizzleW };
+   return nir_swizzle(b, res, swiz, 4);
+}
+
+static nir_def *
+ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
+{
+   nir_builder *b = &c->build;
+   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+   const unsigned sview = tgsi_inst->Src[1].Register.Index;
+   const enum tgsi_texture_type tex_target =
+      (sview < c->num_samp_types) ? c->samp_targets[sview] : TGSI_TEXTURE_2D;
+
+   enum glsl_sampler_dim dim;
+   bool is_shadow = false;
+   bool is_array = false;
+   get_texture_info(tex_target, &dim, &is_shadow, &is_array);
+
+   const bool has_lod = (dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS);
+
+   nir_alu_type sampler_type =
+      (sview < c->num_samp_types) ? c->samp_types[sview] : nir_type_float32;
+   nir_variable *var =
+      get_sampler_var(c, sview, dim, is_shadow, is_array,
+                      base_type_for_alu_type(sampler_type), nir_texop_txs);
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+
+   nir_tex_instr *txs = nir_tex_instr_create(b->shader, has_lod ? 2 : 1);
+   txs->op = nir_texop_txs;
+   txs->dest_type = nir_type_uint32;
+   txs->can_speculate = true;
+   txs->sampler_dim = dim;
+   txs->is_shadow = is_shadow;
+   txs->is_array = is_array;
+   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   if (has_lod) {
+      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], X));
+   }
+   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
+   nir_builder_instr_insert(b, &txs->instr);
+
+   nir_def *levels = NULL;
+   if (has_lod) {
+      nir_tex_instr *qlv = nir_tex_instr_create(b->shader, 1);
+      qlv->op = nir_texop_query_levels;
+      qlv->dest_type = nir_type_uint32;
+      qlv->can_speculate = true;
+      qlv->sampler_dim = dim;
+      qlv->is_shadow = is_shadow;
+      qlv->is_array = is_array;
+      qlv->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def_init(&qlv->instr, &qlv->def, 1, 32);
+      nir_builder_instr_insert(b, &qlv->instr);
+      levels = &qlv->def;
+   } else {
+      levels = nir_imm_int(b, 1);
+   }
+
+   return nir_vector_insert_imm(b,
+                                nir_pad_vector_imm_int(b, &txs->def, 0, 4),
+                                levels, 3);
+}
+
 static enum glsl_base_type
 get_image_base_type(struct tgsi_full_instruction *tgsi_inst)
 {
@@ -2040,13 +2265,26 @@ ttn_emit_instruction(struct ttn_compile *c)
       nir_pop_if(b, NULL);
       break;
 
+   case TGSI_OPCODE_SAMPLE:
+   case TGSI_OPCODE_SAMPLE_B:
+   case TGSI_OPCODE_SAMPLE_C:
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+   case TGSI_OPCODE_SAMPLE_D:
+   case TGSI_OPCODE_SAMPLE_I:
+   case TGSI_OPCODE_SAMPLE_L:
+      dst = ttn_sample(c, src);
+      break;
+
+   case TGSI_OPCODE_SVIEWINFO:
+      dst = ttn_sviewinfo(c, src);
+      break;
+
    default:
       if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
          dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
       } else {
-         fprintf(stderr, "unknown TGSI opcode: %s\n",
-                 tgsi_get_opcode_name(tgsi_op));
-         abort();
+         TTN_ABORT_MSG("unknown TGSI opcode: %s",
+                       tgsi_get_opcode_name(tgsi_op));
       }
       break;
    }
@@ -2375,6 +2613,9 @@ ttn_compile_init(const void *tgsi_tokens,
 
    c->num_samp_types = scan.file_max[TGSI_FILE_SAMPLER_VIEW] + 1;
    c->samp_types = rzalloc_array(c, nir_alu_type, c->num_samp_types);
+   c->samp_targets = rzalloc_array(c, enum tgsi_texture_type, c->num_samp_types);
+   for (unsigned i = 0; i < c->num_samp_types; i++)
+      c->samp_targets[i] = TGSI_TEXTURE_2D;
 
    ttn_parse_tgsi(c, tgsi_tokens);
    ttn_add_output_stores(c);
