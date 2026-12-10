@@ -71,6 +71,14 @@ update_velems(Device *pDevice)
       for (unsigned i = 0; i < state->count; i++)
          state->velems[i].src_stride = pDevice->vertex_strides[state->velems[i].vertex_buffer_index];
       cso_set_vertex_elements(pDevice->cso, state);
+   } else {
+      /* A NULL input layout means no vertex inputs (shaders that use only
+       * SV_VertexID / SV_InstanceID). Bind an empty vertex element state:
+       * leaving the old one bound is wrong, and on a new context zink then
+       * has none at all and crashes in zink_create_gfx_pipeline. */
+      struct cso_velems_state empty;
+      memset(&empty, 0, sizeof(empty));
+      cso_set_vertex_elements(pDevice->cso, &empty);
    }
 
    pDevice->velems_changed = false;

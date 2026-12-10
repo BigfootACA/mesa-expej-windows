@@ -173,6 +173,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    pipe->bind_vs_state(pipe, pDevice->empty_vs);
    pipe->bind_fs_state(pipe, pDevice->empty_fs);
+   pDevice->velems_changed = true;   /* bind an (empty) vertex element state before the first draw */
 
    pDevice->max_dual_source_render_targets =
          screen->caps.max_dual_source_render_targets;
