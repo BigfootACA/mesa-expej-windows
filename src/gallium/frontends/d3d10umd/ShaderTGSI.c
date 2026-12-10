@@ -30,6 +30,7 @@
  *    Functions for translating shaders.
  */
 
+#include <stdio.h>
 #include "Debug.h"
 #include "ShaderParse.h"
 
@@ -2300,6 +2301,11 @@ Shader_tgsi_translate(const unsigned *code,
 
    if (st_debug & ST_DEBUG_TGSI) {
       tgsi_dump(tokens, 0);
+   }
+   if (SunxiDrawLogEnabled()) {
+      fprintf(stderr, "---- TGSI %p ----\n", (const void *)tokens);
+      tgsi_dump_to_file(tokens, 0, stderr);
+      fflush(stderr);
    }
 
    return tokens;
