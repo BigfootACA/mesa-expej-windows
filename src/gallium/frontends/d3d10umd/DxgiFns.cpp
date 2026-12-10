@@ -40,8 +40,91 @@
 #include "Debug.h"
 
 #include "util/format/u_format.h"
+#include "util/box.h"
 #include "util/u_math.h"
 
+
+/*
+ * Debug frame capture: when C:\ProgramData\sunxi\dumpframes exists and its
+ * write time changed since this process last looked, save the frame being
+ * presented as C:\ProgramData\sunxi\frame-<pid>-<n>.bmp. DWM of the console
+ * session presents what HDMI scans out, DWM of an RDP session what RDP
+ * sends, so this shows exactly what the GPU path composed.
+ */
+static void
+SunxiDebugDumpPresent(struct Device *device, Resource *res)
+{
+   static FILETIME s_seen;
+   static unsigned s_frame;
+   static DWORD s_lastCheck;
+   const DWORD now = GetTickCount();
+   if (now - s_lastCheck < 250) {
+      return;
+   }
+   s_lastCheck = now;
+
+   WIN32_FILE_ATTRIBUTE_DATA fa;
+   if (!GetFileAttributesExA("C:\\ProgramData\\sunxi\\dumpframes", GetFileExInfoStandard, &fa) ||
+       CompareFileTime(&fa.ftLastWriteTime, &s_seen) == 0) {
+      return;
+   }
+   s_seen = fa.ftLastWriteTime;
+
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_resource *pr = res->resource;
+   if (!pr || util_format_get_blocksize(pr->format) != 4) {
+      return;
+   }
+   struct pipe_box box;
+   u_box_2d(0, 0, pr->width0, pr->height0, &box);
+   struct pipe_transfer *transfer = NULL;
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, pr, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!map || !transfer) {
+      return;
+   }
+
+   char path[MAX_PATH];
+   snprintf(path, sizeof(path), "C:\\ProgramData\\sunxi\\frame-%lu-%u.bmp",
+            GetCurrentProcessId(), s_frame++);
+   FILE *f = fopen(path, "wb");
+   if (f) {
+      const uint32_t w = pr->width0, h = pr->height0, rowBytes = w * 4u;
+      const uint32_t imageBytes = rowBytes * h;
+      uint8_t hdr[54] = { 'B', 'M' };
+      const uint32_t fileBytes = 54u + imageBytes;
+      memcpy(hdr + 2, &fileBytes, 4);
+      const uint32_t off = 54u, dib = 40u, planesBpp = (32u << 16) | 1u;
+      const int32_t iw = (int32_t)w, ih = -(int32_t)h;   /* top-down */
+      memcpy(hdr + 10, &off, 4);
+      memcpy(hdr + 14, &dib, 4);
+      memcpy(hdr + 18, &iw, 4);
+      memcpy(hdr + 22, &ih, 4);
+      memcpy(hdr + 26, &planesBpp, 4);
+      memcpy(hdr + 34, &imageBytes, 4);
+      fwrite(hdr, 1, sizeof(hdr), f);
+      /* BMP 32bpp is B,G,R,X: B8G8R8A8/X8 as is, R8G8B8A8 swapped. */
+      const bool swap = pr->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                        pr->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                        pr->format == PIPE_FORMAT_R8G8B8A8_SRGB;
+      uint8_t *row = (uint8_t *)malloc(rowBytes);
+      for (uint32_t y = 0; row && y < h; ++y) {
+         memcpy(row, map + (size_t)y * transfer->stride, rowBytes);
+         if (swap) {
+            for (uint32_t x = 0; x < w; ++x) {
+               const uint8_t t = row[x * 4u];
+               row[x * 4u] = row[x * 4u + 2u];
+               row[x * 4u + 2u] = t;
+            }
+         }
+         fwrite(row, 1, rowBytes, f);
+      }
+      free(row);
+      fclose(f);
+      DebugPrintf("SUNXI_UMD[pid=%lu]: dumped %ux%u fmt=%u to %s\n",
+                  GetCurrentProcessId(), w, h, (unsigned)pr->format, path);
+   }
+   pipe_texture_unmap(pipe, transfer);
+}
 
 /*
  * ----------------------------------------------------------------------
@@ -71,6 +154,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
       SunxiWddmSyncResourceToAlloc(device, pSrcResource);
+      SunxiDebugDumpPresent(device, pSrcResource);
       if (pDstResource && pDstResource->resource && pSrcResource->resource) {
          struct pipe_box box;
          box.x = 0;
