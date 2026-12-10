@@ -354,7 +354,16 @@ bool pvr_device_has_fbc(const struct pvr_device_info *dev_info)
 
 bool pvr_device_supports_fbc(const struct pvr_device_info *dev_info)
 {
+#ifdef _WIN32
+   /* sunxi WDDM: the first fragment job writing an FBC 8x8 colour target
+    * hit a firmware GUILTY_LOCKUP (context reset, FRAG DM) on the A733
+    * BXM-4-64; the KMD does not set up FBCDC. Uncompressed until it does.
+    */
+   (void)dev_info;
+   return false;
+#else
    return !PVR_IS_DEBUG_SET(NO_FBC) && pvr_device_has_fbc(dev_info);
+#endif
 }
 
 bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
