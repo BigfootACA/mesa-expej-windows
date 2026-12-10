@@ -238,10 +238,27 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    uint32_t gen = 0;
    HRESULT shareHr = S_FALSE;
    if (pResource->share_token) {
-      shareHr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_WRITE, pResource, srcMap,
-                                 transfer->stride,
-                                 (uint32_t)util_format_get_stride(res->format, box.width),
-                                 box.height, &gen);
+      const uint32_t rowBytes = (uint32_t)util_format_get_stride(res->format, box.width);
+      /*
+       * A process that opened the surface writes back only if it holds the
+       * newest published pixels. Otherwise a reader's Unmap/Copy pushed its
+       * stale (often still black) copy over the producer's frame (RDP
+       * IddCx host, 1.0.0.39).
+       */
+      uint32_t cur = 0;
+      if (pResource->wddm_opened &&
+          SUCCEEDED(SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_READ, pResource, NULL,
+                                     rowBytes, rowBytes, box.height, &cur)) &&
+          cur != 0u && cur != pResource->share_generation) {
+         shareHr = (HRESULT)0x00000002L;   /* skipped: stale */
+         gen = cur;
+      } else {
+         shareHr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_WRITE, pResource, srcMap,
+                                    transfer->stride, rowBytes, box.height, &gen);
+         if (SUCCEEDED(shareHr)) {
+            pResource->share_generation = gen;
+         }
+      }
    }
 
    /*
@@ -1492,3 +1509,82 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
 }
 
+
+
+/*
+ * DXGI RotateResourceIdentities: resource i takes the identity of resource
+ * i + 1, the last one that of resource 0. _RotateResourceIdentities moves the
+ * pixels that way by copying; the WDDM allocation behind each resource must
+ * move with them, because DXGKRNL rotates its view of which allocation backs
+ * which buffer. Without this every Present synced into one allocation while
+ * the presentation target (the RDP IddCx swap chain) cycled through all of
+ * them, and two frames in three came out black.
+ */
+struct SunxiWddmIdentity {
+   D3DKMT_HANDLE hKMResource;
+   D3DKMT_HANDLE hAllocation;
+   UINT wddm_pitch;
+   UINT wddm_width;
+   UINT wddm_height;
+   bool wddm_primary;
+   bool wddm_shared;
+   bool wddm_opened;
+   unsigned wddm_refresh_serial;
+   uint64_t share_token;
+   unsigned share_generation;
+};
+
+static void
+SunxiWddmGetIdentity(const struct Resource *r, struct SunxiWddmIdentity *id)
+{
+   id->hKMResource = r->hKMResource;
+   id->hAllocation = r->hAllocation;
+   id->wddm_pitch = r->wddm_pitch;
+   id->wddm_width = r->wddm_width;
+   id->wddm_height = r->wddm_height;
+   id->wddm_primary = r->wddm_primary;
+   id->wddm_shared = r->wddm_shared;
+   id->wddm_opened = r->wddm_opened;
+   id->wddm_refresh_serial = r->wddm_refresh_serial;
+   id->share_token = r->share_token;
+   id->share_generation = r->share_generation;
+}
+
+static void
+SunxiWddmSetIdentity(struct Resource *r, const struct SunxiWddmIdentity *id)
+{
+   r->hKMResource = id->hKMResource;
+   r->hAllocation = id->hAllocation;
+   r->wddm_pitch = id->wddm_pitch;
+   r->wddm_width = id->wddm_width;
+   r->wddm_height = id->wddm_height;
+   r->wddm_primary = id->wddm_primary;
+   r->wddm_shared = id->wddm_shared;
+   r->wddm_opened = id->wddm_opened;
+   r->wddm_refresh_serial = id->wddm_refresh_serial;
+   r->share_token = id->share_token;
+   r->share_generation = id->share_generation;
+}
+
+void
+SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count)
+{
+   if (count < 2 || !resources[0]) {
+      return;
+   }
+   struct SunxiWddmIdentity first;
+   SunxiWddmGetIdentity(resources[0], &first);
+   for (unsigned i = 0; i + 1 < count; ++i) {
+      struct SunxiWddmIdentity next;
+      SunxiWddmGetIdentity(resources[i + 1], &next);
+      SunxiWddmSetIdentity(resources[i], &next);
+   }
+   SunxiWddmSetIdentity(resources[count - 1], &first);
+
+   static volatile LONG s_diag;
+   if (InterlockedIncrement(&s_diag) <= 8) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: RotateResourceIdentities n=%u alloc0=0x%x token0=0x%llx\n",
+                  GetCurrentProcessId(), count, resources[0]->hAllocation,
+                  (unsigned long long)resources[0]->share_token);
+   }
+}

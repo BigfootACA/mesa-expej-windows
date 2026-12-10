@@ -292,6 +292,16 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
 
    pipe_resource_reference(&temp_resource, NULL);
 
+   /* The WDDM allocations rotate with the pixels (see SunxiWddmRotateIdentities). */
+   {
+      Resource *rs[32];   /* > DXGI_MAX_SWAP_CHAIN_BUFFERS */
+      const UINT n = MIN2(RotateResourceIdentities->Resources, (UINT)ARRAY_SIZE(rs));
+      for (UINT i = 0; i < n; ++i) {
+         rs[i] = CastResource(RotateResourceIdentities->pResources[i]);
+      }
+      SunxiWddmRotateIdentities(rs, n);
+   }
+
    return S_OK;
 }
 
