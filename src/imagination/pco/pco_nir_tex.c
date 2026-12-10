@@ -479,6 +479,37 @@ static unsigned filtered_sample_components(nir_shader *shader,
    return read && !(read & BITFIELD_BIT(3)) ? 3 : components;
 }
 
+/* Loads sampler state words. With a constant sampler element the load is
+ * emitted in the entry block: identical loads of the same descriptor (all
+ * texel fetches share the point sampler) are later merged, and a merge into
+ * a load inside a branch (for example a robust fetch's bounds check, or a
+ * D3D branch around the first fetch) left later samples with a phi of the
+ * real state and undef/0 on the other paths, i.e. zeroed sampler words and
+ * garbage texel fetches (corrupted Direct2D glyph geometry). A load in the
+ * entry block dominates every use, so any merge stays valid.
+ */
+static nir_def *
+load_smp_state_dominating(nir_builder *b, nir_def *elem, unsigned desc_set,
+                          unsigned binding, unsigned flags)
+{
+   nir_scalar s = nir_scalar_resolved(elem, 0);
+   if (!nir_scalar_is_const(s)) {
+      return nir_load_smp_state_pco(b, ROGUE_NUM_TEXSTATE_DWORDS, elem,
+                                    .desc_set = desc_set, .binding = binding,
+                                    .flags = flags);
+   }
+
+   nir_cursor saved = b->cursor;
+   b->cursor = nir_before_impl(b->impl);
+   nir_def *state =
+      nir_load_smp_state_pco(b, ROGUE_NUM_TEXSTATE_DWORDS,
+                             nir_imm_int(b, nir_scalar_as_uint(s)),
+                             .desc_set = desc_set, .binding = binding,
+                             .flags = flags);
+   b->cursor = saved;
+   return state;
+}
+
 static nir_def *
 fetch_in_bounds(nir_builder *b, nir_tex_instr *tex, nir_def *state, nir_def *meta)
 {
@@ -691,12 +722,11 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    }
 
    nir_def *smp_state =
-      nir_load_smp_state_pco(b,
-                             ROGUE_NUM_TEXSTATE_DWORDS,
-                             smp_elem,
-                             .desc_set = smp_desc_set,
-                             .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4 ||
+      load_smp_state_dominating(b,
+                                smp_elem,
+                                smp_desc_set,
+                                smp_binding,
+                                tex->op == nir_texop_tg4 ||
                                       (tex->backend_flags & PCO_TEX_USE_LINEAR_SAMPLER));
 
    if (native_fetch) {
@@ -1556,11 +1586,8 @@ static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data
    }
 
    unsigned smp_desc = ia ? PCO_IA_SAMPLER : PCO_POINT_SAMPLER;
-   nir_def *smp_state = nir_load_smp_state_pco(b,
-                                               ROGUE_NUM_TEXSTATE_DWORDS,
-                                               nir_imm_int(b, 0),
-                                               .desc_set = smp_desc,
-                                               .binding = smp_desc);
+   nir_def *smp_state = load_smp_state_dominating(b, nir_imm_int(b, 0),
+                                                  smp_desc, smp_desc, 0);
 
    bool native = data->common.native_texture_fetch;
    nir_def *meta = NULL;
