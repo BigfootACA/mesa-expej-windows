@@ -42,6 +42,9 @@
 #include "util/u_draw.h"
 #include <stdlib.h>
 #include "util/u_memory.h"
+#include "util/u_box.h"
+#include "util/u_inlines.h"
+#include "util/format/u_format.h"
 
 static unsigned
 ClampedUAdd(unsigned a,
@@ -108,6 +111,72 @@ SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res,
    return h;
 }
 
+/*
+ * Debug ("<pid> dump" in C:\ProgramData\sunxi\drawlog): write a sampled
+ * texture to C:\ProgramData\sunxi\dwmdump\d<draw>_s<slot>_<w>x<h>_f<fmt>.bmp,
+ * each texture once per process. 4-byte formats are written as they are
+ * (BGRA/RGBA bytes), 1-byte formats as grey. All GPU work is already done.
+ */
+static void
+SunxiDumpTextureOnce(struct pipe_context *pipe, struct pipe_resource *res, unsigned d, unsigned slot)
+{
+   static struct pipe_resource *seen[128];
+   static unsigned nseen;
+   for (unsigned i = 0; i < nseen; ++i)
+      if (seen[i] == res)
+         return;
+   if (nseen >= 128)
+      return;
+   seen[nseen++] = res;
+
+   const unsigned bpp = util_format_get_blocksize(res->format);
+   const unsigned w = res->width0, h = res->height0;
+   if ((bpp != 4 && bpp != 1) || !w || !h || w > 4096 || h > 4096)
+      return;
+   struct pipe_box box;
+   u_box_2d(0, 0, w, h, &box);
+   struct pipe_transfer *transfer = NULL;
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!map || !transfer)
+      return;
+   CreateDirectoryA("C:\\ProgramData\\sunxi\\dwmdump", NULL);
+   char path[MAX_PATH];
+   snprintf(path, sizeof(path), "C:\\ProgramData\\sunxi\\dwmdump\\p%lu_d%u_s%u_%ux%u_f%u.bmp",
+            GetCurrentProcessId(), d, slot, w, h, (unsigned)res->format);
+   FILE *f = fopen(path, "wb");
+   if (f) {
+      const uint32_t size = w * h * 4u;
+      uint8_t hdr[54] = {'B', 'M'};
+      *(uint32_t *)(hdr + 2) = 54 + size;
+      *(uint32_t *)(hdr + 10) = 54;
+      *(uint32_t *)(hdr + 14) = 40;
+      *(int32_t *)(hdr + 18) = (int32_t)w;
+      *(int32_t *)(hdr + 22) = -(int32_t)h;
+      *(uint16_t *)(hdr + 26) = 1;
+      *(uint16_t *)(hdr + 28) = 32;
+      *(uint32_t *)(hdr + 34) = size;
+      fwrite(hdr, 1, sizeof(hdr), f);
+      uint8_t *row = (uint8_t *)malloc(w * 4u);
+      for (unsigned y = 0; row && y < h; ++y) {
+         const uint8_t *s = map + y * transfer->stride;
+         if (bpp == 4) {
+            memcpy(row, s, w * 4u);
+         } else {
+            for (unsigned x = 0; x < w; ++x) {
+               row[x * 4 + 0] = row[x * 4 + 1] = row[x * 4 + 2] = s[x];
+               row[x * 4 + 3] = 255;
+            }
+         }
+         fwrite(row, 1, w * 4u, f);
+      }
+      free(row);
+      fclose(f);
+   }
+   pipe_texture_unmap(pipe, transfer);
+   SunxiDrawLog("dump d%u s%u res=%p %ux%u fmt=%u -> %s\n", d, slot, (void *)res, w, h,
+                (unsigned)res->format, f ? path : "(open failed)");
+}
+
 /* Debug (SUNXI_DRAWLOG): after all earlier work completed, hash every
  * buffer the next draw reads, to tell non-deterministic inputs apart from
  * non-deterministic execution. */
@@ -133,6 +202,13 @@ SunxiLogDrawInputs(Device *pDevice)
                 pDevice->fb.nr_cbufs ? (void *)pDevice->fb.cbufs[0].texture : NULL,
                 pDevice->fb.nr_cbufs ? (unsigned)pDevice->fb.cbufs[0].format : 0u,
                 (void *)pDevice->fb.zsbuf.texture);
+   if (SunxiDrawDumpEnabled()) {
+      for (unsigned i = 0; i < 4; ++i) {
+         struct Resource *r = pDevice->srv_owner[MESA_SHADER_FRAGMENT][i];
+         if (r && r->resource && !r->buffer)
+            SunxiDumpTextureOnce(pipe, r->resource, d, i);
+      }
+   }
    SunxiDrawLog("inputs d%u ib=%08x vb0=%08x vb1=%08x cb0=%08x cb1=%08x", d,
                 SunxiHashBuffer(pipe, pDevice->index_buffer, nm[0]),
                 SunxiHashBuffer(pipe, pDevice->vertex_buffers[0].is_user_buffer ? NULL : pDevice->vertex_buffers[0].buffer.resource, nm[1]),

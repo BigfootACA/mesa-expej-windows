@@ -39,6 +39,9 @@ DebugPrintf(const char *format, ...);
 bool
 SunxiDrawLogEnabled(void);
 
+bool
+SunxiDrawDumpEnabled(void);
+
 void
 SunxiDrawLog(const char *format, ...);
 

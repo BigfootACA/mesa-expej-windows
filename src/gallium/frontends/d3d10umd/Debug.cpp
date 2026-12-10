@@ -91,6 +91,7 @@ AssertFail(const char *expr,
  *    only that process traces.
  */
 static int s_drawlogEnv = -1;
+static bool s_drawDump;   /* "<pid> dump" in the trigger file: also dump sampled textures */
 
 static bool
 SunxiDrawLogFileOn(void)
@@ -100,12 +101,19 @@ SunxiDrawLogFileOn(void)
                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
    if (h == INVALID_HANDLE_VALUE)
       return false;
-   char buf[16] = {0};
+   char buf[32] = {0};
    DWORD got = 0;
    ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
    CloseHandle(h);
    const unsigned long pid = strtoul(buf, NULL, 10);
+   s_drawDump = strstr(buf, "dump") != NULL;
    return pid == 0 || pid == GetCurrentProcessId();
+}
+
+bool
+SunxiDrawDumpEnabled(void)
+{
+   return SunxiDrawLogEnabled() && s_drawDump;
 }
 
 bool
