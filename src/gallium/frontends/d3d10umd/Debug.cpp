@@ -82,17 +82,49 @@ AssertFail(const char *expr,
 }
 
 
-/* Per-process draw trace to stderr, enabled with SUNXI_DRAWLOG=1 in the
- * environment (only set by test programs, never by DWM). */
+/*
+ * Per-process draw trace.
+ *  - SUNXI_DRAWLOG=1 in the environment (test programs): to stderr.
+ *  - C:\ProgramData\sunxi\drawlog exists (DWM and other processes that
+ *    cannot be restarted with a new environment): to the debugger, toggled
+ *    at run time (checked once a second). If the file holds a decimal pid,
+ *    only that process traces.
+ */
+static int s_drawlogEnv = -1;
+
+static bool
+SunxiDrawLogFileOn(void)
+{
+   HANDLE h = CreateFileA("C:\\ProgramData\\sunxi\\drawlog", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h == INVALID_HANDLE_VALUE)
+      return false;
+   char buf[16] = {0};
+   DWORD got = 0;
+   ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
+   CloseHandle(h);
+   const unsigned long pid = strtoul(buf, NULL, 10);
+   return pid == 0 || pid == GetCurrentProcessId();
+}
+
 bool
 SunxiDrawLogEnabled(void)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
+   if (s_drawlogEnv < 0) {
       const char *v = getenv("SUNXI_DRAWLOG");
-      enabled = v && *v && *v != '0';
+      s_drawlogEnv = v && *v && *v != '0';
    }
-   return enabled != 0;
+   if (s_drawlogEnv)
+      return true;
+   static ULONGLONG lastCheck;
+   static bool fileOn;
+   const ULONGLONG now = GetTickCount64();
+   if (now - lastCheck >= 1000) {
+      lastCheck = now;
+      fileOn = SunxiDrawLogFileOn();
+   }
+   return fileOn;
 }
 
 void
@@ -102,7 +134,15 @@ SunxiDrawLog(const char *format, ...)
       return;
    va_list ap;
    va_start(ap, format);
-   vfprintf(stderr, format, ap);
+   if (s_drawlogEnv) {
+      vfprintf(stderr, format, ap);
+      fflush(stderr);
+   } else {
+      char buf[1024];
+      int n = snprintf(buf, sizeof(buf), "SUNXI_DRAW[%lu]: ", GetCurrentProcessId());
+      if (n > 0 && n < (int)sizeof(buf))
+         vsnprintf(buf + n, sizeof(buf) - n, format, ap);
+      OutputDebugStringA(buf);
+   }
    va_end(ap);
-   fflush(stderr);
 }

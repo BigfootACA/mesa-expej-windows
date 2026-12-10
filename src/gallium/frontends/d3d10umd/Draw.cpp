@@ -127,6 +127,12 @@ SunxiLogDrawInputs(Device *pDevice)
    const char *const tags[6] = {"ib", "vb0", "vb1", "cb0", "cb1", "srv"};
    for (unsigned i = 0; i < 6; ++i)
       snprintf(nm[i], sizeof(nm[i]), "d%u_%s", d, tags[i]);
+   SunxiDrawLog("fb d%u %ux%u ncb=%u rt0=%p fmt=%u zs=%p\n", d,
+                (unsigned)pDevice->fb.width, (unsigned)pDevice->fb.height,
+                (unsigned)pDevice->fb.nr_cbufs,
+                pDevice->fb.nr_cbufs ? (void *)pDevice->fb.cbufs[0].texture : NULL,
+                pDevice->fb.nr_cbufs ? (unsigned)pDevice->fb.cbufs[0].format : 0u,
+                (void *)pDevice->fb.zsbuf.texture);
    SunxiDrawLog("inputs d%u ib=%08x vb0=%08x vb1=%08x cb0=%08x cb1=%08x", d,
                 SunxiHashBuffer(pipe, pDevice->index_buffer, nm[0]),
                 SunxiHashBuffer(pipe, pDevice->vertex_buffers[0].is_user_buffer ? NULL : pDevice->vertex_buffers[0].buffer.resource, nm[1]),
