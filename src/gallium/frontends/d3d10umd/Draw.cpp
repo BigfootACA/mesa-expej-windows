@@ -82,6 +82,12 @@ ResolveState(Device *pDevice)
 {
    /* Every draw: pick up new content of surfaces shared by other processes. */
    SunxiWddmRefreshBoundShared(pDevice);
+   /* ... and the render targets this draw writes now differ from their allocation. */
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+      if (pDevice->rt_resources[i]) {
+         pDevice->rt_resources[i]->wddm_dirty = true;
+      }
+   }
 
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
        pDevice->bound_vs->state.tokens) {

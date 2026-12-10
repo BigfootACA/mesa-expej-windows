@@ -239,6 +239,26 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                              pipe_surface_width(surface),
                              pipe_surface_height(surface),
                              true);
+
+   /*
+    * A cleared shared surface has new content. While bound as a render
+    * target it is published when unbound or flushed; a clear of an unbound
+    * one (D2D/DComp) would otherwise never reach other processes.
+    */
+   Device *pDevice = CastDevice(hDevice);
+   RenderTargetView *rtv = CastRenderTargetView(hRenderTargetView);
+   Resource *owner = rtv ? rtv->owner_resource : NULL;
+   if (pDevice && pDevice->has_wddm_context && owner && owner->hAllocation) {
+      owner->wddm_dirty = true;
+      bool bound = false;
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+         bound = bound || pDevice->rt_resources[i] == owner;
+      }
+      if (!bound && owner->wddm_shared && !owner->wddm_present) {
+         pipe->flush(pipe, NULL, 0);
+         SunxiWddmSyncResourceToAlloc(pDevice, owner);
+      }
+   }
 }
 
 
@@ -751,7 +771,10 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
    if (pDevice->has_wddm_context) {
       for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
          Resource *oldRt = pDevice->rt_resources[i];
-         if (oldRt && oldRt->hAllocation && oldRt->wddm_shared) {
+         /* Swap chain buffers are published at Present only: a mid-frame
+          * copy showed half-composed DWM frames over RDP. */
+         if (oldRt && oldRt->hAllocation && oldRt->wddm_shared &&
+             oldRt->wddm_dirty && !oldRt->wddm_present) {
             pipe->flush(pipe, NULL, 0);
             SunxiWddmSyncResourceToAlloc(pDevice, oldRt);
          }

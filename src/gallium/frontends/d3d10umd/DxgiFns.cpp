@@ -400,7 +400,9 @@ _ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pData)
       Resource *pRes = CastResource(pData->hResource);
       if (device && device->pipe) {
          device->pipe->flush(device->pipe, NULL, 0);
-         if (device->has_wddm_context && pRes && pRes->hAllocation) {
+         /* Only content this process changed: a reader resolving what it
+          * opened must not republish its copy. */
+         if (device->has_wddm_context && pRes && pRes->hAllocation && pRes->wddm_dirty) {
             SunxiWddmSyncResourceToAlloc(device, pRes);
          }
       }

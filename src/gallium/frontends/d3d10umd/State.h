@@ -188,6 +188,10 @@ struct Resource
     * generation this process last pulled (consumers). */
    uint64_t share_token;
    unsigned share_generation;
+   /* Pipe content changed since the last SyncToAlloc (draw, clear, CPU map). */
+   bool wddm_dirty;
+   /* Swap chain buffer (BIND_PRESENT): published at Present only, never mid-frame. */
+   bool wddm_present;
 };
 
 

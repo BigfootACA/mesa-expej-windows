@@ -278,6 +278,7 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                   colored, center);
    }
    pipe_texture_unmap(pipe, transfer);
+   pResource->wddm_dirty = false;
 }
 
 void
@@ -751,6 +752,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_primary = isPrimary;
          pResource->wddm_shared = isShared || isPresent;
          pResource->share_token = priv.share_token;
+         pResource->wddm_present = isPresent;
       } else if (isPrimary) {
          pipe_resource_reference(&pResource->resource, NULL);
          SetError(hDevice, E_OUTOFMEMORY);
@@ -1130,6 +1132,7 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
    assert(SubResource < pResource->NumSubResources);
 
    if (pResource->transfers[SubResource]) {
+      const bool wrote = (pResource->transfers[SubResource]->usage & PIPE_MAP_WRITE) != 0;
       if (pResource->buffer) {
          pipe_buffer_unmap(pipe, pResource->transfers[SubResource]);
       } else {
@@ -1137,8 +1140,12 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
       }
       pResource->transfers[SubResource] = NULL;
       /* CPU writes through Map land in the pipe resource; mirror them to
-       * the WDDM allocation (no-op for resources without one). */
-      SunxiWddmSyncResourceToAlloc(CastDevice(hDevice), pResource);
+       * the WDDM allocation (no-op for resources without one). A read-only
+       * map changed nothing: do not republish (a reader would push its copy
+       * over the producer's). */
+      if (wrote) {
+         SunxiWddmSyncResourceToAlloc(CastDevice(hDevice), pResource);
+      }
    }
 }
 
@@ -1532,6 +1539,7 @@ struct SunxiWddmIdentity {
    unsigned wddm_refresh_serial;
    uint64_t share_token;
    unsigned share_generation;
+   bool wddm_dirty;
 };
 
 static void
@@ -1548,6 +1556,7 @@ SunxiWddmGetIdentity(const struct Resource *r, struct SunxiWddmIdentity *id)
    id->wddm_refresh_serial = r->wddm_refresh_serial;
    id->share_token = r->share_token;
    id->share_generation = r->share_generation;
+   id->wddm_dirty = r->wddm_dirty;
 }
 
 static void
@@ -1564,6 +1573,7 @@ SunxiWddmSetIdentity(struct Resource *r, const struct SunxiWddmIdentity *id)
    r->wddm_refresh_serial = id->wddm_refresh_serial;
    r->share_token = id->share_token;
    r->share_generation = id->share_generation;
+   r->wddm_dirty = id->wddm_dirty;
 }
 
 void

@@ -509,7 +509,8 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
    if (pDevice->has_wddm_context) {
       for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
          Resource *rt = pDevice->rt_resources[i];
-         if (rt && rt->hAllocation && (rt->wddm_shared || rt->wddm_primary)) {
+         if (rt && rt->hAllocation && (rt->wddm_shared || rt->wddm_primary) &&
+             rt->wddm_dirty && !rt->wddm_present) {
             SunxiWddmSyncResourceToAlloc(pDevice, rt);
          }
       }
