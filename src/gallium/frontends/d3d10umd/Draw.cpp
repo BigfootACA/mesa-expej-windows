@@ -34,6 +34,7 @@
 #include "Draw.h"
 #include "State.h"
 #include "Shader.h"
+#include "Resource.h"
 
 #include "Debug.h"
 
@@ -79,6 +80,9 @@ update_velems(Device *pDevice)
 static void
 ResolveState(Device *pDevice)
 {
+   /* Every draw: pick up new content of surfaces shared by other processes. */
+   SunxiWddmRefreshBoundShared(pDevice);
+
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
        pDevice->bound_vs->state.tokens) {
       Shader *gs = pDevice->bound_empty_gs;

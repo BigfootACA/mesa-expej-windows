@@ -97,6 +97,12 @@ struct Device
    HANDLE hContext;
    bool has_wddm_context;
    struct Resource *rt_resources[PIPE_MAX_COLOR_BUFS];
+   /* Resource behind each bound shader resource view, to refresh resources
+    * opened from another process (DWM sampling app/LogonUI surfaces) at
+    * draw time: the runtime filters redundant SetShaderResources calls. */
+   struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   /* Bumped by _Present: shared sources are refreshed at most once per frame. */
+   unsigned present_serial;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -174,6 +180,8 @@ struct Resource
    bool wddm_primary;
    bool wddm_shared;
    bool wddm_opened;
+   /* Device::present_serial + 1 when last refreshed from the allocation (0 = never). */
+   unsigned wddm_refresh_serial;
 };
 
 

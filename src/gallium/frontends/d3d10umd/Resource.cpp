@@ -182,6 +182,31 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
    pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
 }
 
+/*
+ * Before a draw: refresh every bound shader resource that was opened from
+ * another process (DWM composing LogonUI/explorer/app surfaces) from its
+ * WDDM allocation, once per presented frame. Binding alone is not enough:
+ * the runtime drops redundant SetShaderResources calls, so a surface bound
+ * once kept the (empty) content it had then and DWM composed black.
+ */
+void
+SunxiWddmRefreshBoundShared(struct Device *pDevice)
+{
+   if (!pDevice || !pDevice->has_wddm_context) {
+      return;
+   }
+   const unsigned want = pDevice->present_serial + 1;
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         struct Resource *r = pDevice->srv_owner[s][i];
+         if (r && r->wddm_opened && r->hAllocation && r->wddm_refresh_serial != want) {
+            SunxiWddmSyncResourceFromAlloc(pDevice, r);
+            r->wddm_refresh_serial = want;
+         }
+      }
+   }
+}
+
 
 /*
  * ----------------------------------------------------------------------
@@ -718,6 +743,16 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Resource *pResource = CastResource(hResource);
 
+   /* Never leave a dangling pointer for SunxiWddmRefreshBoundShared. */
+   Device *pDevice = CastDevice(hDevice);
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         if (pDevice->srv_owner[s][i] == pResource) {
+            pDevice->srv_owner[s][i] = NULL;
+         }
+      }
+   }
+
    if (pResource->so_target) {
       pipe_so_target_reference(&pResource->so_target, NULL);
    }
@@ -736,7 +771,6 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
 
    pipe_resource_reference(&pResource->resource, NULL);
 
-   Device *pDevice = CastDevice(hDevice);
    if (pDevice->has_wddm_context && pResource->hAllocation &&
        pDevice->KTCallbacks.pfnDeallocateCb) {
       D3DDDICB_DEALLOCATE deallocCb;

@@ -239,9 +239,11 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
       if (srv && srv->owner_resource && pDevice->has_wddm_context &&
           srv->owner_resource->wddm_opened && srv->owner_resource->hAllocation) {
          SunxiWddmSyncResourceFromAlloc(pDevice, srv->owner_resource);
+         srv->owner_resource->wddm_refresh_serial = pDevice->present_serial + 1;
       }
       if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
          sampler_views[Offset + i] = sampler_view;
+         pDevice->srv_owner[shader_type][Offset + i] = srv ? srv->owner_resource : NULL;
       } else {
          if (sampler_view) {
             LOG_UNSUPPORTED(true);

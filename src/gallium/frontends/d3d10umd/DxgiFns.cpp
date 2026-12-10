@@ -65,6 +65,8 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
 
    device->pipe->flush(device->pipe, NULL, 0);
+   /* New frame: shared sources get refreshed again at their next draw. */
+   device->present_serial++;
 
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
