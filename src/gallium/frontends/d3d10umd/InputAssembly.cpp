@@ -127,6 +127,7 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
 
    Device *pDevice = CastDevice(hDevice);
    unsigned i;
+   const bool use_dummy = pDevice->pipe->screen->caps.user_vertex_buffers;
 
    for (i = 0; i < NumBuffers; i++) {
       struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[StartBuffer + i];
@@ -157,9 +158,9 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
          vb->buffer_offset = 0;
          if (!vb->is_user_buffer) {
             pipe_resource_reference(&vb->buffer.resource, NULL);
-            vb->is_user_buffer = true;
+            vb->is_user_buffer = use_dummy;
          }
-         vb->buffer.user = dummy;
+         vb->buffer.user = use_dummy ? dummy : NULL;
       }
    }
 
@@ -170,8 +171,8 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
       if (!vb->is_user_buffer && !vb->buffer.resource) {
          pDevice->vertex_strides[i] = 0;
          vb->buffer_offset = 0;
-         vb->is_user_buffer = true;
-         vb->buffer.user = dummy;
+         vb->is_user_buffer = use_dummy;
+         vb->buffer.user = use_dummy ? dummy : NULL;
       }
    }
 
