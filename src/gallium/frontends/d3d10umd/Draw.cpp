@@ -38,7 +38,9 @@
 
 #include "Debug.h"
 
+#include "util/os_time.h"
 #include "util/u_draw.h"
+#include <stdlib.h>
 #include "util/u_memory.h"
 
 static unsigned
@@ -80,6 +82,22 @@ update_velems(Device *pDevice)
 static void
 ResolveState(Device *pDevice)
 {
+   /* Debug: SUNXI_DRAWFLUSH=1 (test processes only) finishes all earlier GPU
+    * work before every draw, so consecutive draws never overlap. */
+   static int drawflush = -1;
+   if (drawflush < 0) {
+      const char *v = getenv("SUNXI_DRAWFLUSH");
+      drawflush = v && *v && *v != '0';
+   }
+   if (drawflush) {
+      struct pipe_fence_handle *fence = NULL;
+      pDevice->pipe->flush(pDevice->pipe, &fence, 0);
+      if (fence) {
+         pDevice->pipe->screen->fence_finish(pDevice->pipe->screen, NULL, fence,
+                                             OS_TIMEOUT_INFINITE);
+         pDevice->pipe->screen->fence_reference(pDevice->pipe->screen, &fence, NULL);
+      }
+   }
    /* Every draw: pick up new content of surfaces shared by other processes. */
    SunxiWddmRefreshBoundShared(pDevice);
    /* ... and the render targets this draw writes now differ from their allocation. */
