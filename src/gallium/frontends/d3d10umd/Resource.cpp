@@ -171,6 +171,32 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
    box.height = res->height0;
    box.depth = 1;
 
+   /*
+    * First refreshes of each process: what the shared allocation held when
+    * this (consumer) process pulled it in. Pairs with the producer's
+    * "SyncToAlloc" lines (same alloc handle space differs per process, so
+    * match by size and time).
+    */
+   static volatile LONG s_diagFrom;
+   if (util_format_get_blocksize(res->format) == 4 && InterlockedIncrement(&s_diagFrom) <= 32) {
+      unsigned colored = 0, samples = 0;
+      for (unsigned gy = 0; gy < 16; ++gy) {
+         const unsigned y = (box.height - 1) * gy / 15;
+         const uint32_t *row = (const uint32_t *)((const uint8_t *)lockCb.pData + (size_t)y * pResource->wddm_pitch);
+         for (unsigned gx = 0; gx < 16; ++gx) {
+            const uint32_t px = row[(box.width - 1) * gx / 15];
+            ++samples;
+            if (px != 0u && px != 0xff000000u) ++colored;
+         }
+      }
+      const uint32_t center = ((const uint32_t *)((const uint8_t *)lockCb.pData +
+                               (size_t)(box.height / 2) * pResource->wddm_pitch))[box.width / 2];
+      DebugPrintf("SUNXI_UMD[pid=%lu]: SyncFromAlloc %ux%u fmt=%u alloc=0x%llx opened=%u serial=%u colored=%u/%u center=0x%08x\n",
+                  GetCurrentProcessId(), box.width, box.height, (unsigned)res->format,
+                  (unsigned long long)pResource->hAllocation, pResource->wddm_opened ? 1u : 0u,
+                  pDevice->present_serial, colored, samples, center);
+   }
+
    pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box,
                          lockCb.pData, pResource->wddm_pitch,
                          pResource->wddm_pitch * box.height);
@@ -659,6 +685,13 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
        !pOpenResource->pOpenAllocationInfo ||
        !pOpenResource->pOpenAllocationInfo[0].pPrivateDriverData ||
        pOpenResource->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(SUNXI_WDDM_ALLOC_PRIV)) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: OpenResource FAILED: allocations=%u priv=%p privSize=%u (need %u)\n",
+                  GetCurrentProcessId(), pOpenResource ? pOpenResource->NumAllocations : 0u,
+                  (pOpenResource && pOpenResource->pOpenAllocationInfo) ?
+                     pOpenResource->pOpenAllocationInfo[0].pPrivateDriverData : NULL,
+                  (pOpenResource && pOpenResource->pOpenAllocationInfo) ?
+                     pOpenResource->pOpenAllocationInfo[0].PrivateDriverDataSize : 0u,
+                  (unsigned)sizeof(SUNXI_WDDM_ALLOC_PRIV));
       SetError(hDevice, E_INVALIDARG);
       return;
    }
@@ -666,9 +699,15 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    const D3DDDI_OPENALLOCATIONINFO *info = &pOpenResource->pOpenAllocationInfo[0];
    const SUNXI_WDDM_ALLOC_PRIV *priv = (const SUNXI_WDDM_ALLOC_PRIV *)info->pPrivateDriverData;
    if (priv->magic != SUNXI_WDDM_ALLOC_MAGIC || priv->width == 0 || priv->height == 0) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: OpenResource FAILED: magic=0x%08x %ux%u\n",
+                  GetCurrentProcessId(), (unsigned)priv->magic, (unsigned)priv->width, (unsigned)priv->height);
       SetError(hDevice, E_INVALIDARG);
       return;
    }
+   DebugPrintf("SUNXI_UMD[pid=%lu]: OpenResource %ux%u fmt=%u alloc=0x%llx allocations=%u\n",
+               GetCurrentProcessId(), (unsigned)priv->width, (unsigned)priv->height,
+               (unsigned)priv->dxgi_format, (unsigned long long)info->hAllocation,
+               (unsigned)pOpenResource->NumAllocations);
 
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_screen *screen = pipe->screen;
