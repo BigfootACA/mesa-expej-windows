@@ -212,9 +212,13 @@ static void pco_instr_to_igrp(pco_builder *b,
       instr->num_srcs = instr->num_dests = 1;
    }
    unsigned flush_id = instr->op == PCO_OP_FLUSH_P0 ? instr->reuse_fence_id : 0;
+   /* Many map functions (pco_mbyp2_map_igrp and 75 others) replace the
+    * instruction and pco_instr_delete() it: never touch instr after mapping. */
+   const enum pco_op op = instr->op;
    pco_map_igrp(igrp, instr);
-   if (instr->op == PCO_OP_F16SOP_SRC_ALPHA_SCALE ||
-       instr->op == PCO_OP_F16SOP_SRC_ALPHA_STORE) {
+   instr = NULL;
+   if (op == PCO_OP_F16SOP_SRC_ALPHA_SCALE ||
+       op == PCO_OP_F16SOP_SRC_ALPHA_STORE) {
       /* Both recipes read only S0; the source RGB comes from the fixed
        * selection in the operation itself. */
       igrp->variant.upper_src = PCO_SRC_NONE;
