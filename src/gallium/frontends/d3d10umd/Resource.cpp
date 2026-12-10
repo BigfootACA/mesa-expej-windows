@@ -45,6 +45,9 @@
 #include "util/u_surface.h"
 #include "util/format/u_format.h"
 
+static void SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
+                                 const uint8_t *p, uint32_t stride, unsigned w, unsigned h);
+
 static D3DDDIFORMAT
 sunxi_dxgi_to_d3dddi_format(DXGI_FORMAT fmt)
 {
