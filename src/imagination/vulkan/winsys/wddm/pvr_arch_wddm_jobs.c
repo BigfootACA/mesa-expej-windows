@@ -18,6 +18,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
+#include "util/log.h"
 #include "vk_log.h"
 
 /* ---- FreeList ---- */
@@ -411,6 +412,7 @@ VkResult PVR_PER_ARCH(wddm_winsys_compute_submit)(
    uint64_t sig_fence = 0ULL;
    int32_t st = SunxiWddmSubmit(wddm_ws->adapter, &sub, &cmd, NULL, &sig_fence);
    if (st != 0) {
+      mesa_loge("pvr-wddm: SunxiWddmSubmit(CDM) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
       return vk_errorf(NULL,
                        VK_ERROR_DEVICE_LOST,
                        "SunxiWddmSubmit(CDM) failed (0x%08x)",
@@ -582,6 +584,7 @@ VkResult PVR_PER_ARCH(wddm_winsys_transfer_submit)(
 
       int32_t st = SunxiWddmSubmit(wddm_ws->adapter, &sub, &cmd, NULL, &last_sig);
       if (st != 0) {
+         mesa_loge("pvr-wddm: SunxiWddmSubmit(TQ_3D) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
          return vk_errorf(NULL,
                           VK_ERROR_DEVICE_LOST,
                           "SunxiWddmSubmit(TQ_3D) failed (0x%08x)",
@@ -872,6 +875,7 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
    int32_t st =
       SunxiWddmSubmit(wddm_ws->adapter, &sub, &geom_cmd, frag_ptr, &sig_fence);
    if (st != 0) {
+      mesa_loge("pvr-wddm: SunxiWddmSubmit(Render) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
       return vk_errorf(NULL,
                        VK_ERROR_DEVICE_LOST,
                        "SunxiWddmSubmit(Render) failed (0x%08x)",

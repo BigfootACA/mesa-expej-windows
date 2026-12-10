@@ -9,6 +9,8 @@
 #include "pvr_wddm.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include <inttypes.h>
+#include "util/log.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 
@@ -107,6 +109,8 @@ static VkResult pvr_wddm_sync_poll_one(struct vk_sync *sync,
    if (st == (int32_t)0xC00000B5u) /* STATUS_IO_TIMEOUT */
       return VK_TIMEOUT;
 
+   mesa_loge("pvr-wddm: fence wait failed seq=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x -> DEVICE_LOST",
+             wsync->fence_seq, completed, (uint32_t)st);
    return vk_errorf(NULL,
                     VK_ERROR_DEVICE_LOST,
                     "WDDM fence wait failed (NTSTATUS 0x%08x)",

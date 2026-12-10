@@ -299,8 +299,11 @@ VkResult pvr_wddm_winsys_null_job_submit(struct pvr_winsys *ws,
    if (max_fence != 0ULL) {
       uint64_t completed = 0ULL;
       int32_t st = SunxiWddmFenceWait(wddm_ws->adapter, max_fence, 5000u, &completed);
-      if (st != 0)
+      if (st != 0) {
+         mesa_loge("pvr-wddm: idle wait fence=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x (5 s) -> DEVICE_LOST",
+                   max_fence, completed, (uint32_t)st);
          return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      }
    }
 
    if (signal_sync && signal_sync->sync) {
