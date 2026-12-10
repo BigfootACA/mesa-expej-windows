@@ -267,7 +267,7 @@ zink_context_destroy(struct pipe_context *pctx)
 
    zink_descriptors_deinit(ctx);
 
-   if (!(ctx->flags & ZINK_CONTEXT_COPY_ONLY))
+   if (!(ctx->flags & ZINK_CONTEXT_COPY_ONLY) && screen->base.num_contexts > 0)
       p_atomic_dec(&screen->base.num_contexts);
 
    util_dynarray_foreach(&ctx->di.global_bindings, struct pipe_resource *, res) {
@@ -5763,8 +5763,10 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 
    if (!is_copy_only) {
       ctx->blitter = util_blitter_create(&ctx->base);
-      if (!ctx->blitter)
+      if (!ctx->blitter) {
+         mesa_loge("ZINK: zink_context_create failed: util_blitter_create returned NULL");
          goto fail;
+      }
       if (screen->driver_workarounds.inconsistent_interpolation)
          ctx->blitter->draw_rectangle = zink_draw_rectangle;
    }
@@ -5833,12 +5835,16 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (!is_copy_only) {
       ctx->dummy_xfb_buffer = pipe_buffer_create(&screen->base,
          PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_IMMUTABLE, sizeof(data));
-      if (!ctx->dummy_xfb_buffer)
+      if (!ctx->dummy_xfb_buffer) {
+         mesa_loge("ZINK: zink_context_create failed: dummy_xfb_buffer pipe_buffer_create returned NULL");
          goto fail;
+      }
    }
    if (!is_copy_only) {
-      if (!zink_descriptors_init(ctx))
+      if (!zink_descriptors_init(ctx)) {
+         mesa_loge("ZINK: zink_context_create failed: zink_descriptors_init returned false");
          goto fail;
+      }
    }
 
    if (!is_copy_only && !is_compute_only) {
@@ -5885,8 +5891,10 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    }
 
    zink_start_batch(ctx);
-   if (!ctx->bs)
+   if (!ctx->bs) {
+      mesa_loge("ZINK: zink_context_create failed: zink_start_batch left ctx->bs == NULL");
       goto fail;
+   }
 
    if (screen->compact_descriptors)
       ctx->invalidate_descriptor_state = zink_context_invalidate_descriptor_state_compact;

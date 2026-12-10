@@ -388,8 +388,10 @@ create_batch_state(struct zink_context *ctx)
    simple_mtx_init(&bs->exportable_lock, mtx_plain);
    memset(&bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
 
-   if (!zink_batch_descriptor_init(screen, bs))
+   if (!zink_batch_descriptor_init(screen, bs)) {
+      mesa_loge("ZINK: create_batch_state failed: zink_batch_descriptor_init returned false");
       goto fail;
+   }
 
    util_queue_fence_init(&bs->flush_completed);
 

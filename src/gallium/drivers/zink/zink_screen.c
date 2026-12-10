@@ -3935,6 +3935,9 @@ void VKAPI_PTR zink_stub_function_not_loaded()
    /* this will be used by the zink_verify_*_extensions() functions on a
     * release build
     */
+#ifdef _WIN32
+   OutputDebugStringA("SUNXI_UMD: ZINK stub_function_not_loaded abort!\n");
+#endif
    mesa_loge("ZINK: a Vulkan function was called without being loaded");
    abort();
 }
