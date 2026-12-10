@@ -725,7 +725,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       priv.usage = pCreateResource->Usage;
       priv.vidpn_source_id = isPrimary ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0u;
       priv.size_bytes = sz;
-      priv.share_token = isShared ? SunxiNewShareToken() : 0u;
+      /*
+       * Swapchain buffers get a token too: a blt-model present
+       * (DXGI_SWAP_EFFECT_DISCARD/SEQUENTIAL) is copied by the KMD from the
+       * back buffer's share-store entry into the window's redirection
+       * surface, which DWM reads by token. _Present publishes the back
+       * buffer before pfnPresentCb.
+       */
+      priv.share_token = (isShared || isPresent) ? SunxiNewShareToken() : 0u;
 
       D3DDDI_ALLOCATIONINFO allocInfo;
       memset(&allocInfo, 0, sizeof(allocInfo));
