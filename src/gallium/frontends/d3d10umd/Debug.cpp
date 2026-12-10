@@ -101,13 +101,33 @@ SunxiDrawLogFileOn(void)
                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
    if (h == INVALID_HANDLE_VALUE)
       return false;
-   char buf[32] = {0};
+   char buf[64] = {0};
    DWORD got = 0;
    ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
    CloseHandle(h);
-   const unsigned long pid = strtoul(buf, NULL, 10);
    s_drawDump = strstr(buf, "dump") != NULL;
-   return pid == 0 || pid == GetCurrentProcessId();
+   /* First word: a pid (0 = every process) or an executable name such as
+    * "taskmgr.exe", which also catches a process before its pid is known. */
+   char word[48] = {0};
+   unsigned n = 0;
+   while (buf[n] && buf[n] != ' ' && buf[n] != '\r' && buf[n] != '\n' && n < sizeof(word) - 1) {
+      word[n] = buf[n];
+      ++n;
+   }
+   if (word[0] >= '0' && word[0] <= '9') {
+      const unsigned long pid = strtoul(word, NULL, 10);
+      return pid == 0 || pid == GetCurrentProcessId();
+   }
+   /* "taskmgr.exe,dwm.exe": any of several comma-separated names */
+   char exe[MAX_PATH] = {0};
+   GetModuleFileNameA(NULL, exe, sizeof(exe));
+   const char *base = strrchr(exe, '\\');
+   base = base ? base + 1 : exe;
+   for (char *name = strtok(word, ","); name; name = strtok(NULL, ",")) {
+      if (_stricmp(base, name) == 0)
+         return true;
+   }
+   return false;
 }
 
 bool

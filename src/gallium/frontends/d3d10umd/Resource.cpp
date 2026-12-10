@@ -179,12 +179,51 @@ SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
       pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, buf, rowBytes,
                             (uintptr_t)rowBytes * h);
       pResource->share_generation = gen;
+      if (util_format_get_blocksize(res->format) == 4)
+         SunxiDumpSharePixels("read", pResource->share_token, gen, buf, rowBytes, w, h);
    } else if (InterlockedIncrement(&s_diag) <= 32) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: share read FAILED hr=0x%08lx token=0x%llx\n",
                   GetCurrentProcessId(), (unsigned long)hr,
                   (unsigned long long)pResource->share_token);
    }
    free(buf);
+}
+
+/*
+ * Debug dump mode (see Debug.cpp): write 4-byte pixels published to or read
+ * from the share store as BMPs, at most 40 per process, to compare what a
+ * producer publishes with what a consumer (DWM) receives.
+ */
+static void
+SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
+                     const uint8_t *p, uint32_t stride, unsigned w, unsigned h)
+{
+   static volatile LONG s_dumps;
+   if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiDrawDumpEnabled() ||
+       InterlockedIncrement(&s_dumps) > 40)
+      return;
+   CreateDirectoryA("C:\\ProgramData\\sunxi\\dwmdump", NULL);
+   char path[MAX_PATH];
+   snprintf(path, sizeof(path), "C:\\ProgramData\\sunxi\\dwmdump\\p%lu_%s_%llx_g%u_%ux%u.bmp",
+            GetCurrentProcessId(), what, (unsigned long long)token, gen, w, h);
+   FILE *f = fopen(path, "wb");
+   if (!f)
+      return;
+   const uint32_t size = w * h * 4u;
+   uint8_t hdr[54] = {'B', 'M'};
+   *(uint32_t *)(hdr + 2) = 54 + size;
+   *(uint32_t *)(hdr + 10) = 54;
+   *(uint32_t *)(hdr + 14) = 40;
+   *(int32_t *)(hdr + 18) = (int32_t)w;
+   *(int32_t *)(hdr + 22) = -(int32_t)h;
+   *(uint16_t *)(hdr + 26) = 1;
+   *(uint16_t *)(hdr + 28) = 32;
+   *(uint32_t *)(hdr + 34) = size;
+   fwrite(hdr, 1, sizeof(hdr), f);
+   for (unsigned y = 0; y < h; ++y)
+      fwrite(p + (size_t)y * stride, 1, w * 4u, f);
+   fclose(f);
+   SunxiDrawLog("share-dump %s token=%llx gen=%u -> %s\n", what, (unsigned long long)token, gen, path);
 }
 
 void
@@ -257,6 +296,9 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                                     transfer->stride, rowBytes, box.height, &gen);
          if (SUCCEEDED(shareHr)) {
             pResource->share_generation = gen;
+            if (util_format_get_blocksize(res->format) == 4)
+               SunxiDumpSharePixels("pub", pResource->share_token, gen, (const uint8_t *)srcMap,
+                                    transfer->stride, box.width, box.height);
          }
       }
    }
