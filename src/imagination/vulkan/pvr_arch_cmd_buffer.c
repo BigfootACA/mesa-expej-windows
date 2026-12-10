@@ -9126,7 +9126,8 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    if (header.vs_other_present) {
-      const uint32_t usc_unified_store_size_in_bytes = vs_data->common.vtxins
+      uint32_t vtxins_pad = getenv("SUNXI_VS_TEMPS_PAD") ? (uint32_t)atoi(getenv("SUNXI_VS_TEMPS_PAD")) : 0U;
+      const uint32_t usc_unified_store_size_in_bytes = (vs_data->common.vtxins + vtxins_pad)
                                                        << 2;
 
       pvr_csb_emit (csb, VDMCTRL_VDM_STATE3, state3) {

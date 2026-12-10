@@ -31,6 +31,7 @@
  * Upstream contributions in this file by Ashish Chauhan, Simon Perretta.
  */
 
+#include <stdlib.h>
 #include "pvr_pipeline.h"
 
 #include <assert.h>
@@ -454,6 +455,9 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
                 input.dma_count, robust_vertex_inputs);
 
    uint32_t usc_temp_count = shader_data->common.temps;
+   /* Debug A/B: SUNXI_VS_TEMPS_PAD=n gives every VS instance n extra temps. */
+   if (getenv("SUNXI_VS_TEMPS_PAD"))
+      usc_temp_count += (uint32_t)atoi(getenv("SUNXI_VS_TEMPS_PAD"));
    struct pvr_pds_attrib_program *const programs_out = *programs_out_ptr;
    VkResult result;
 
