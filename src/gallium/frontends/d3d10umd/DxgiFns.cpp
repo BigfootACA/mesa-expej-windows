@@ -40,6 +40,7 @@
 #include "Debug.h"
 
 #include "util/format/u_format.h"
+#include "util/u_math.h"
 
 
 /*
@@ -307,8 +308,73 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
 HRESULT APIENTRY
 _Blt(DXGI_DDI_ARG_BLT *Blt)
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
+   LOG_ENTRYPOINT();
 
+   if (!Blt || !Blt->hDevice || !Blt->hDstResource || !Blt->hSrcResource) {
+      return E_INVALIDARG;
+   }
+   struct Device *device = CastDevice(Blt->hDevice);
+   Resource *pDst = CastResource(Blt->hDstResource);
+   Resource *pSrc = CastResource(Blt->hSrcResource);
+   if (!device || !device->pipe || !pDst || !pSrc || !pDst->resource || !pSrc->resource ||
+       pDst->buffer || pSrc->buffer) {
+      return E_INVALIDARG;
+   }
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_resource *dst = pDst->resource;
+   struct pipe_resource *src = pSrc->resource;
+
+   /* A shared source may hold another process's pixels in its allocation. */
+   if (device->has_wddm_context && pSrc->wddm_opened && pSrc->hAllocation) {
+      SunxiWddmSyncResourceFromAlloc(device, pSrc);
+   }
+
+   const unsigned dstLevel = Blt->DstSubresource % (dst->last_level + 1);
+   const unsigned dstLayer = Blt->DstSubresource / (dst->last_level + 1);
+   const unsigned srcLevel = Blt->SrcSubresource % (src->last_level + 1);
+   const unsigned srcLayer = Blt->SrcSubresource / (src->last_level + 1);
+
+   struct pipe_blit_info info;
+   memset(&info, 0, sizeof info);
+   info.src.resource = src;
+   info.src.level = srcLevel;
+   info.src.format = src->format;
+   info.src.box.x = 0;
+   info.src.box.y = 0;
+   info.src.box.z = srcLayer;
+   info.src.box.width = u_minify(src->width0, srcLevel);
+   info.src.box.height = u_minify(src->height0, srcLevel);
+   info.src.box.depth = 1;
+
+   UINT left = Blt->DstLeft, top = Blt->DstTop, right = Blt->DstRight, bottom = Blt->DstBottom;
+   if (right <= left || bottom <= top) {
+      left = 0;
+      top = 0;
+      right = u_minify(dst->width0, dstLevel);
+      bottom = u_minify(dst->height0, dstLevel);
+   }
+   info.dst.resource = dst;
+   info.dst.level = dstLevel;
+   info.dst.format = dst->format;
+   info.dst.box.x = left;
+   info.dst.box.y = top;
+   info.dst.box.z = dstLayer;
+   info.dst.box.width = right - left;
+   info.dst.box.height = bottom - top;
+   info.dst.box.depth = 1;
+
+   info.mask = PIPE_MASK_RGBA;
+   info.filter = Blt->Flags.Stretch ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   if (Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY &&
+       Blt->Rotate != DXGI_DDI_MODE_ROTATION_UNSPECIFIED) {
+      DebugPrintf("%s: rotation %u not supported, copying unrotated\n", __func__, (unsigned)Blt->Rotate);
+   }
+
+   pipe->blit(pipe, &info);
+   pipe->flush(pipe, NULL, 0);
+
+   /* The destination is usually a DWM/shared surface or a primary. */
+   SunxiWddmSyncResourceToAlloc(device, pDst);
    return S_OK;
 }
 

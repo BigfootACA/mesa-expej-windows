@@ -106,7 +106,34 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                      (const uint8_t *)srcMap,
                      transfer->stride,
                      0, 0);
+
+      /*
+       * First syncs of each process: what the readback actually contained.
+       * Tells "Zink drew nothing" (all 0 / opaque black) apart from "pixels
+       * drawn but never reached the shared surface or primary".
+       */
+      static volatile LONG s_diag;
+      if (util_format_get_blocksize(res->format) == 4 && InterlockedIncrement(&s_diag) <= 24) {
+         unsigned colored = 0, samples = 0;
+         for (unsigned gy = 0; gy < 16; ++gy) {
+            const unsigned y = (box.height - 1) * gy / 15;
+            const uint32_t *row = (const uint32_t *)((const uint8_t *)srcMap + (size_t)y * transfer->stride);
+            for (unsigned gx = 0; gx < 16; ++gx) {
+               const uint32_t px = row[(box.width - 1) * gx / 15];
+               ++samples;
+               if (px != 0u && px != 0xff000000u) ++colored;
+            }
+         }
+         const uint32_t center = ((const uint32_t *)((const uint8_t *)srcMap +
+                                  (size_t)(box.height / 2) * transfer->stride))[box.width / 2];
+         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc %ux%u fmt=%u alloc=0x%llx colored=%u/%u center=0x%08x\n",
+                     GetCurrentProcessId(), box.width, box.height, (unsigned)res->format,
+                     (unsigned long long)pResource->hAllocation, colored, samples, center);
+      }
       pipe_texture_unmap(pipe, transfer);
+   } else {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc texture_map READ failed %ux%u fmt=%u\n",
+                  GetCurrentProcessId(), box.width, box.height, (unsigned)res->format);
    }
 
    D3DDDICB_UNLOCK unlockCb;
@@ -843,6 +870,9 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
          pipe_texture_unmap(pipe, pResource->transfers[SubResource]);
       }
       pResource->transfers[SubResource] = NULL;
+      /* CPU writes through Map land in the pipe resource; mirror them to
+       * the WDDM allocation (no-op for resources without one). */
+      SunxiWddmSyncResourceToAlloc(CastDevice(hDevice), pResource);
    }
 }
 
@@ -970,6 +1000,10 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
          }
       }
    }
+
+   /* A WDDM-backed destination (shared surface, primary) is what other
+    * processes and the scanout read: publish the copy there too. */
+   SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
 }
 
 
@@ -1046,6 +1080,8 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
                                 src_resource, src_level,
                                 &src_box);
    }
+
+   SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
 }
 
 
@@ -1203,5 +1239,7 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
          pipe_texture_unmap(pipe, transfer);
       }
    }
+
+   SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
 }
 
