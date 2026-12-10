@@ -236,6 +236,8 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
    for (UINT i = 0; i < NumViews; i++) {
       ShaderResourceView *srv = CastShaderResourceView(phShaderResourceViews[i]);
       struct pipe_sampler_view *sampler_view = srv ? srv->handle : NULL;
+      SunxiDrawLog("SetSRV stage=%u slot=%u view=%p res=%p\n", (unsigned)shader_type, Offset + i,
+                   (void *)sampler_view, sampler_view ? (void *)sampler_view->texture : NULL);
       if (srv && srv->owner_resource && pDevice->has_wddm_context &&
           srv->owner_resource->wddm_opened && srv->owner_resource->hAllocation) {
          SunxiWddmSyncResourceFromAlloc(pDevice, srv->owner_resource);
@@ -1223,6 +1225,7 @@ CreateShaderResourceView(
                              (fdesc->block.bits / 8) * fdesc->block.width;
          desc.u.buf.size = pCreateSRView->Buffer.NumElements *
                              (fdesc->block.bits / 8) * fdesc->block.width;
+         SunxiDrawLog("CreateSRV buf res=%p dxgi=%u pipefmt=%u first=%u num=%u off=%u size=%u\n", (void *)resource, (unsigned)pCreateSRView->Format, (unsigned)format, pCreateSRView->Buffer.FirstElement, pCreateSRView->Buffer.NumElements, desc.u.buf.offset, desc.u.buf.size);
       }
       break;
    case D3D10DDIRESOURCE_TEXTURE1D:
@@ -1304,6 +1307,7 @@ CreateShaderResourceView1(
                              (fdesc->block.bits / 8) * fdesc->block.width;
          desc.u.buf.size = pCreateSRView->Buffer.NumElements *
                              (fdesc->block.bits / 8) * fdesc->block.width;
+         SunxiDrawLog("CreateSRV buf res=%p dxgi=%u pipefmt=%u first=%u num=%u off=%u size=%u\n", (void *)resource, (unsigned)pCreateSRView->Format, (unsigned)format, pCreateSRView->Buffer.FirstElement, pCreateSRView->Buffer.NumElements, desc.u.buf.offset, desc.u.buf.size);
       }
       break;
    case D3D10DDIRESOURCE_TEXTURE1D:
