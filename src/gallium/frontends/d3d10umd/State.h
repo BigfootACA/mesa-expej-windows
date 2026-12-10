@@ -60,6 +60,7 @@ struct Shader
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
    bool output_resolved;
+   unsigned *sunxi_code;   /* copy of the DXBC tokens, for the draw trace dump */
 };
 
 struct Query;
@@ -75,6 +76,7 @@ struct Device
    unsigned vertex_strides[PIPE_MAX_ATTRIBS];
    struct pipe_resource *index_buffer;
    struct pipe_resource *sunxi_vs_cb[4];   /* debug: VS constant buffers (not referenced) */
+   struct pipe_resource *sunxi_ps_cb[4];   /* debug: PS constant buffers (not referenced) */
    unsigned restart_index;
    unsigned index_size;
    unsigned ib_offset;
@@ -82,6 +84,9 @@ struct Device
    struct pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
 
    void *empty_fs;
+   struct Shader *sunxi_ps;           /* bound pixel shader, for the draw trace */
+   struct BlendState *sunxi_blend;    /* bound blend state, for the draw trace */
+   float sunxi_blend_color[4];
    void *empty_vs;
 
    enum mesa_prim primitive;
@@ -290,6 +295,7 @@ CastPipeDepthStencilView(D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView)
 struct BlendState
 {
    void *handle;
+   struct pipe_blend_state sunxi_desc;   /* for the draw trace dump */
 };
 
 

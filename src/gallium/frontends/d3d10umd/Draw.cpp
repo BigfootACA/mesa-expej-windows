@@ -45,6 +45,7 @@
 #include "util/box.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
+#include "tgsi/tgsi_dump.h"
 
 static unsigned
 ClampedUAdd(unsigned a,
@@ -112,11 +113,63 @@ SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res,
 }
 
 /*
- * Debug ("<pid> dump" in C:\ProgramData\sunxi\drawlog): write a sampled
- * texture to C:\ProgramData\sunxi\dwmdump\d<draw>_s<slot>_<w>x<h>_f<fmt>.bmp,
- * each texture once per process. 4-byte formats are written as they are
- * (BGRA/RGBA bytes), 1-byte formats as grey. All GPU work is already done.
+ * Debug dump mode ("<pid> dump" in C:\ProgramData\sunxi\drawlog). Files go to
+ * C:\ProgramData\sunxi\dwmdump; all earlier GPU work is already done.
  */
+#define SUNXI_DUMP_DIR "C:\\ProgramData\\sunxi\\dwmdump"
+
+/* Write level 0 of a 2D texture as a 32-bit BMP, every step-th texel. 4-byte
+ * formats are written as they are (BGRA/RGBA bytes), 1-byte formats as grey. */
+static bool
+SunxiWriteTextureBmp(struct pipe_context *pipe, struct pipe_resource *res, const char *path,
+                     unsigned step)
+{
+   const unsigned bpp = util_format_get_blocksize(res->format);
+   const unsigned w = res->width0, h = res->height0;
+   if ((bpp != 4 && bpp != 1) || !w || !h || w > 4096 || h > 4096)
+      return false;
+   struct pipe_box box;
+   u_box_2d(0, 0, w, h, &box);
+   struct pipe_transfer *transfer = NULL;
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!map || !transfer)
+      return false;
+   CreateDirectoryA(SUNXI_DUMP_DIR, NULL);
+   FILE *f = fopen(path, "wb");
+   if (f) {
+      const unsigned ow = w / step, oh = h / step;
+      const uint32_t size = ow * oh * 4u;
+      uint8_t hdr[54] = {'B', 'M'};
+      *(uint32_t *)(hdr + 2) = 54 + size;
+      *(uint32_t *)(hdr + 10) = 54;
+      *(uint32_t *)(hdr + 14) = 40;
+      *(int32_t *)(hdr + 18) = (int32_t)ow;
+      *(int32_t *)(hdr + 22) = -(int32_t)oh;
+      *(uint16_t *)(hdr + 26) = 1;
+      *(uint16_t *)(hdr + 28) = 32;
+      *(uint32_t *)(hdr + 34) = size;
+      fwrite(hdr, 1, sizeof(hdr), f);
+      uint8_t *row = (uint8_t *)malloc(ow * 4u);
+      for (unsigned y = 0; row && y < oh; ++y) {
+         const uint8_t *s = map + y * step * transfer->stride;
+         for (unsigned x = 0; x < ow; ++x) {
+            if (bpp == 4) {
+               memcpy(&row[x * 4], &s[x * step * 4], 4);
+            } else {
+               row[x * 4 + 0] = row[x * 4 + 1] = row[x * 4 + 2] = s[x * step];
+               row[x * 4 + 3] = 255;
+            }
+         }
+         fwrite(row, 1, ow * 4u, f);
+      }
+      free(row);
+      fclose(f);
+   }
+   pipe_texture_unmap(pipe, transfer);
+   return f != NULL;
+}
+
+/* A sampled texture, each one once per process. */
 static void
 SunxiDumpTextureOnce(struct pipe_context *pipe, struct pipe_resource *res, unsigned d, unsigned slot)
 {
@@ -128,53 +181,97 @@ SunxiDumpTextureOnce(struct pipe_context *pipe, struct pipe_resource *res, unsig
    if (nseen >= 128)
       return;
    seen[nseen++] = res;
-
-   const unsigned bpp = util_format_get_blocksize(res->format);
-   const unsigned w = res->width0, h = res->height0;
-   if ((bpp != 4 && bpp != 1) || !w || !h || w > 4096 || h > 4096)
-      return;
-   struct pipe_box box;
-   u_box_2d(0, 0, w, h, &box);
-   struct pipe_transfer *transfer = NULL;
-   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
-   if (!map || !transfer)
-      return;
-   CreateDirectoryA("C:\\ProgramData\\sunxi\\dwmdump", NULL);
    char path[MAX_PATH];
-   snprintf(path, sizeof(path), "C:\\ProgramData\\sunxi\\dwmdump\\p%lu_d%u_s%u_%ux%u_f%u.bmp",
-            GetCurrentProcessId(), d, slot, w, h, (unsigned)res->format);
-   FILE *f = fopen(path, "wb");
-   if (f) {
-      const uint32_t size = w * h * 4u;
-      uint8_t hdr[54] = {'B', 'M'};
-      *(uint32_t *)(hdr + 2) = 54 + size;
-      *(uint32_t *)(hdr + 10) = 54;
-      *(uint32_t *)(hdr + 14) = 40;
-      *(int32_t *)(hdr + 18) = (int32_t)w;
-      *(int32_t *)(hdr + 22) = -(int32_t)h;
-      *(uint16_t *)(hdr + 26) = 1;
-      *(uint16_t *)(hdr + 28) = 32;
-      *(uint32_t *)(hdr + 34) = size;
-      fwrite(hdr, 1, sizeof(hdr), f);
-      uint8_t *row = (uint8_t *)malloc(w * 4u);
-      for (unsigned y = 0; row && y < h; ++y) {
-         const uint8_t *s = map + y * transfer->stride;
-         if (bpp == 4) {
-            memcpy(row, s, w * 4u);
-         } else {
-            for (unsigned x = 0; x < w; ++x) {
-               row[x * 4 + 0] = row[x * 4 + 1] = row[x * 4 + 2] = s[x];
-               row[x * 4 + 3] = 255;
-            }
+   snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_d%u_s%u_%ux%u_f%u.bmp",
+            GetCurrentProcessId(), d, slot, res->width0, res->height0, (unsigned)res->format);
+   const bool ok = SunxiWriteTextureBmp(pipe, res, path, 1);
+   SunxiDrawLog("dump d%u s%u res=%p %ux%u fmt=%u -> %s\n", d, slot, (void *)res,
+                res->width0, res->height0, (unsigned)res->format, ok ? path : "(failed)");
+}
+
+/* Pixel shader, blend state, PS cb0 and (for the first draws of the process)
+ * the render target as it is before this draw, at half size. */
+static void
+SunxiDumpDrawState(Device *pDevice, unsigned d)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   const unsigned long pid = GetCurrentProcessId();
+   char path[MAX_PATH];
+
+   struct Shader *ps = pDevice->sunxi_ps;
+   static struct Shader *seen[256];
+   static unsigned nseen;
+   bool known = !ps;
+   for (unsigned i = 0; !known && i < nseen; ++i)
+      known = seen[i] == ps;
+   if (!known && nseen < 256) {
+      seen[nseen++] = ps;
+      CreateDirectoryA(SUNXI_DUMP_DIR, NULL);
+      if (ps->sunxi_code) {
+         snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_ps_%p.bin", pid, (void *)ps);
+         FILE *f = fopen(path, "wb");
+         if (f) {
+            fwrite(ps->sunxi_code, sizeof(unsigned), ps->sunxi_code[1], f);
+            fclose(f);
          }
-         fwrite(row, 1, w * 4u, f);
       }
-      free(row);
-      fclose(f);
+      if (ps->state.tokens) {
+         const size_t sz = 1u << 17;
+         char *text = (char *)calloc(1, sz);
+         if (text) {
+            tgsi_dump_str(ps->state.tokens, 0, text, sz);
+            snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_ps_%p.txt", pid, (void *)ps);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+               fwrite(text, 1, strlen(text), f);
+               fclose(f);
+            }
+            free(text);
+         }
+      }
    }
-   pipe_texture_unmap(pipe, transfer);
-   SunxiDrawLog("dump d%u s%u res=%p %ux%u fmt=%u -> %s\n", d, slot, (void *)res, w, h,
-                (unsigned)res->format, f ? path : "(open failed)");
+
+   const struct pipe_blend_state *b = pDevice->sunxi_blend ? &pDevice->sunxi_blend->sunxi_desc : NULL;
+   SunxiDrawLog("state d%u ps=%p blend=%p en=%u rgb=%u:%u:%u a=%u:%u:%u mask=%x ind=%u a2c=%u bc=%.3f,%.3f,%.3f,%.3f\n",
+                d, (void *)ps, (void *)pDevice->sunxi_blend,
+                b ? (unsigned)b->rt[0].blend_enable : 0u,
+                b ? (unsigned)b->rt[0].rgb_func : 0u, b ? (unsigned)b->rt[0].rgb_src_factor : 0u,
+                b ? (unsigned)b->rt[0].rgb_dst_factor : 0u,
+                b ? (unsigned)b->rt[0].alpha_func : 0u, b ? (unsigned)b->rt[0].alpha_src_factor : 0u,
+                b ? (unsigned)b->rt[0].alpha_dst_factor : 0u,
+                b ? (unsigned)b->rt[0].colormask : 0xfu,
+                b ? (unsigned)b->independent_blend_enable : 0u,
+                b ? (unsigned)b->alpha_to_coverage : 0u,
+                pDevice->sunxi_blend_color[0], pDevice->sunxi_blend_color[1],
+                pDevice->sunxi_blend_color[2], pDevice->sunxi_blend_color[3]);
+
+   struct pipe_resource *cb = pDevice->sunxi_ps_cb[0];
+   if (cb && cb->target == PIPE_BUFFER && cb->width0 <= 65536) {
+      struct pipe_transfer *xfer = NULL;
+      const float *p = (const float *)pipe_buffer_map(pipe, cb, PIPE_MAP_READ, &xfer);
+      if (p) {
+         snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_d%u_pscb0.bin", pid, d);
+         FILE *f = fopen(path, "wb");
+         if (f) {
+            fwrite(p, 1, cb->width0, f);
+            fclose(f);
+         }
+         const unsigned n = cb->width0 / 4u < 8u ? cb->width0 / 4u : 8u;
+         SunxiDrawLog("pscb0 d%u size=%u", d, cb->width0);
+         for (unsigned i = 0; i < n; ++i)
+            SunxiDrawLog(" %.4f", p[i]);
+         SunxiDrawLog("\n");
+         pipe_buffer_unmap(pipe, xfer);
+      }
+   }
+
+   static unsigned rt_dumps;
+   struct pipe_resource *rt = pDevice->fb.nr_cbufs ? pDevice->fb.cbufs[0].texture : NULL;
+   if (rt && rt_dumps < 40) {
+      ++rt_dumps;
+      snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_d%u_rt_before.bmp", pid, d);
+      SunxiWriteTextureBmp(pipe, rt, path, 2);
+   }
 }
 
 /* Debug (SUNXI_DRAWLOG): after all earlier work completed, hash every
@@ -203,6 +300,7 @@ SunxiLogDrawInputs(Device *pDevice)
                 pDevice->fb.nr_cbufs ? (unsigned)pDevice->fb.cbufs[0].format : 0u,
                 (void *)pDevice->fb.zsbuf.texture);
    if (SunxiDrawDumpEnabled()) {
+      SunxiDumpDrawState(pDevice, d);
       for (unsigned i = 0; i < 4; ++i) {
          struct Resource *r = pDevice->srv_owner[MESA_SHADER_FRAGMENT][i];
          if (r && r->resource && !r->buffer)

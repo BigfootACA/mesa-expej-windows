@@ -621,6 +621,7 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
 
    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
 
+   pBlendState->sunxi_desc = state;
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 
@@ -680,6 +681,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
       }
    }
 
+   pBlendState->sunxi_desc = state;
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 
@@ -705,6 +707,9 @@ DestroyBlendState(D3D10DDI_HDEVICE hDevice,           // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    BlendState *pBlendState = CastBlendState(hBlendState);
 
+   Device *pDevice = CastDevice(hDevice);
+   if (pDevice->sunxi_blend == pBlendState)
+      pDevice->sunxi_blend = NULL;
    pipe->delete_blend_state(pipe, pBlendState->handle);
 }
 
@@ -731,6 +736,10 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    void *state = CastPipeBlendState(hState);
 
    pipe->bind_blend_state(pipe, state);
+
+   Device *pDevice = CastDevice(hDevice);
+   pDevice->sunxi_blend = state ? CastBlendState(hState) : NULL;
+   memcpy(pDevice->sunxi_blend_color, pBlendFactor, sizeof(pDevice->sunxi_blend_color));
 
    struct pipe_blend_color color;
    color.color[0] = pBlendFactor[0];

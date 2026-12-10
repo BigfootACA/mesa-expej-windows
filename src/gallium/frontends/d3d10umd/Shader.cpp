@@ -44,6 +44,7 @@
 #include "util/u_gen_mipmap.h"
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
+#include <stdlib.h>
 
 
 /*
@@ -174,6 +175,8 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
       cb.buffer_size = cb.buffer ? cb.buffer->width0 : 0;
       if (shader_type == MESA_SHADER_VERTEX && StartBuffer + i < 4)
          pDevice->sunxi_vs_cb[StartBuffer + i] = cb.buffer;
+      if (shader_type == MESA_SHADER_FRAGMENT && StartBuffer + i < 4)
+         pDevice->sunxi_ps_cb[StartBuffer + i] = cb.buffer;
       pipe->set_constant_buffer(pipe,
                                 shader_type,
                                 StartBuffer + i,
@@ -326,6 +329,13 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
 
    if (pShader->state.tokens) {
       ureg_free_tokens(pShader->state.tokens);
+   }
+   if (pShader->type == MESA_SHADER_FRAGMENT) {
+      Device *pDevice = CastDevice(hDevice);
+      if (pDevice->sunxi_ps == pShader)
+         pDevice->sunxi_ps = NULL;
+      free(pShader->sunxi_code);
+      pShader->sunxi_code = NULL;
    }
 }
 
@@ -1008,6 +1018,10 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pShader->type = MESA_SHADER_FRAGMENT;
    pShader->output_resolved = true;
+   /* pShaderCode[1] is the length in DWORDs; kept for the draw trace dump */
+   pShader->sunxi_code = (unsigned *)malloc(pShaderCode[1] * sizeof(unsigned));
+   if (pShader->sunxi_code)
+      memcpy(pShader->sunxi_code, pShaderCode, pShaderCode[1] * sizeof(unsigned));
 
    memset(&pShader->state, 0, sizeof pShader->state);
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
@@ -1039,6 +1053,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    struct pipe_context *pipe = pDevice->pipe;
    void *state = CastPipeShader(hShader);
 
+   pDevice->sunxi_ps = state ? CastShader(hShader) : NULL;
    if (!state) {
       state = pDevice->empty_fs;
    }
