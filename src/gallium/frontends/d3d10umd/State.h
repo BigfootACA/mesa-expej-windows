@@ -106,6 +106,11 @@ struct Device
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
    HANDLE hRTAdapter;   /* copied from the Adapter, for pfnEscapeCb */
+   /* WDDM 2.x residency (SunxiWddmMakeResident): one paging queue per device.
+    * residency_state: 0 = not tried, 1 = paging queue ready, 2 = unavailable (WDDM 1.x). */
+   unsigned residency_state;
+   D3DKMT_HANDLE hPagingQueue;
+   D3DKMT_HANDLE hPagingSync;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;

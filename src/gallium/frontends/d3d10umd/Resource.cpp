@@ -399,6 +399,67 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
 }
 
 /*
+ * WDDM 2.x: VidMm refuses a DMA buffer whose allocation list names an
+ * allocation that was never requested to be resident (the blt-model
+ * present's back buffer: DXGI_ERROR_DEVICE_REMOVED with sunxi_gpu 1.0.0.65
+ * in WDDM 2.0 mode). Make every allocation this device creates or opens
+ * resident, through one paging queue per device, and wait for the paging
+ * fence on the CPU. On a WDDM 1.x adapter the paging queue cannot be
+ * created and this turns itself off.
+ */
+void
+SunxiWddmMakeResident(struct Device *pDevice, D3DKMT_HANDLE hAllocation)
+{
+   if (!pDevice || !pDevice->has_wddm_context || !hAllocation ||
+       pDevice->residency_state == 2) {
+      return;
+   }
+   const D3DDDI_DEVICECALLBACKS &cb = pDevice->KTCallbacks;
+   if (!cb.pfnMakeResidentCb || !cb.pfnCreatePagingQueueCb) {
+      pDevice->residency_state = 2;
+      return;
+   }
+   if (pDevice->residency_state == 0) {
+      D3DDDICB_CREATEPAGINGQUEUE q;
+      memset(&q, 0, sizeof(q));
+      q.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+      HRESULT hr = cb.pfnCreatePagingQueueCb(pDevice->hDevice, &q);
+      DebugPrintf("SUNXI_UMD[pid=%lu]: residency paging queue hr=0x%08lx queue=0x%x sync=0x%x\n",
+                  GetCurrentProcessId(), (unsigned long)hr, (unsigned)q.hPagingQueue,
+                  (unsigned)q.hSyncObject);
+      if (FAILED(hr) || !q.hPagingQueue) {
+         pDevice->residency_state = 2;
+         return;
+      }
+      pDevice->hPagingQueue = q.hPagingQueue;
+      pDevice->hPagingSync = q.hSyncObject;
+      pDevice->residency_state = 1;
+   }
+
+   D3DDDI_MAKERESIDENT mr;
+   memset(&mr, 0, sizeof(mr));
+   mr.hPagingQueue = pDevice->hPagingQueue;
+   mr.NumAllocations = 1;
+   mr.AllocationList = &hAllocation;
+   HRESULT hr = cb.pfnMakeResidentCb(pDevice->hDevice, &mr);
+   if (hr == E_PENDING && cb.pfnWaitForSynchronizationObjectFromCpuCb && pDevice->hPagingSync) {
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w;
+      memset(&w, 0, sizeof(w));
+      const UINT64 value = mr.PagingFenceValue;
+      w.ObjectCount = 1;
+      w.ObjectHandleArray = &pDevice->hPagingSync;
+      w.FenceValueArray = &value;
+      hr = cb.pfnWaitForSynchronizationObjectFromCpuCb(pDevice->hDevice, &w);
+   }
+   static volatile LONG s_log;
+   if (FAILED(hr) || InterlockedIncrement(&s_log) <= 8) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: MakeResident alloc=0x%x hr=0x%08lx fence=%llu\n",
+                  GetCurrentProcessId(), (unsigned)hAllocation, (unsigned long)hr,
+                  (unsigned long long)mr.PagingFenceValue);
+   }
+}
+
+/*
  * Before a draw: refresh every bound shader resource that was opened from
  * another process (DWM composing LogonUI/explorer/app surfaces) from its
  * WDDM allocation, once per presented frame. Binding alone is not enough:
@@ -760,6 +821,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_shared = isShared || isPresent;
          pResource->share_token = priv.share_token;
          pResource->wddm_present = isPresent;
+         SunxiWddmMakeResident(pDevice, allocInfo.hAllocation);
          static volatile LONG s_createLog;
          if (InterlockedIncrement(&s_createLog) <= 48) {
             DebugPrintf("SUNXI_UMD[pid=%lu]: CreateAlloc %ux%u dxgi=%u bind=0x%x misc=0x%x usage=%u primary=%u token=0x%llx alloc=0x%x\n",
@@ -965,6 +1027,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    pResource->share_token = priv->share_token;
    pResource->share_generation = 0;
 
+   SunxiWddmMakeResident(pDevice, pResource->hAllocation);
    SunxiWddmSyncResourceFromAlloc(pDevice, pResource);
 }
 

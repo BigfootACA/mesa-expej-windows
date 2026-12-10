@@ -95,6 +95,7 @@ struct Resource;
 void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmRefreshBoundShared(struct Device *pDevice);
+void SunxiWddmMakeResident(struct Device *pDevice, D3DKMT_HANDLE hAllocation);
 void SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count);
 
 #endif   /* RESOURCE_H */
