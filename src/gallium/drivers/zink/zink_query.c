@@ -9,6 +9,7 @@
 #include "util/u_dump.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "util/os_time.h"
 
 #define NUM_QUERIES 500
 #define NOWAIT_CHECK_THRESHOLD 10 //prevent spinning
@@ -71,6 +72,14 @@ struct zink_query {
    bool needs_rast_discard_workaround; /* query needs discard disabled */
    bool suspended;
    bool started_in_rp; //needs to be stopped in rp
+
+   /* Device has no timestamps (timestampValidBits == 0, e.g. PowerVR on the
+    * sunxi WDDM winsys): TIMESTAMP / TIME_ELAPSED use the CPU clock and never
+    * touch a VkQueryPool; TIMESTAMP_DISJOINT reports disjoint so apps drop
+    * the values.
+    */
+   bool cpu_time;
+   uint64_t cpu_begin, cpu_end;
 
    struct list_head active_list;
 
@@ -521,6 +530,11 @@ zink_create_query(struct pipe_context *pctx,
 
    if (query->type == PIPE_QUERY_GPU_FINISHED || query->type == PIPE_QUERY_TIMESTAMP_DISJOINT)
       return (struct pipe_query *)query;
+   if ((query->type == PIPE_QUERY_TIMESTAMP || query->type == PIPE_QUERY_TIME_ELAPSED) &&
+       !screen->timestamp_valid_bits) {
+      query->cpu_time = true;
+      return (struct pipe_query *)query;
+   }
    query->vkqtype = convert_query_type(screen, query_type, &query->precise);
    if (query->vkqtype == -1)
       return NULL;
@@ -973,6 +987,11 @@ zink_begin_query(struct pipe_context *pctx,
    struct zink_query *query = (struct zink_query *)q;
    struct zink_context *ctx = zink_context(pctx);
 
+   if (query->cpu_time) {
+      query->cpu_begin = os_time_get_nano();
+      return true;
+   }
+
    /* drop all past results */
    reset_qbo(query);
 
@@ -1065,6 +1084,11 @@ zink_end_query(struct pipe_context *pctx,
    if (query->type == PIPE_QUERY_TIMESTAMP_DISJOINT || query->type >= PIPE_QUERY_DRIVER_SPECIFIC)
       return true;
 
+   if (query->cpu_time) {
+      query->cpu_end = os_time_get_nano();
+      return true;
+   }
+
    if (query->type == PIPE_QUERY_GPU_FINISHED) {
       pctx->flush(pctx, &query->fence, PIPE_FLUSH_DEFERRED);
       return true;
@@ -1124,8 +1148,20 @@ zink_get_query_result(struct pipe_context *pctx,
    struct zink_screen *screen = zink_screen(pctx->screen);
 
    if (query->type == PIPE_QUERY_TIMESTAMP_DISJOINT) {
+      if (!screen->timestamp_valid_bits) {
+         /* CPU-clock fallback: nanoseconds, never comparable to GPU work */
+         result->timestamp_disjoint.frequency = 1000000000ull;
+         result->timestamp_disjoint.disjoint = true;
+         return true;
+      }
       result->timestamp_disjoint.frequency = screen->info.props.limits.timestampPeriod * 1000000.0;
       result->timestamp_disjoint.disjoint = false;
+      return true;
+   }
+
+   if (query->cpu_time) {
+      result->u64 = query->type == PIPE_QUERY_TIME_ELAPSED ?
+                    query->cpu_end - query->cpu_begin : query->cpu_end;
       return true;
    }
 
