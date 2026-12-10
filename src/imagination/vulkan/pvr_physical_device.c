@@ -17,6 +17,7 @@
  * Upstream contributions in this file by Ashish Chauhan.
  */
 
+#include "pvr_buffer.h"
 #include "pvr_physical_device.h"
 
 #ifndef _WIN32
@@ -659,7 +660,11 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimension3D = max_image_depth,
       .maxImageDimensionCube = max_image_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
-      .maxTexelBufferElements = 64U * 1024U,
+      /* Buffer views are PVR_BUFFER_VIEW_WIDTH-wide 2D textures, so the
+       * limit is the texture height, not 64K: D3D10 (via zink) creates views
+       * of up to 2^27 texels and reads past a clamped 64K view returned
+       * garbage (corrupted Direct2D glyph geometry under DWM). */
+      .maxTexelBufferElements = PVR_BUFFER_VIEW_WIDTH * 8192U,
       .maxUniformBufferRange = 64U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
