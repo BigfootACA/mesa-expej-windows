@@ -1066,7 +1066,19 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       }
       break;
    case D3D10_DDI_MAP_WRITE_NOOVERWRITE:
-      usage = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED;
+      usage = PIPE_MAP_WRITE;
+      /* Debug A/B switch: with C:\ProgramData\sunxi\syncmaps present (read
+       * once per process) NO_OVERWRITE maps are synchronized writes. */
+      static int sync_maps = -1;
+      if (sync_maps < 0) {
+         sync_maps = GetFileAttributesA("C:\\ProgramData\\sunxi\\syncmaps") !=
+                     INVALID_FILE_ATTRIBUTES;
+         DebugPrintf("SUNXI_UMD[pid=%lu]: NO_OVERWRITE maps %s\n",
+                     GetCurrentProcessId(),
+                     sync_maps ? "synchronized (syncmaps)" : "unsynchronized");
+      }
+      if (!sync_maps)
+         usage |= PIPE_MAP_UNSYNCHRONIZED;
       break;
    default:
       assert(0);
