@@ -113,6 +113,17 @@ void pvr_wsi_finish(struct pvr_physical_device *pdevice)
    wsi_device_finish(&pdevice->wsi_device, &pdevice->vk.instance->alloc);
 }
 
+#ifdef _WIN32
+/* No DRM syncobj explicit sync on Windows (sunxi WDDM winsys). */
+VkResult pvr_AcquireNextImage2KHR(VkDevice _device,
+                                 const VkAcquireNextImageInfoKHR *info,
+                                 uint32_t *image_index)
+{
+   VK_FROM_HANDLE(pvr_device, pdevice, _device);
+   return wsi_common_acquire_next_image2(&pdevice->pdevice->wsi_device, _device,
+                                         info, image_index);
+}
+#else
 /* When one of the two timeline points is complete, the other point can
  * be copied into the destination syncobj without creating any sync files.
  * An image discarded by the compositor can have a release point before its
@@ -247,6 +258,7 @@ VkResult pvr_AcquireNextImage2KHR(VkDevice _device,
       wsi->set_memory_ownership(_device, image->memory, true);
    return result;
 }
+#endif /* _WIN32 */
 
 VkResult pvr_AcquireNextImageKHR(VkDevice device,
                                 VkSwapchainKHR swapchain,

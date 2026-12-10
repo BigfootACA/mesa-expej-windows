@@ -412,9 +412,11 @@ VkResult pvr_image_init(struct pvr_device *device,
                 (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                 !(pCreateInfo->usage & ~PVR_FBC_MODIFIER_USAGE) &&
                 pvr_image_format_may_fbc(image->vk.format);
+#ifndef _WIN32
    if (image->vk.drm_format_mod == PVR_FORMAT_MOD_FBCDC_16X4_V13)
       image->fbc = PVR_FBC_16X4;
    else
+#endif
       image->fbc = can_compress ? PVR_FBC_8X8 : PVR_FBC_NONE;
 
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
