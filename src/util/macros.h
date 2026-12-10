@@ -217,7 +217,7 @@ do {                       \
  * packed, to trade off performance for space.
  */
 #ifdef HAVE_FUNC_ATTRIBUTE_PACKED
-#  if defined(__MINGW32__) || defined(__MINGW64__)
+#  if defined(__MINGW32__) || defined(__MINGW64__) || (defined(__GNUC__) && !defined(__clang__))
 #    define PACKED __attribute__((gcc_struct,__packed__))
 #  else
 #    define PACKED __attribute__((__packed__))

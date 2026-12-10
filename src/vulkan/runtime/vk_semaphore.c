@@ -199,7 +199,7 @@ vk_common_CreateSemaphore(VkDevice _device,
       return result;
    }
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
    const VkExportSemaphoreWin32HandleInfoKHR *export_win32 =
       vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR);
    if (export_win32) {
@@ -416,7 +416,7 @@ vk_common_SignalSemaphore(VkDevice _device,
    return VK_SUCCESS;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(VK_USE_PLATFORM_WIN32_KHR)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_common_ImportSemaphoreWin32HandleKHR(VkDevice _device,
