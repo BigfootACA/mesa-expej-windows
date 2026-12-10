@@ -87,14 +87,15 @@ ResolveState(Device *pDevice)
    static int drawflush = -1;
    if (drawflush < 0) {
       const char *v = getenv("SUNXI_DRAWFLUSH");
-      drawflush = v && *v && *v != '0';
+      drawflush = v && *v ? atoi(v) : 0;
    }
    if (drawflush) {
       struct pipe_fence_handle *fence = NULL;
       pDevice->pipe->flush(pDevice->pipe, &fence, 0);
       if (fence) {
-         pDevice->pipe->screen->fence_finish(pDevice->pipe->screen, NULL, fence,
-                                             OS_TIMEOUT_INFINITE);
+         if (drawflush == 1)
+            pDevice->pipe->screen->fence_finish(pDevice->pipe->screen, NULL, fence,
+                                                OS_TIMEOUT_INFINITE);
          pDevice->pipe->screen->fence_reference(pDevice->pipe->screen, &fence, NULL);
       }
    }
