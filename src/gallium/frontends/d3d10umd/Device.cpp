@@ -179,6 +179,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
    pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
+   pDevice->hRTAdapter = pAdapter ? pAdapter->hRTAdapter : NULL;
    pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
    pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
    pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;

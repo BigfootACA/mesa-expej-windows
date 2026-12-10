@@ -39,6 +39,7 @@
 
 #include "Debug.h"
 
+#include "util/box.h"
 #include "util/u_math.h"
 #include "util/u_rect.h"
 #include "util/u_surface.h"
@@ -68,6 +69,124 @@ sunxi_dxgi_to_d3dddi_format(DXGI_FORMAT fmt)
    }
 }
 
+/*
+ * KMD share store (sunxi_wddm_alloc_priv.h). DWM cannot pfnLockCb the
+ * allocations it opened from LogonUI/explorer/app processes (E_INVALIDARG for
+ * every flag set, 1.0.0.37), so the writer of a shared surface also hands its
+ * rows to the KMD and readers pull them back by share token.
+ */
+static uint64_t
+SunxiNewShareToken(void)
+{
+   static volatile LONG s_seq;
+   static LONG s_base;
+   if (!s_base) {
+      s_base = (LONG)((GetTickCount() << 8) | 1u);   /* benign race: any nonzero base */
+   }
+   const uint32_t lo = (uint32_t)(s_base + InterlockedIncrement(&s_seq));
+   return ((uint64_t)GetCurrentProcessId() << 32) | (lo ? lo : 1u);
+}
+
+static HRESULT
+SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
+                 const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
+                 uint32_t *pGeneration)
+{
+   if (!pDevice->KTCallbacks.pfnEscapeCb || !pDevice->hRTAdapter || !pResource->share_token) {
+      return E_NOTIMPL;
+   }
+   SUNXI_WDDM_SHARE_ESC esc;
+   memset(&esc, 0, sizeof(esc));
+   esc.magic = SUNXI_WDDM_SHARE_ESC_MAGIC;
+   esc.version = SUNXI_WDDM_SHARE_ESC_VERSION;
+   esc.op = op;
+   esc.payload_bytes = (uint32_t)(sizeof(esc) - 6u * sizeof(uint32_t));
+   esc.share_token = pResource->share_token;
+   esc.user_ptr = (uint64_t)(uintptr_t)ptr;
+   esc.pitch = pitch;
+   esc.height = height;
+   esc.row_bytes = rowBytes;
+
+   D3DDDICB_ESCAPE cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.hDevice = pDevice->hDevice;
+   cb.pPrivateDriverData = &esc;
+   cb.PrivateDriverDataSize = sizeof(esc);
+   HRESULT hr = pDevice->KTCallbacks.pfnEscapeCb(pDevice->hRTAdapter, &cb);
+   if (pGeneration) {
+      *pGeneration = esc.generation;
+   }
+   if (SUCCEEDED(hr) && esc.status != 0u) {
+      hr = (HRESULT)(esc.status | 0x10000000u);   /* HRESULT_FROM_NT */
+   }
+   return hr;
+}
+
+/* Sampled 16x16 grid: how many pixels are neither 0 nor opaque black. */
+static unsigned
+SunxiDiagColored(const void *base, size_t pitch, unsigned w, unsigned h, uint32_t *pCenter)
+{
+   unsigned colored = 0;
+   for (unsigned gy = 0; gy < 16; ++gy) {
+      const uint32_t *row = (const uint32_t *)((const uint8_t *)base + (size_t)((h - 1) * gy / 15) * pitch);
+      for (unsigned gx = 0; gx < 16; ++gx) {
+         const uint32_t px = row[(w - 1) * gx / 15];
+         if (px != 0u && px != 0xff000000u) ++colored;
+      }
+   }
+   *pCenter = ((const uint32_t *)((const uint8_t *)base + (size_t)(h / 2) * pitch))[w / 2];
+   return colored;
+}
+
+/* Consumer side: pull the published rows if the store has a newer generation. */
+static void
+SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
+{
+   static volatile LONG s_diag;
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *res = pResource->resource;
+   const uint32_t w = res->width0, h = res->height0;
+   const uint32_t rowBytes = (uint32_t)util_format_get_stride(res->format, w);
+
+   uint32_t gen = 0;
+   HRESULT hr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_READ, pResource, NULL,
+                                 rowBytes, rowBytes, h, &gen);
+   if (FAILED(hr) || gen == 0u || gen == pResource->share_generation) {
+      if (FAILED(hr) && InterlockedIncrement(&s_diag) <= 32) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: share peek FAILED hr=0x%08lx token=0x%llx %ux%u\n",
+                     GetCurrentProcessId(), (unsigned long)hr,
+                     (unsigned long long)pResource->share_token, w, h);
+      }
+      return;
+   }
+
+   uint8_t *buf = (uint8_t *)malloc((size_t)rowBytes * h);
+   if (!buf) {
+      return;
+   }
+   hr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_READ, pResource, buf,
+                         rowBytes, rowBytes, h, &gen);
+   if (SUCCEEDED(hr) && gen != 0u) {
+      if (InterlockedIncrement(&s_diag) <= 32 && util_format_get_blocksize(res->format) == 4) {
+         uint32_t center = 0;
+         const unsigned colored = SunxiDiagColored(buf, rowBytes, w, h, &center);
+         DebugPrintf("SUNXI_UMD[pid=%lu]: share read token=0x%llx %ux%u gen=%u colored=%u/256 center=0x%08x\n",
+                     GetCurrentProcessId(), (unsigned long long)pResource->share_token,
+                     w, h, gen, colored, center);
+      }
+      struct pipe_box box;
+      u_box_2d(0, 0, w, h, &box);
+      pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, buf, rowBytes,
+                            (uintptr_t)rowBytes * h);
+      pResource->share_generation = gen;
+   } else if (InterlockedIncrement(&s_diag) <= 32) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: share read FAILED hr=0x%08lx token=0x%llx\n",
+                  GetCurrentProcessId(), (unsigned long)hr,
+                  (unsigned long long)pResource->share_token);
+   }
+   free(buf);
+}
+
 void
 SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
 {
@@ -80,25 +199,28 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_resource *res = pResource->resource;
 
+   struct pipe_box box;
+   u_box_2d(0, 0, res->width0, res->height0, &box);
+
+   struct pipe_transfer *transfer = NULL;
+   void *srcMap = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!srcMap || !transfer) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc texture_map READ failed %ux%u fmt=%u\n",
+                  GetCurrentProcessId(), box.width, box.height, (unsigned)res->format);
+      return;
+   }
+
+   /*
+    * The allocation itself (scan-out primaries, same-process readers). A
+    * process that opened the surface from elsewhere may not be able to lock
+    * it; the share store below still carries the pixels then.
+    */
    D3DDDICB_LOCK lockCb;
    memset(&lockCb, 0, sizeof(lockCb));
    lockCb.hAllocation = pResource->hAllocation;
    lockCb.Flags.WriteOnly = 1;
-   if (FAILED(pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb)) || !lockCb.pData) {
-      return;
-   }
-
-   struct pipe_box box;
-   box.x = 0;
-   box.y = 0;
-   box.z = 0;
-   box.width = res->width0;
-   box.height = res->height0;
-   box.depth = 1;
-
-   struct pipe_transfer *transfer = NULL;
-   void *srcMap = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
-   if (srcMap && transfer) {
+   const HRESULT lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
+   if (SUCCEEDED(lockHr) && lockCb.pData) {
       util_copy_rect((uint8_t *)lockCb.pData,
                      res->format,
                      pResource->wddm_pitch,
@@ -106,41 +228,39 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                      (const uint8_t *)srcMap,
                      transfer->stride,
                      0, 0);
-
-      /*
-       * First syncs of each process: what the readback actually contained.
-       * Tells "Zink drew nothing" (all 0 / opaque black) apart from "pixels
-       * drawn but never reached the shared surface or primary".
-       */
-      static volatile LONG s_diag;
-      if (util_format_get_blocksize(res->format) == 4 && InterlockedIncrement(&s_diag) <= 24) {
-         unsigned colored = 0, samples = 0;
-         for (unsigned gy = 0; gy < 16; ++gy) {
-            const unsigned y = (box.height - 1) * gy / 15;
-            const uint32_t *row = (const uint32_t *)((const uint8_t *)srcMap + (size_t)y * transfer->stride);
-            for (unsigned gx = 0; gx < 16; ++gx) {
-               const uint32_t px = row[(box.width - 1) * gx / 15];
-               ++samples;
-               if (px != 0u && px != 0xff000000u) ++colored;
-            }
-         }
-         const uint32_t center = ((const uint32_t *)((const uint8_t *)srcMap +
-                                  (size_t)(box.height / 2) * transfer->stride))[box.width / 2];
-         DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc %ux%u fmt=%u alloc=0x%llx colored=%u/%u center=0x%08x\n",
-                     GetCurrentProcessId(), box.width, box.height, (unsigned)res->format,
-                     (unsigned long long)pResource->hAllocation, colored, samples, center);
-      }
-      pipe_texture_unmap(pipe, transfer);
-   } else {
-      DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc texture_map READ failed %ux%u fmt=%u\n",
-                  GetCurrentProcessId(), box.width, box.height, (unsigned)res->format);
+      D3DDDICB_UNLOCK unlockCb;
+      memset(&unlockCb, 0, sizeof(unlockCb));
+      unlockCb.NumAllocations = 1;
+      unlockCb.phAllocations = &pResource->hAllocation;
+      pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
    }
 
-   D3DDDICB_UNLOCK unlockCb;
-   memset(&unlockCb, 0, sizeof(unlockCb));
-   unlockCb.NumAllocations = 1;
-   unlockCb.phAllocations = &pResource->hAllocation;
-   pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+   uint32_t gen = 0;
+   HRESULT shareHr = S_FALSE;
+   if (pResource->share_token) {
+      shareHr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_WRITE, pResource, srcMap,
+                                 transfer->stride,
+                                 (uint32_t)util_format_get_stride(res->format, box.width),
+                                 box.height, &gen);
+   }
+
+   /*
+    * First syncs of each process: what the readback actually contained.
+    * Tells "Zink drew nothing" (all 0 / opaque black) apart from "pixels
+    * drawn but never reached the shared surface or primary".
+    */
+   static volatile LONG s_diag;
+   if (util_format_get_blocksize(res->format) == 4 &&
+       (InterlockedIncrement(&s_diag) <= 24 || FAILED(shareHr))) {
+      uint32_t center = 0;
+      const unsigned colored = SunxiDiagColored(srcMap, transfer->stride, box.width, box.height, &center);
+      DebugPrintf("SUNXI_UMD[pid=%lu]: SyncToAlloc %ux%u fmt=%u alloc=0x%llx lock=0x%08lx token=0x%llx share=0x%08lx gen=%u colored=%u/256 center=0x%08x\n",
+                  GetCurrentProcessId(), box.width, box.height, (unsigned)res->format,
+                  (unsigned long long)pResource->hAllocation, (unsigned long)lockHr,
+                  (unsigned long long)pResource->share_token, (unsigned long)shareHr, gen,
+                  colored, center);
+   }
+   pipe_texture_unmap(pipe, transfer);
 }
 
 void
@@ -157,6 +277,12 @@ SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResourc
                      pResource->buffer ? 1u : 0u, (void *)pDevice->KTCallbacks.pfnLockCb,
                      (void *)pDevice->KTCallbacks.pfnUnlockCb);
       }
+      return;
+   }
+
+   /* Opened from another process: its lock always fails, use the share store. */
+   if (pResource->wddm_opened && pResource->share_token) {
+      SunxiShareRefresh(pDevice, pResource);
       return;
    }
 
@@ -581,6 +707,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       priv.usage = pCreateResource->Usage;
       priv.vidpn_source_id = isPrimary ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0u;
       priv.size_bytes = sz;
+      priv.share_token = isShared ? SunxiNewShareToken() : 0u;
 
       D3DDDI_ALLOCATIONINFO allocInfo;
       memset(&allocInfo, 0, sizeof(allocInfo));
@@ -606,6 +733,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_height = h;
          pResource->wddm_primary = isPrimary;
          pResource->wddm_shared = isShared || isPresent;
+         pResource->share_token = priv.share_token;
       } else if (isPrimary) {
          pipe_resource_reference(&pResource->resource, NULL);
          SetError(hDevice, E_OUTOFMEMORY);
@@ -800,6 +928,8 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    pResource->wddm_primary = (priv->flags & SUNXI_WDDM_ALLOC_PRIMARY) != 0;
    pResource->wddm_shared = true;
    pResource->wddm_opened = true;
+   pResource->share_token = priv->share_token;
+   pResource->share_generation = 0;
 
    SunxiWddmSyncResourceFromAlloc(pDevice, pResource);
 }

@@ -123,6 +123,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
       return E_OUTOFMEMORY;
    }
 
+   pAdaptor->hRTAdapter = pOpenData->hRTAdapter.handle;
    pOpenData->hAdapter.pDrvPrivate = pAdaptor;
 
    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = CalcPrivateDeviceSize;
