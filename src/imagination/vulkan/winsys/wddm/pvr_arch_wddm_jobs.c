@@ -24,6 +24,26 @@
 #include "util/log.h"
 #include "vk_log.h"
 
+/* SUNXI_DRAWLOG (test processes only): trace every job handed to the KMD. */
+static int32_t
+wddm_submit_traced(SUNXI_WDDM_ADAPTER *a, const SUNXI_GPU_ESC_SUBMIT *req,
+                   const void *cmd, const void *frag, uint64_t *sig)
+{
+   const int32_t st = SunxiWddmSubmit(a, req, cmd, frag, sig);
+   static int trace = -1;
+   if (trace < 0)
+      trace = getenv("SUNXI_DRAWLOG") != NULL;
+   if (trace) {
+      fprintf(stderr, "pvr-wddm: submit dm=%u job=%u flags=0x%x wait=%" PRIu64
+              " -> sig=%" PRIu64 " st=0x%08x\n", (unsigned)req->dm,
+              (unsigned)req->ext_job_ref, (unsigned)req->flags, req->wait_fence,
+              sig ? *sig : 0ULL, (uint32_t)st);
+      fflush(stderr);
+   }
+   return st;
+}
+#define SunxiWddmSubmit wddm_submit_traced
+
 /* ---- FreeList ---- */
 
 VkResult pvr_wddm_winsys_free_list_create(

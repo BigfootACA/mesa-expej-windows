@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -296,6 +299,8 @@ VkResult pvr_wddm_winsys_null_job_submit(struct pvr_winsys *ws,
          max_fence = f;
    }
 
+   if (getenv("SUNXI_DRAWLOG"))
+      fprintf(stderr, "pvr-wddm: null job waits=%u max=%" PRIu64 "\n", wait_count, max_fence);
    if (max_fence != 0ULL) {
       uint64_t completed = 0ULL;
       int32_t st = SunxiWddmFenceWait(wddm_ws->adapter, max_fence, 5000u, &completed);
