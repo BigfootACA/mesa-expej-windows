@@ -66,10 +66,14 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
 #define LOG_ENTRYPOINT() (void)0
 #endif
 
+#if !defined(NDEBUG)
 #define LOG_UNSUPPORTED_ENTRYPOINT() DebugPrintf("%s XXX\n", __func__)
-
 #define LOG_UNSUPPORTED(expr) \
    do { if (expr) DebugPrintf("%s:%d XXX %s\n", __func__, __LINE__, #expr); } while(0)
+#else
+#define LOG_UNSUPPORTED_ENTRYPOINT() (void)0
+#define LOG_UNSUPPORTED(expr) do { (void)(expr); } while(0)
+#endif
 
 
 #ifdef __cplusplus

@@ -72,7 +72,7 @@ AssertFail(const char *expr,
 {
    DebugPrintf("%s:%u:%s: Assertion `%s' failed.\n", file, line, function, expr);
 #if defined(__GNUC__)
-   __asm("int3");
+   __builtin_debugtrap();
 #elif defined(_MSC_VER)
    __debugbreak();
 #else
