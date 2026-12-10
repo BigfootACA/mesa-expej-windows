@@ -202,7 +202,7 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
                      const uint8_t *p, uint32_t stride, unsigned w, unsigned h)
 {
    static volatile LONG s_dumps;
-   if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiDrawDumpEnabled() ||
+   if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiShareDumpEnabled() ||
        InterlockedIncrement(&s_dumps) > 40)
       return;
    CreateDirectoryA("C:\\ProgramData\\sunxi\\dwmdump", NULL);
@@ -226,7 +226,8 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
    for (unsigned y = 0; y < h; ++y)
       fwrite(p + (size_t)y * stride, 1, w * 4u, f);
    fclose(f);
-   SunxiDrawLog("share-dump %s token=%llx gen=%u -> %s\n", what, (unsigned long long)token, gen, path);
+   DebugPrintf("SUNXI_UMD[pid=%lu]: share-dump %s token=%llx gen=%u -> %s\n", GetCurrentProcessId(), what,
+               (unsigned long long)token, gen, path);
 }
 
 void

@@ -92,6 +92,8 @@ AssertFail(const char *expr,
  */
 static int s_drawlogEnv = -1;
 static bool s_drawDump;   /* "<pid> dump" in the trigger file: also dump sampled textures */
+static bool s_shareOnly;  /* "<pid|names> share": only the share pub/read dumps, no draw log
+                           * (logging every DWM draw over KDNET stalls the board) */
 
 static bool
 SunxiDrawLogFileOn(void)
@@ -106,6 +108,7 @@ SunxiDrawLogFileOn(void)
    ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
    CloseHandle(h);
    s_drawDump = strstr(buf, "dump") != NULL;
+   s_shareOnly = strstr(buf, "share") != NULL;
    /* First word: a pid (0 = every process) or an executable name such as
     * "taskmgr.exe", which also catches a process before its pid is known. */
    char word[48] = {0};
@@ -130,10 +133,30 @@ SunxiDrawLogFileOn(void)
    return false;
 }
 
+/* The trigger file names this process (checked at most once a second). */
+static bool
+SunxiTraceFileMatched(void)
+{
+   static ULONGLONG lastCheck;
+   static bool fileOn;
+   const ULONGLONG now = GetTickCount64();
+   if (now - lastCheck >= 1000) {
+      lastCheck = now;
+      fileOn = SunxiDrawLogFileOn();
+   }
+   return fileOn;
+}
+
 bool
 SunxiDrawDumpEnabled(void)
 {
    return SunxiDrawLogEnabled() && s_drawDump;
+}
+
+bool
+SunxiShareDumpEnabled(void)
+{
+   return SunxiTraceFileMatched() && (s_drawDump || s_shareOnly);
 }
 
 bool
@@ -145,14 +168,7 @@ SunxiDrawLogEnabled(void)
    }
    if (s_drawlogEnv)
       return true;
-   static ULONGLONG lastCheck;
-   static bool fileOn;
-   const ULONGLONG now = GetTickCount64();
-   if (now - lastCheck >= 1000) {
-      lastCheck = now;
-      fileOn = SunxiDrawLogFileOn();
-   }
-   return fileOn;
+   return SunxiTraceFileMatched() && !s_shareOnly;
 }
 
 void

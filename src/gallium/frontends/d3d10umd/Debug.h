@@ -42,6 +42,9 @@ SunxiDrawLogEnabled(void);
 bool
 SunxiDrawDumpEnabled(void);
 
+bool
+SunxiShareDumpEnabled(void);
+
 void
 SunxiDrawLog(const char *format, ...);
 
