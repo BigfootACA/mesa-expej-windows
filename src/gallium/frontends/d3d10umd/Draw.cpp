@@ -81,7 +81,8 @@ update_velems(Device *pDevice)
  */
 /* Debug (SUNXI_DRAWLOG): FNV-1a hash of a buffer's whole contents. */
 static uint32_t
-SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res)
+SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res,
+                const char *dump_name = NULL)
 {
    if (!res || res->target != PIPE_BUFFER)
       return 0;
@@ -92,6 +93,17 @@ SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res)
    uint32_t h = 2166136261u;
    for (unsigned i = 0; i < res->width0; ++i)
       h = (h ^ p[i]) * 16777619u;
+   /* SUNXI_DUMPDIR: also write the contents to <dir>\\d<draw>_<name>.bin. */
+   const char *dir = getenv("SUNXI_DUMPDIR");
+   if (dump_name && dir) {
+      char path[MAX_PATH];
+      snprintf(path, sizeof(path), "%s\\%s.bin", dir, dump_name);
+      FILE *f = fopen(path, "wb");
+      if (f) {
+         fwrite(p, 1, res->width0, f);
+         fclose(f);
+      }
+   }
    pipe_buffer_unmap(pipe, xfer);
    return h;
 }
@@ -109,16 +121,22 @@ SunxiLogDrawInputs(Device *pDevice)
       pipe->screen->fence_finish(pipe->screen, NULL, fence, OS_TIMEOUT_INFINITE);
       pipe->screen->fence_reference(pipe->screen, &fence, NULL);
    }
-   SunxiDrawLog("inputs ib=%08x vb0=%08x vb1=%08x cb0=%08x cb1=%08x",
-                SunxiHashBuffer(pipe, pDevice->index_buffer),
-                SunxiHashBuffer(pipe, pDevice->vertex_buffers[0].is_user_buffer ? NULL : pDevice->vertex_buffers[0].buffer.resource),
-                SunxiHashBuffer(pipe, pDevice->vertex_buffers[1].is_user_buffer ? NULL : pDevice->vertex_buffers[1].buffer.resource),
-                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[0]),
-                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[1]));
+   static unsigned draw_no;
+   char nm[6][32];
+   const unsigned d = draw_no++;
+   const char *const tags[6] = {"ib", "vb0", "vb1", "cb0", "cb1", "srv"};
+   for (unsigned i = 0; i < 6; ++i)
+      snprintf(nm[i], sizeof(nm[i]), "d%u_%s", d, tags[i]);
+   SunxiDrawLog("inputs d%u ib=%08x vb0=%08x vb1=%08x cb0=%08x cb1=%08x", d,
+                SunxiHashBuffer(pipe, pDevice->index_buffer, nm[0]),
+                SunxiHashBuffer(pipe, pDevice->vertex_buffers[0].is_user_buffer ? NULL : pDevice->vertex_buffers[0].buffer.resource, nm[1]),
+                SunxiHashBuffer(pipe, pDevice->vertex_buffers[1].is_user_buffer ? NULL : pDevice->vertex_buffers[1].buffer.resource, nm[2]),
+                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[0], nm[3]),
+                SunxiHashBuffer(pipe, pDevice->sunxi_vs_cb[1], nm[4]));
    for (unsigned i = 0; i < 4; ++i) {
       struct pipe_sampler_view *v = pDevice->sampler_views[MESA_SHADER_VERTEX][i];
       if (v)
-         SunxiDrawLog(" vsrv%u=%08x", i, SunxiHashBuffer(pipe, v->texture));
+         SunxiDrawLog(" vsrv%u=%08x", i, SunxiHashBuffer(pipe, v->texture, i == 0 ? nm[5] : NULL));
    }
    SunxiDrawLog("\n");
 }
