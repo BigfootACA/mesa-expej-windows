@@ -126,6 +126,7 @@ typedef struct {
    unsigned count;
    unsigned waiters;
    uint64_t sequence;
+   unsigned leaving;   /* threads of the released generation not yet out */
    mtx_t mutex;
    cnd_t condvar;
 } util_barrier;

@@ -194,6 +194,7 @@ void util_barrier_init(util_barrier *barrier, unsigned count)
    barrier->count = count;
    barrier->waiters = 0;
    barrier->sequence = 0;
+   barrier->leaving = 0;
    (void) mtx_init(&barrier->mutex, mtx_plain);
    cnd_init(&barrier->condvar);
 }
@@ -221,12 +222,22 @@ bool util_barrier_wait(util_barrier *barrier)
    } else {
       barrier->waiters = 0;
       barrier->sequence++;
+      barrier->leaving = barrier->count;
       cnd_broadcast(&barrier->condvar);
    }
 
+   /*
+    * Like pthread_barrier_wait's PTHREAD_BARRIER_SERIAL_THREAD, report true
+    * to exactly one thread, and make it the last one to leave: callers
+    * (util_queue_finish_execute) destroy the barrier on true. Returning
+    * true everywhere let the first thread out delete the mutex while the
+    * others were still re-acquiring it in cnd_wait (DWM crashed in
+    * RtlpEnterCriticalSectionContended on Windows ARM64).
+    */
+   const bool last = --barrier->leaving == 0;
    mtx_unlock(&barrier->mutex);
 
-   return true;
+   return last;
 }
 
 #endif
