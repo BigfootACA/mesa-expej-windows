@@ -17,6 +17,7 @@
  * Upstream contributions in this file by Ashish Chauhan.
  */
 
+#include <stdlib.h>
 #include "pvr_device.h"
 
 #include "vk_log.h"
@@ -825,6 +826,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
        PVR_SECONDARY_DEVICE_THRESHOLD) {
       initial_free_list_size = PVR_SECONDARY_DEVICE_FREE_LIST_INITAL_SIZE;
    }
+
+   /* Debug A/B: SUNXI_FLINIT_MB overrides the initial global free list size. */
+   if (getenv("SUNXI_FLINIT_MB"))
+      initial_free_list_size = (uint32_t)atoi(getenv("SUNXI_FLINIT_MB")) * 1024U * 1024U;
 
    result = pvr_free_list_create(device,
                                  initial_free_list_size,
