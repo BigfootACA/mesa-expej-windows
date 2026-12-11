@@ -87,9 +87,10 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
    pipe->set_viewport_states(pipe, 0, NumViewports + ClearViewports,
                              states);
    if (NumViewports)
-      SunxiDrawLog("SetViewports n=%u clear=%u vp0=%.1f,%.1f %.1fx%.1f\n", NumViewports,
+      SunxiDrawLog("SetViewports n=%u clear=%u vp0=%.1f,%.1f %.1fx%.1f depth=%.3f..%.3f\n", NumViewports,
                    ClearViewports, pViewports[0].TopLeftX, pViewports[0].TopLeftY,
-                   pViewports[0].Width, pViewports[0].Height);
+                   pViewports[0].Width, pViewports[0].Height, pViewports[0].MinDepth,
+                   pViewports[0].MaxDepth);
 }
 
 

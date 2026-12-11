@@ -177,6 +177,8 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
          pDevice->sunxi_vs_cb[StartBuffer + i] = cb.buffer;
       if (shader_type == MESA_SHADER_FRAGMENT && StartBuffer + i < 4)
          pDevice->sunxi_ps_cb[StartBuffer + i] = cb.buffer;
+      SunxiDrawLog("SetCB stage=%u slot=%u res=%p size=%u\n", (unsigned)shader_type, StartBuffer + i,
+                   (void *)cb.buffer, cb.buffer_size);
       pipe->set_constant_buffer(pipe,
                                 shader_type,
                                 StartBuffer + i,
@@ -209,6 +211,7 @@ SetSamplers(mesa_shader_stage shader_type,     // IN
    for (UINT i = 0; i < NumSamplers; i++) {
       assert(Offset + i < PIPE_MAX_SAMPLERS);
       samplers[Offset + i] = CastPipeSamplerState(phSamplers[i]);
+      SunxiDrawLog("SetSampler stage=%u slot=%u cso=%p\n", (unsigned)shader_type, Offset + i, samplers[Offset + i]);
    }
 
    pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);
