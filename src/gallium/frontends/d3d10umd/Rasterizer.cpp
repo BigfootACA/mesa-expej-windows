@@ -86,6 +86,10 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
    }
    pipe->set_viewport_states(pipe, 0, NumViewports + ClearViewports,
                              states);
+   if (NumViewports)
+      SunxiDrawLog("SetViewports n=%u clear=%u vp0=%.1f,%.1f %.1fx%.1f\n", NumViewports,
+                   ClearViewports, pViewports[0].TopLeftX, pViewports[0].TopLeftY,
+                   pViewports[0].Width, pViewports[0].Height);
 }
 
 
@@ -129,6 +133,10 @@ SetScissorRects(D3D10DDI_HDEVICE hDevice,                            // IN
    }
    pipe->set_scissor_states(pipe, 0, NumScissorRects + ClearScissorRects,
                             states);
+   if (NumScissorRects)
+      SunxiDrawLog("SetScissorRects n=%u clear=%u r0=%ld,%ld-%ld,%ld\n", NumScissorRects,
+                   ClearScissorRects, (long)pRects[0].left, (long)pRects[0].top,
+                   (long)pRects[0].right, (long)pRects[0].bottom);
 }
 
 
@@ -236,6 +244,10 @@ CreateRasterizerState(
    state.line_rectangular = 0;
 
    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
+   SunxiDrawLog("CreateRasterizerState %p cull=%u ccw=%u fill=%u scissor=%u ms=%u depthclip=%u\n",
+                pRasterizerState->handle, (unsigned)pRasterizerDesc->CullMode,
+                (unsigned)state.front_ccw, (unsigned)pRasterizerDesc->FillMode, (unsigned)state.scissor,
+                (unsigned)pRasterizerDesc->MultisampleEnable, (unsigned)pRasterizerDesc->DepthClipEnable);
 }
 
 
@@ -283,5 +295,6 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    void *state = CastPipeRasterizerState(hRasterizerState);
 
+   SunxiDrawLog("SetRasterizerState %p\n", state);
    pipe->bind_rasterizer_state(pipe, state);
 }
