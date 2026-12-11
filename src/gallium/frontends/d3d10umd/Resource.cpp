@@ -812,6 +812,33 @@ subResourceBox(struct pipe_resource *resource, // IN
 
 
 /*
+ * New textures without initial data start out as zeros, like the zeroed
+ * pages other drivers hand out. zink recycles freed memory inside a process,
+ * so without this a texture shows whatever image last used its memory: DWM
+ * drew the wallpaper or slanted stripes (an old image read at another pitch)
+ * in a window until the window's first frame arrived through the share store.
+ */
+static void
+SunxiZeroTexture(struct pipe_context *pipe, struct pipe_resource *res)
+{
+   /* zink clears through a rendering attachment: renderable images only. */
+   if (!pipe->clear_texture || !res || res->target == PIPE_BUFFER ||
+       util_format_is_compressed(res->format) || res->nr_samples > 1 ||
+       !(res->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)))
+      return;
+   static const uint8_t zero[16] = {0};
+   for (unsigned level = 0; level <= res->last_level; ++level) {
+      struct pipe_box box;
+      u_box_3d(0, 0, 0, u_minify(res->width0, level),
+               res->target == PIPE_TEXTURE_1D_ARRAY ? res->array_size : u_minify(res->height0, level),
+               res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : res->array_size,
+               &box);
+      pipe->clear_texture(pipe, res, level, &box, zero);
+   }
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * CreateResource --
@@ -1102,6 +1129,8 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
             }
          }
       }
+   } else if (!pResource->buffer) {
+      SunxiZeroTexture(pipe, pResource->resource);
    }
    if (pResource->hAllocation && pCreateResource->pInitialDataUP) {
       SunxiWddmSyncResourceToAlloc(pDevice, pResource);
@@ -1247,6 +1276,8 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
+   /* Transparent until the creator's first frame reaches the share store. */
+   SunxiZeroTexture(pipe, pResource->resource);
 
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
