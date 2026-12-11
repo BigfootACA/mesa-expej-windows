@@ -298,6 +298,15 @@ static void wait_fence_step(uint64_t seq, int64_t deadline_ns, unsigned *steps)
       wait_step(steps);
       return;
    }
+   /* A small job completes sooner than a kernel wait and its wake-up take.
+    * The caller looks at the fence (one escape) around every step: let it
+    * look a few times before this thread goes to the kernel driver to be
+    * woken by the interrupt. */
+   if (*steps < 8) {
+      (*steps)++;
+      SwitchToThread();
+      return;
+   }
    int64_t ms = SUNXI_GPU_FENCE_WAIT_MAX_MS;
    if (deadline_ns != INT64_MAX)
       ms = CLAMP((deadline_ns - now_ns() + 999999) / 1000000, 1, (int64_t)SUNXI_GPU_FENCE_WAIT_MAX_MS);
