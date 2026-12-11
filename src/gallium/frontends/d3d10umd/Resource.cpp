@@ -34,6 +34,7 @@
 #include "Resource.h"
 #include "Format.h"
 #include "State.h"
+#include "util/sunxi_trace.h"
 #include "Query.h"
 #include "sunxi_wddm_alloc_priv.h"
 
@@ -181,6 +182,9 @@ SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
       u_box_2d(0, 0, w, h, &box);
       pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, buf, rowBytes,
                             (uintptr_t)rowBytes * h);
+      sunxi_trace_printf("SHREAD pid=%lu tok=0x%llx gen=%u prev=%u serial=%u\n",
+                         GetCurrentProcessId(), (unsigned long long)pResource->share_token, gen,
+                         pResource->share_generation, pDevice->present_serial);
       pResource->share_generation = gen;
       if (util_format_get_blocksize(res->format) == 4)
          SunxiDumpSharePixels("read", pResource->share_token, gen, buf, rowBytes, w, h);
@@ -306,6 +310,18 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                                     transfer->stride, rowBytes, box.height, &gen);
          if (SUCCEEDED(shareHr)) {
             pResource->share_generation = gen;
+            /* Timeline of shared surface generations (ETW): who published
+             * which generation, from which call site (UMD RVA). */
+            {
+               HMODULE mod = NULL;
+               void *ret = __builtin_return_address(0);
+               GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)ret, &mod);
+               sunxi_trace_printf("SHPUB pid=%lu tok=0x%llx gen=%u %ux%u from=0x%llx\n",
+                                  GetCurrentProcessId(), (unsigned long long)pResource->share_token,
+                                  gen, box.width, box.height,
+                                  (unsigned long long)((uintptr_t)ret - (uintptr_t)mod));
+            }
             if (util_format_get_blocksize(res->format) == 4)
                SunxiDumpSharePixels("pub", pResource->share_token, gen, (const uint8_t *)srcMap,
                                     transfer->stride, box.width, box.height);

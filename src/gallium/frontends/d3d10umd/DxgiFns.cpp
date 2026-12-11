@@ -36,6 +36,7 @@
 #include "Format.h"
 #include "Resource.h"
 #include "State.h"
+#include "util/sunxi_trace.h"
 
 #include "Debug.h"
 
