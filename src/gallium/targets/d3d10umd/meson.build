@@ -22,7 +22,7 @@ libgallium_d3d10 = shared_library(
     libgallium, libwsgdi
   ],
   dependencies : [
-    dep_ws2_32, idep_nir, driver_swrast, driver_zink, idep_xmlconfig, idep_mesautil
+    dep_ws2_32, idep_nir, driver_swrast, driver_zink, driver_powervr, idep_xmlconfig, idep_mesautil
   ],
   name_prefix: '',
   install : true,

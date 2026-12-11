@@ -38,6 +38,11 @@
 #ifdef GALLIUM_ZINK
 #include "zink/zink_public.h"
 #endif
+#ifdef GALLIUM_POWERVR
+#include "imagination/gallium/pvr_native_screen.h"
+int pvr_native_os_open(void);
+int pvr_native_os_close(int fd);
+#endif
 #include "sw/gdi/gdi_sw_winsys.h"
 
 #include "winddk_compat.h"
@@ -108,6 +113,30 @@ d3d10_create_screen(void)
    const char *driver;
    struct pipe_screen *screen = NULL;
    struct sw_winsys *winsys;
+
+#ifdef GALLIUM_POWERVR
+   /* Bring-up of the PowerVR Gallium driver: Zink on the PowerVR Vulkan
+    * driver stays the default until this driver runs the desktop. The
+    * environment variable SUNXI_GALLIUM=powervr selects it for one process,
+    * a file named C:\ProgramData\sunxi\powervr for every process that
+    * creates its first device afterwards. */
+   const char *gallium = getenv("SUNXI_GALLIUM");
+   if (gallium ? !strcmp(gallium, "powervr")
+               : GetFileAttributesA("C:\\ProgramData\\sunxi\\powervr") != INVALID_FILE_ATTRIBUTES) {
+      int fd = pvr_native_os_open();
+      if (fd >= 0) {
+         screen = pvr_native_create_screen(fd);
+         pvr_native_os_close(fd);
+      }
+      char msg[256];
+      snprintf(msg, sizeof(msg), "SUNXI_UMD[pid=%lu]: PowerVR Gallium screen %s%s\n",
+               GetCurrentProcessId(), screen ? "ready: " : "unavailable",
+               screen && screen->get_name ? screen->get_name(screen) : "");
+      sunxi_trace_write(msg);
+      if (screen)
+         return debug_screen_wrap(screen);
+   }
+#endif
 
 #ifdef GALLIUM_ZINK
    driver = debug_get_option("GALLIUM_DRIVER", "zink");

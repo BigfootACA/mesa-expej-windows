@@ -39,6 +39,11 @@ struct Device;
 struct Shader;
 
 void *
+CreateShaderState(Device *pDevice,
+                  mesa_shader_stage processor,
+                  const struct pipe_shader_state *state);
+
+void *
 CreateEmptyShader(Device *pDevice,
                   mesa_shader_stage processor);
 

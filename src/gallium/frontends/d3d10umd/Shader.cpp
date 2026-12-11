@@ -41,10 +41,54 @@
 #include "Format.h"
 
 #include "tgsi/tgsi_ureg.h"
+#include "nir/tgsi_to_nir.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
 #include <stdlib.h>
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * CreateShaderState --
+ *
+ *    Create the driver's shader from the TGSI in state. A driver that
+ *    takes NIR only gets the NIR that tgsi_to_nir makes of it, and owns
+ *    that; state keeps its TGSI.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+void *
+CreateShaderState(Device *pDevice,
+                  mesa_shader_stage processor,
+                  const struct pipe_shader_state *state)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_shader_state create = *state;
+
+   if (!(pipe->screen->shader_caps[processor].supported_irs &
+         (1 << PIPE_SHADER_IR_TGSI))) {
+      create.type = PIPE_SHADER_IR_NIR;
+      create.ir.nir = tgsi_to_nir(state->tokens, pipe->screen, false);
+      create.tokens = NULL;
+      if (!create.ir.nir)
+         return NULL;
+   }
+
+   switch (processor) {
+   case MESA_SHADER_FRAGMENT:
+      return pipe->create_fs_state(pipe, &create);
+   case MESA_SHADER_VERTEX:
+      return pipe->create_vs_state(pipe, &create);
+   case MESA_SHADER_GEOMETRY:
+      return pipe->create_gs_state(pipe, &create);
+   default:
+      assert(0);
+      return NULL;
+   }
+}
 
 
 /*
@@ -86,21 +130,7 @@ CreateEmptyShader(Device *pDevice,
    memset(&state, 0, sizeof state);
    state.tokens = tokens;
 
-   void *handle;
-   switch (processor) {
-   case MESA_SHADER_FRAGMENT:
-      handle = pipe->create_fs_state(pipe, &state);
-      break;
-   case MESA_SHADER_VERTEX:
-      handle = pipe->create_vs_state(pipe, &state);
-      break;
-   case MESA_SHADER_GEOMETRY:
-      handle = pipe->create_gs_state(pipe, &state);
-      break;
-   default:
-      handle = NULL;
-      assert(0);
-   }
+   void *handle = CreateShaderState(pDevice, processor, &state);
    assert(handle);
 
    ureg_free_tokens(tokens);
@@ -585,7 +615,7 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
    memset(&pShader->state, 0, sizeof pShader->state);
    pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping);
 
-   pShader->handle = pipe->create_vs_state(pipe, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_VERTEX, &pShader->state);
 
 }
 
@@ -721,7 +751,7 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    memset(&pShader->state, 0, sizeof pShader->state);
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping);
 
-   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
 }
 
 
@@ -939,7 +969,7 @@ CreateGeometryShaderWithStreamOutput(
       }
    }
 
-   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
 }
 
 
@@ -1042,7 +1072,7 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                  pShader->output_mapping);
 
-   pShader->handle = pipe->create_fs_state(pipe, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_FRAGMENT, &pShader->state);
 
 }
 

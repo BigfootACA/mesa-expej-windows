@@ -529,7 +529,7 @@ ResolveState(Device *pDevice)
          }
          if (remapped) {
             pipe->delete_gs_state(pipe, gs->handle);
-            gs->handle = pipe->create_gs_state(pipe, &gs->state);
+            gs->handle = CreateShaderState(pDevice, MESA_SHADER_GEOMETRY, &gs->state);
          }
          gs->output_resolved = true;
       }

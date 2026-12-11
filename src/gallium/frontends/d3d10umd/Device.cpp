@@ -792,7 +792,12 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
        SunxiMsaaFamily4x(screen, Format))
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 
-   if (s_msaaLog && SunxiMsaaFamily4x(screen, Format))
+   /* SUNXI_FMTLOG in the environment logs every answer, to compare drivers. */
+   static int s_fmtLog = -1;
+   if (s_fmtLog < 0)
+      s_fmtLog = getenv("SUNXI_FMTLOG") != NULL;
+
+   if (s_fmtLog || (s_msaaLog && SunxiMsaaFamily4x(screen, Format)))
       DebugPrintf("SUNXI_UMD[pid=%lu]: CFS DXGI %u caps 0x%x\n", GetCurrentProcessId(),
                   (unsigned)Format, *pFormatCaps);
 }
