@@ -143,6 +143,8 @@ DestroyQuery(D3D10DDI_HDEVICE hDevice, // IN
    if (pQuery->handle) {
       pipe->destroy_query(pipe, pQuery->handle);
    }
+   if (pQuery->fence)
+      pipe->screen->fence_reference(pipe->screen, &pQuery->fence, NULL);
 }
 
 
@@ -205,6 +207,13 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
 
    if (state) {
       pipe->end_query(pipe, state);
+   } else if (pQuery->Type == D3D10DDI_QUERY_EVENT) {
+      /* No GPU_FINISHED query in the driver (the PowerVR one): the event
+       * completes with everything submitted so far. Without this, GetData
+       * reported FALSE for ever and callers spun. */
+      if (pQuery->fence)
+         pipe->screen->fence_reference(pipe->screen, &pQuery->fence, NULL);
+      pipe->flush(pipe, &pQuery->fence, 0);
    }
 }
 
@@ -253,6 +262,11 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
 
    if (state) {
       ret = pipe->get_query_result(pipe, state, wait, &result);
+   } else if (pQuery->Type == D3D10DDI_QUERY_EVENT) {
+      /* GetData never blocks: poll the fence. No fence: nothing to wait for. */
+      ret = !pQuery->fence ||
+            pipe->screen->fence_finish(pipe->screen, NULL, pQuery->fence, 0);
+      result.b = ret;
    } else {
       LOG_UNSUPPORTED(true);
       ret = true;

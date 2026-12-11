@@ -489,6 +489,9 @@ struct Query
 
    unsigned pipe_type;
    struct pipe_query *handle;
+   /* An EVENT query on a driver without PIPE_QUERY_GPU_FINISHED: the fence
+    * of the flush at QueryEnd. */
+   struct pipe_fence_handle *fence;
    INT SeqNo;
    UINT GetDataCount;
 
