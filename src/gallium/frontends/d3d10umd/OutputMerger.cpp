@@ -180,6 +180,9 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
+   SunxiDrawLog("ClearRTV res=%p fmt=%u color=%.3f,%.3f,%.3f,%.3f\n",
+                surface ? (void *)surface->texture : NULL, surface ? (unsigned)surface->format : 0u,
+                pColorRGBA[0], pColorRGBA[1], pColorRGBA[2], pColorRGBA[3]);
 
    /*
     * DX10 always uses float clear color but gallium does not.

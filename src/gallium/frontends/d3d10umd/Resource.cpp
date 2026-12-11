@@ -1375,6 +1375,9 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    }
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
+   SunxiDrawLog("Copy dst=%p src=%p %ux%u dfmt=%u sfmt=%u\n", (void *)dst_resource,
+                (void *)src_resource, src_resource->width0, src_resource->height0,
+                (unsigned)dst_resource->format, (unsigned)src_resource->format);
    bool compatible;
 
    assert(dst_resource->target == src_resource->target);
@@ -1462,6 +1465,13 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    unsigned src_level = SrcSubResource % (src_resource->last_level + 1);
    unsigned src_layer = SrcSubResource / (src_resource->last_level + 1);
 
+   SunxiDrawLog("CopyRegion dst=%p (%u,%u) src=%p box=%d,%d-%d,%d dfmt=%u sfmt=%u susage=%u\n",
+                (void *)dst_resource, DstX, DstY, (void *)src_resource,
+                pSrcBox ? (int)pSrcBox->left : 0, pSrcBox ? (int)pSrcBox->top : 0,
+                pSrcBox ? (int)pSrcBox->right : (int)src_resource->width0,
+                pSrcBox ? (int)pSrcBox->bottom : (int)src_resource->height0,
+                (unsigned)dst_resource->format, (unsigned)src_resource->format,
+                (unsigned)src_resource->usage);
    struct pipe_box src_box;
    if (pSrcBox) {
       src_box.x = pSrcBox->left;
