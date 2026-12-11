@@ -505,7 +505,7 @@ struct native_screen {
    bool order_next_render_after_tail;
    /* The images that the last read-only maps of linear images were copied
     * into (native_take_readback): creating one costs more than the copy. */
-   struct pipe_resource *readback_cache[2];
+   struct pipe_resource *readback_cache[6];
    unsigned readback_next;
    enum pipe_format resolve_format[2];
    mtx_t mutex;
@@ -2416,6 +2416,9 @@ static struct pipe_box native_staging_tiles(const struct pipe_resource *image,
  * new image of that size is a buffer allocation, a clear of its pages, two
  * mappings and their removal: keep the last ones. */
 static const size_t native_readback_cache_max = 9 * 1024 * 1024;
+/* Taken from the cache, newly made; microseconds spent making one and in the GPU copy (with its wait). */
+static int32_t native_readback_hits, native_readback_misses;
+static int64_t native_readback_create_us, native_readback_copy_us;
 
 static struct pipe_resource *native_take_readback(struct pipe_screen *base, const struct pipe_resource *templ)
 {
@@ -2431,7 +2434,15 @@ static struct pipe_resource *native_take_readback(struct pipe_screen *base, cons
       }
    }
    mtx_unlock(&screen->mutex);
-   return image ? image : base->resource_create(base, templ);
+   if (image) {
+      p_atomic_inc(&native_readback_hits);
+      return image;
+   }
+   const int64_t before = os_time_get_nano();
+   image = base->resource_create(base, templ);
+   p_atomic_add(&native_readback_create_us, (os_time_get_nano() - before) / 1000);
+   p_atomic_inc(&native_readback_misses);
+   return image;
 }
 
 static void native_return_readback(struct pipe_screen *base, struct pipe_resource *image)
@@ -2634,13 +2645,20 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       };
       mapping->staging = native_take_readback(ctx->screen, &temp);
       struct native_resource *linear = (struct native_resource *)mapping->staging;
+      const int64_t before = os_time_get_nano();
       const bool copied = linear && linear->cpu_cached && linear->bo.map &&
                           native_copy_color_region(screen, linear, res, box);
+      const int64_t copy_us = p_atomic_add_return(&native_readback_copy_us, (os_time_get_nano() - before) / 1000);
       const int32_t n = p_atomic_inc_return(&reads[copied]);
-      if (n <= 4 || !(n & 1023))
-         fprintf(stderr, "PowerVR native read-only map of a linear image: %s (#%d), %ux%u of %ux%u, bind 0x%x\n",
+      if (n <= 4 || !(n & 255)) {
+         const int32_t hits = p_atomic_read(&native_readback_hits), misses = p_atomic_read(&native_readback_misses);
+         fprintf(stderr, "PowerVR native read-only map of a linear image: %s (#%d), %ux%u of %ux%u, bind 0x%x; "
+                 "images reused %d, made %d (mean %lld us each); GPU copy and wait mean %lld us\n",
                  copied ? "through a cached copy" : "direct", n, box->width, box->height,
-                 resource->width0, resource->height0, resource->bind);
+                 resource->width0, resource->height0, resource->bind, hits, misses,
+                 (long long)(misses ? p_atomic_read(&native_readback_create_us) / misses : 0),
+                 (long long)(copy_us / MAX2(hits + misses, 1)));
+      }
       if (copied) {
          native_sync_cpu_cached(ctx->screen, mapping->staging);
          mapping->cache_staging = true;

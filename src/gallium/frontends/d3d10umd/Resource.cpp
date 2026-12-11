@@ -215,6 +215,10 @@ struct SunxiShareTimes {
    volatile LONG count;
    volatile LONG64 bytes;
    volatile LONG64 stage[3];   /* QueryPerformanceCounter ticks */
+   /* At the previous trace line, for the figures of the interval since. */
+   LONG lastCount;
+   LONG64 lastStage[3];
+   LONG64 lastAt;
 };
 static struct SunxiShareTimes s_pubTimes, s_readTimes;
 
@@ -239,11 +243,28 @@ SunxiShareTimesAdd(struct SunxiShareTimes *t, const char *what, const char *cons
    LARGE_INTEGER freq;
    QueryPerformanceFrequency(&freq);
    const double us = 1e6 / (double)freq.QuadPart / n;
-   sunxi_trace_printf("SHTIME pid=%lu %s n=%ld total=%.1fMB last=%.2fMB mean us: %s=%.0f %s=%.0f %s=%.0f\n",
-                      GetCurrentProcessId(), what, n, (double)t->bytes / 1048576.0,
-                      (double)bytes / 1048576.0,
-                      names[0], (double)t->stage[0] * us, names[1], (double)t->stage[1] * us,
-                      names[2], (double)t->stage[2] * us);
+   /* Since the previous line: the mean of each stage and how many surfaces
+    * per second this was (for dwm.exe: the frames it composed). Two threads
+    * that get here together print figures that are a few surfaces off. */
+   const LONG64 stage[3] = { t->stage[0], t->stage[1], t->stage[2] };
+   const LONG since = n - t->lastCount;
+   const double sinceUs = since > 0 ? 1e6 / (double)freq.QuadPart / since : 0.0;
+   const double seconds = t->lastAt ? (double)(at[3] - t->lastAt) / (double)freq.QuadPart : 0.0;
+   sunxi_trace_printf("SHTIME pid=%lu %s n=%ld t=%.3fs total=%.1fMB last=%.2fMB mean us: %s=%.0f %s=%.0f %s=%.0f; "
+                      "last %ld: %s=%.0f %s=%.0f %s=%.0f, %.1f per second\n",
+                      GetCurrentProcessId(), what, n, (double)at[3] / (double)freq.QuadPart,
+                      (double)t->bytes / 1048576.0, (double)bytes / 1048576.0,
+                      names[0], (double)stage[0] * us, names[1], (double)stage[1] * us,
+                      names[2], (double)stage[2] * us,
+                      since, names[0], (double)(stage[0] - t->lastStage[0]) * sinceUs,
+                      names[1], (double)(stage[1] - t->lastStage[1]) * sinceUs,
+                      names[2], (double)(stage[2] - t->lastStage[2]) * sinceUs,
+                      seconds > 0.0 ? (double)since / seconds : 0.0);
+   t->lastCount = n;
+   t->lastStage[0] = stage[0];
+   t->lastStage[1] = stage[1];
+   t->lastStage[2] = stage[2];
+   t->lastAt = at[3];
 }
 
 /* Sampled 16x16 grid: how many pixels are neither 0 nor opaque black. */
