@@ -591,6 +591,7 @@ void APIENTRY
 Flush(D3D10DDI_HDEVICE hDevice)  // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_FLUSH);
 
    Device *pDevice = CastDevice(hDevice);
    if (!pDevice || !pDevice->pipe) {

@@ -148,7 +148,11 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
    Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
 
+   SunxiFrameTimePresent();
+   LONG64 frameAt = SunxiFrameTicks();
    device->pipe->flush(device->pipe, NULL, 0);
+   SunxiFrameTimeAdd(SUNXI_FT_PRESENT_FLUSH, SunxiFrameTicks() - frameAt);
+   frameAt = SunxiFrameTicks();
    if (SunxiDeviceLost(device)) {
       /* The frame was never rendered; let the runtime recreate the device. */
       SunxiReportDeviceLost(device);
@@ -191,7 +195,10 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       presentCb.hDstAllocation = pDstResource ? pDstResource->hAllocation : 0;
       presentCb.pDXGIContext = pPresentData->pDXGIContext;
       presentCb.hContext = device->hContext;
+      SunxiFrameTimeAdd(SUNXI_FT_PRESENT_PUBLISH, SunxiFrameTicks() - frameAt);
+      frameAt = SunxiFrameTicks();
       HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &presentCb);
+      SunxiFrameTimeAdd(SUNXI_FT_PRESENT_CB, SunxiFrameTicks() - frameAt);
       static LONG s_presentLog = 0;
       if (FAILED(hr) || InterlockedIncrement(&s_presentLog) <= 8) {
          DebugPrintf("SUNXI_UMD[pid=%lu]: _Present src=0x%x dst=0x%x flags=0x%x hr=0x%08lx\n",
@@ -324,6 +331,7 @@ HRESULT APIENTRY
 _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResourceIdentities )
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_ROTATE);
 
    if (RotateResourceIdentities->Resources <= 1) {
       return S_OK;
@@ -416,6 +424,7 @@ HRESULT APIENTRY
 _Blt(DXGI_DDI_ARG_BLT *Blt)
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_COPY);
 
    if (!Blt || !Blt->hDevice || !Blt->hDstResource || !Blt->hSrcResource) {
       return E_INVALIDARG;

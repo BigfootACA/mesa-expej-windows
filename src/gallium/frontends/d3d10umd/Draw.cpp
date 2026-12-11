@@ -593,6 +593,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
      UINT StartVertexLocation)   // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_DRAW);
 
    Device *pDevice = CastDevice(hDevice);
 
@@ -643,6 +644,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
             INT BaseVertexLocation)    // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_DRAW);
 
    Device *pDevice = CastDevice(hDevice);
    struct pipe_draw_info info;
@@ -708,6 +710,7 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
               UINT StartInstanceLocation)    // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_DRAW);
 
    Device *pDevice = CastDevice(hDevice);
 
@@ -751,6 +754,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
                      UINT StartInstanceLocation) // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_DRAW);
 
    Device *pDevice = CastDevice(hDevice);
    struct pipe_draw_info info;
@@ -822,6 +826,7 @@ void APIENTRY
 DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_DRAW);
 
    Device *pDevice = CastDevice(hDevice);
    struct pipe_draw_info info;

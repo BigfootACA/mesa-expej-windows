@@ -51,6 +51,47 @@ SunxiTraceEpoch(void);
 void
 SunxiDrawLog(const char *format, ...);
 
+/*
+ * Where a frame's time goes: the driver entry points that can take long add
+ * their time to a stage, and every 64th Present traces the means per frame
+ * (FRTIME). What is left of the frame period is the application itself and
+ * entry points that are not timed.
+ */
+enum SunxiFrameStage {
+   SUNXI_FT_DRAW,           /* Draw* */
+   SUNXI_FT_FLUSH,          /* Flush */
+   SUNXI_FT_MAP,            /* ResourceMap and its variants */
+   SUNXI_FT_COPY,           /* ResourceCopy, ResourceCopyRegion, Blt */
+   SUNXI_FT_ROTATE,         /* RotateResourceIdentities */
+   SUNXI_FT_PRESENT_FLUSH,  /* Present: flush of the frame */
+   SUNXI_FT_PRESENT_PUBLISH,/* Present: surfaces to the WDDM allocations and the share store */
+   SUNXI_FT_PRESENT_CB,     /* Present: the runtime's present callback */
+   SUNXI_FT_COUNT
+};
+
+void
+SunxiFrameTimeAdd(enum SunxiFrameStage stage, LONG64 ticks);
+
+void
+SunxiFrameTimePresent(void);
+
+static inline LONG64
+SunxiFrameTicks(void)
+{
+   LARGE_INTEGER t;
+   QueryPerformanceCounter(&t);
+   return t.QuadPart;
+}
+
+#ifdef __cplusplus
+struct SunxiFrameTimer {
+   enum SunxiFrameStage stage;
+   LONG64 start;
+   explicit SunxiFrameTimer(enum SunxiFrameStage s) : stage(s), start(SunxiFrameTicks()) {}
+   ~SunxiFrameTimer() { SunxiFrameTimeAdd(stage, SunxiFrameTicks() - start); }
+};
+#endif
+
 
 void
 CheckHResult(HRESULT hr, const char *function, unsigned line);

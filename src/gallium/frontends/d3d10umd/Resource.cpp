@@ -1563,6 +1563,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
             __out D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource)   // OUT
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_MAP);
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Resource *pResource = CastResource(hResource);
@@ -1798,6 +1799,7 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
              D3D10DDI_HRESOURCE hSrcResource)   // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_COPY);
 
    Device *pDevice = CastDevice(hDevice);
    if (!CheckPredicate(pDevice)) {
@@ -1884,6 +1886,7 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
                    __in_opt const D3D10_DDI_BOX *pSrcBox)   // IN (optional)
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_COPY);
 
    Device *pDevice = CastDevice(hDevice);
    if (!CheckPredicate(pDevice)) {

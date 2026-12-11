@@ -298,7 +298,31 @@ static bool fence_query(uint64_t seq)
  * driver wakes this thread from the GPU interrupt when that job completes;
  * it returns after a few tens of milliseconds at the latest, and the caller
  * looks at everything again. */
+/* For pvr_native_os_stats(): jobs sent, waits for jobs (each of one or more
+ * steps), the time in those steps and how many of them slept in the kernel
+ * driver. */
+static int64_t stat_jobs, stat_waits, stat_wait_ns, stat_kernel_waits;
+
+void pvr_native_os_stats(uint64_t stats[4])
+{
+   stats[0] = (uint64_t)p_atomic_read(&stat_jobs);
+   stats[1] = (uint64_t)p_atomic_read(&stat_waits);
+   stats[2] = (uint64_t)p_atomic_read(&stat_wait_ns) / 1000;
+   stats[3] = (uint64_t)p_atomic_read(&stat_kernel_waits);
+}
+
+static void wait_fence_step_untimed(uint64_t seq, int64_t deadline_ns, unsigned *steps);
+
 static void wait_fence_step(uint64_t seq, int64_t deadline_ns, unsigned *steps)
+{
+   if (!*steps)
+      p_atomic_inc(&stat_waits);
+   const int64_t before = now_ns();
+   wait_fence_step_untimed(seq, deadline_ns, steps);
+   p_atomic_add(&stat_wait_ns, now_ns() - before);
+}
+
+static void wait_fence_step_untimed(uint64_t seq, int64_t deadline_ns, unsigned *steps)
 {
    uint64_t completed = 0;
    bool signaled = false;
@@ -318,6 +342,7 @@ static void wait_fence_step(uint64_t seq, int64_t deadline_ns, unsigned *steps)
    int64_t ms = SUNXI_GPU_FENCE_WAIT_MAX_MS;
    if (deadline_ns != INT64_MAX)
       ms = CLAMP((deadline_ns - now_ns() + 999999) / 1000000, 1, (int64_t)SUNXI_GPU_FENCE_WAIT_MAX_MS);
+   p_atomic_inc(&stat_kernel_waits);
    if (SunxiWddmFenceWaitOnce(g.adapter, seq, (uint32_t)ms, &completed, &signaled) < 0)
       wait_step(steps);
 }
@@ -1461,6 +1486,7 @@ static int submit(const SUNXI_GPU_ESC_SUBMIT *request, const void *command, cons
                   uint64_t *signal_fence)
 {
    int32_t status = SunxiWddmSubmit(g.adapter, request, command, fragment, signal_fence);
+   p_atomic_inc(&stat_jobs);
    if (status) {
       trace("job for queue %u of context %u: NTSTATUS 0x%08x\n", request->dm, request->ctx_handle,
             (unsigned)status);

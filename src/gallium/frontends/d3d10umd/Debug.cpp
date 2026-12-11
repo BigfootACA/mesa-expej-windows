@@ -205,3 +205,77 @@ SunxiDrawLog(const char *format, ...)
    }
    va_end(ap);
 }
+
+
+/* See Debug.h. */
+extern "C" void pvr_native_os_stats(uint64_t stats[4]);
+
+static volatile LONG64 s_frameTicks[SUNXI_FT_COUNT];
+static volatile LONG s_frameCalls[SUNXI_FT_COUNT];
+
+void
+SunxiFrameTimeAdd(enum SunxiFrameStage stage, LONG64 ticks)
+{
+   InterlockedAdd64(&s_frameTicks[stage], ticks);
+   InterlockedIncrement(&s_frameCalls[stage]);
+}
+
+/*
+ * At the start of every Present of this process. Two devices that present
+ * at once (none known) would share the figures.
+ */
+void
+SunxiFrameTimePresent(void)
+{
+   static volatile LONG s_presents;
+   static LONG64 s_lastAt, s_lastTicks[SUNXI_FT_COUNT];
+   static LONG s_lastCalls[SUNXI_FT_COUNT];
+   static uint64_t s_lastStats[4];
+   enum { every = 64 };
+
+   const LONG n = InterlockedIncrement(&s_presents);
+   if (n % every)
+      return;
+   const LONG64 now = SunxiFrameTicks();
+   LONG64 ticks[SUNXI_FT_COUNT];
+   LONG calls[SUNXI_FT_COUNT];
+   for (unsigned i = 0; i < SUNXI_FT_COUNT; ++i) {
+      ticks[i] = s_frameTicks[i];
+      calls[i] = s_frameCalls[i];
+   }
+   uint64_t stats[4] = { 0, 0, 0, 0 };
+   pvr_native_os_stats(stats);
+
+   if (s_lastAt) {
+      LARGE_INTEGER freq;
+      QueryPerformanceFrequency(&freq);
+      const double us = 1e6 / (double)freq.QuadPart / every;
+      double t[SUNXI_FT_COUNT], sum = 0.0;
+      for (unsigned i = 0; i < SUNXI_FT_COUNT; ++i) {
+         t[i] = (double)(ticks[i] - s_lastTicks[i]) * us;
+         sum += t[i];
+      }
+      const double period = (double)(now - s_lastAt) * us;
+      sunxi_trace_printf("FRTIME pid=%lu n=%ld per frame us: period=%.0f (%.1f fps) "
+                         "draw=%.0f x%.1f flush=%.0f x%.1f map=%.0f x%.1f copy=%.0f x%.1f rotate=%.0f "
+                         "present-flush=%.0f present-publish=%.0f present-cb=%.0f other=%.0f; "
+                         "GPU: jobs %.1f, waits %.1f taking %.0f us, kernel waits %.1f\n",
+                         GetCurrentProcessId(), n, period, period > 0.0 ? 1e6 / period : 0.0,
+                         t[SUNXI_FT_DRAW], (double)(calls[SUNXI_FT_DRAW] - s_lastCalls[SUNXI_FT_DRAW]) / every,
+                         t[SUNXI_FT_FLUSH], (double)(calls[SUNXI_FT_FLUSH] - s_lastCalls[SUNXI_FT_FLUSH]) / every,
+                         t[SUNXI_FT_MAP], (double)(calls[SUNXI_FT_MAP] - s_lastCalls[SUNXI_FT_MAP]) / every,
+                         t[SUNXI_FT_COPY], (double)(calls[SUNXI_FT_COPY] - s_lastCalls[SUNXI_FT_COPY]) / every,
+                         t[SUNXI_FT_ROTATE], t[SUNXI_FT_PRESENT_FLUSH], t[SUNXI_FT_PRESENT_PUBLISH],
+                         t[SUNXI_FT_PRESENT_CB], period - sum,
+                         (double)(stats[0] - s_lastStats[0]) / every,
+                         (double)(stats[1] - s_lastStats[1]) / every,
+                         (double)(stats[2] - s_lastStats[2]) / every,
+                         (double)(stats[3] - s_lastStats[3]) / every);
+   }
+   s_lastAt = now;
+   for (unsigned i = 0; i < SUNXI_FT_COUNT; ++i) {
+      s_lastTicks[i] = ticks[i];
+      s_lastCalls[i] = calls[i];
+   }
+   memcpy(s_lastStats, stats, sizeof(stats));
+}

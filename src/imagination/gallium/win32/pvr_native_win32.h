@@ -85,6 +85,9 @@ int pvr_native_os_munmap(void *addr, size_t length);
  * before the GPU uses it, and after the GPU wrote it and before reading it. */
 #define PVR_NATIVE_BO_CPU_CACHED (1ull << 63)
 void pvr_native_os_sync_map(void *addr);
+/* Since the process started: jobs sent, waits for jobs, microseconds in
+ * those waits, waits that slept in the kernel driver. */
+void pvr_native_os_stats(uint64_t stats[4]);
 int pvr_native_os_close(int fd);
 int pvr_native_os_fcntl(int fd, int cmd, int arg);
 int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count,
