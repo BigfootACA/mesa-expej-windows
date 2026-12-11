@@ -258,6 +258,12 @@ static void preproc_vecs(pco_func *func)
                                     : PCO_EXEC_CND_E1_ZX,
                      .rpt = pco_ref_get_chans(var));
             *use->ref = dest;
+            /* The copy gets a fresh index past the end of the function:
+             * without reindexing, liveness sees it after its own use and
+             * the allocator hands its register to a value still live
+             * (D2D's blur pass read a texture coordinate from the copy's
+             * register, A7Z 2026-12-11). */
+            needs_reindex = true;
          } else {
             assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
 
