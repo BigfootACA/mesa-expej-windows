@@ -633,6 +633,13 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
     * count the driver supports as a render target.
     */
    *pNumQualityLevels = 0;
+#if !SUPPORT_MSAA
+   /* Reporting MSAA (82..85) made the runtime refuse every device with
+    * DXGI_ERROR_DRIVER_INTERNAL_ERROR for a reason not yet known; DWM fell
+    * back to WARP. Keep the old answer until that is understood. */
+   (void)hDevice; (void)Format; (void)SampleCount;
+   return;
+#endif
    /* Answer exactly what CheckFormatSupport reports, so the runtime's
     * cross-check of the two never finds a mismatch: 1x for every supported
     * format, 4x where the MULTISAMPLE_RENDERTARGET cap is set. */
