@@ -754,6 +754,17 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    pipe->set_blend_color(pipe, &color);
 
    pipe->set_sample_mask(pipe, SampleMask);
+
+   if (pDevice->sunxi_blend) {
+      const struct pipe_blend_state *b = &pDevice->sunxi_blend->sunxi_desc;
+      SunxiDrawLog("SetBlend %p rt0 en=%u mask=0x%x rgb=%u:%u,%u a=%u:%u,%u a2c=%u indep=%u factor=%.2f,%.2f,%.2f,%.2f samplemask=0x%x\n",
+                   state, b->rt[0].blend_enable, b->rt[0].colormask, b->rt[0].rgb_func, b->rt[0].rgb_src_factor,
+                   b->rt[0].rgb_dst_factor, b->rt[0].alpha_func, b->rt[0].alpha_src_factor, b->rt[0].alpha_dst_factor,
+                   b->alpha_to_coverage, b->independent_blend_enable, pBlendFactor[0], pBlendFactor[1], pBlendFactor[2],
+                   pBlendFactor[3], SampleMask);
+   } else {
+      SunxiDrawLog("SetBlend NULL samplemask=0x%x\n", SampleMask);
+   }
 }
 
 
@@ -994,6 +1005,10 @@ CreateDepthStencilState(
 
    pDepthStencilState->handle =
       pipe->create_depth_stencil_alpha_state(pipe, &state);
+   SunxiDrawLog("CreateDSA %p depth=%u write=%u func=%u stencil=%u,%u func=%u,%u masks=0x%x,0x%x\n",
+                pDepthStencilState->handle, state.depth_enabled, state.depth_writemask, state.depth_func,
+                state.stencil[0].enabled, state.stencil[1].enabled, state.stencil[0].func, state.stencil[1].func,
+                state.stencil[0].valuemask, state.stencil[0].writemask);
 }
 
 
@@ -1046,4 +1061,5 @@ SetDepthStencilState(D3D10DDI_HDEVICE hDevice,           // IN
 
    pipe->bind_depth_stencil_alpha_state(pipe, state);
    pipe->set_stencil_ref(pipe, psr);
+   SunxiDrawLog("SetDSA %p ref=%u\n", state, StencilRef);
 }
