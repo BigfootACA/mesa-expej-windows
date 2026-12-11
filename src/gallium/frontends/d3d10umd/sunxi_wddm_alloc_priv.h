@@ -64,7 +64,16 @@ typedef struct SUNXI_WDDM_ALLOC_PRIV {
  *          published yet). Otherwise copy the stored rows to user_ptr.
  *
  * The leading six words have the layout of SUNXI_GPU_ESC_HEADER.
+ *
+ * reserved is 0 in a request. In the reply it carries SUNXI_WDDM_SHARE_REPLY_*
+ * bits (a kernel driver that knows none leaves it 0).
  */
+/*
+ * A present blt whose source was published reads the store, not the source's
+ * allocation: the publisher need not copy the surface into its allocation
+ * as well.
+ */
+#define SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE (1u << 0)
 #define SUNXI_WDDM_SHARE_ESC_MAGIC   0x53584750u /* == SUNXI_GPU_UAPI_MAGIC 'SXGP' */
 #define SUNXI_WDDM_SHARE_ESC_VERSION 1u
 #define SUNXI_WDDM_SHARE_ESC_WRITE   22u
@@ -76,7 +85,7 @@ typedef struct SUNXI_WDDM_SHARE_ESC {
     sunxi_u32_t op;
     sunxi_u32_t status;        /* out: NTSTATUS */
     sunxi_u32_t payload_bytes;
-    sunxi_u32_t reserved;
+    sunxi_u32_t reserved;      /* in: 0; out: SUNXI_WDDM_SHARE_REPLY_* */
     sunxi_u64_t share_token;
     sunxi_u64_t user_ptr;      /* rows in the calling process */
     sunxi_u32_t pitch;         /* bytes between rows at user_ptr */

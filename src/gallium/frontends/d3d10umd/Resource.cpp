@@ -169,6 +169,10 @@ SunxiAliasGet(uint64_t token, struct pipe_screen *screen)
    return res;
 }
 
+/* 1: the kernel driver said SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE; 0: it did
+ * not; -1: no share escape has returned yet. */
+static volatile LONG s_shareBltFromStore = -1;
+
 static HRESULT
 SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
                  const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
@@ -197,6 +201,15 @@ SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pRe
    HRESULT hr = pDevice->KTCallbacks.pfnEscapeCb(pDevice->hRTAdapter, &cb);
    if (pGeneration) {
       *pGeneration = esc.generation;
+   }
+   if (SUCCEEDED(hr)) {
+      const LONG fromStore = (esc.reserved & SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE) ? 1 : 0;
+      if (InterlockedExchange(&s_shareBltFromStore, fromStore) != fromStore) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: share store: the kernel driver %s; a published surface is %s\n",
+                     GetCurrentProcessId(),
+                     fromStore ? "reads it for present blts" : "reads the allocation for present blts",
+                     fromStore ? "no longer copied into its allocation" : "copied into its allocation too");
+      }
    }
    if (SUCCEEDED(hr) && esc.status != 0u) {
       hr = (HRESULT)(esc.status | 0x10000000u);   /* HRESULT_FROM_NT */
@@ -624,29 +637,49 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    at[1] = SunxiTicks();
 
    /*
-    * The allocation itself (scan-out primaries, same-process readers). A
-    * process that opened the surface from elsewhere may not be able to lock
-    * it; the share store below still carries the pixels then.
+    * The allocation itself: what the kernel driver reads for a primary it
+    * copies to the screen and for a present blt. A process that opened the
+    * surface from elsewhere may not be able to lock it; the share store
+    * below still carries the pixels then.
+    *
+    * A surface that goes to the share store is not copied here as well when
+    * the kernel driver reads the store for a blt of it
+    * (SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE): nobody else reads the
+    * allocation of such a surface, and the copy was a quarter of a publish.
+    * Only if the store then refuses it. C:\ProgramData\sunxi\alloccopy
+    * brings the copy back.
     */
-   D3DDDICB_LOCK lockCb;
-   memset(&lockCb, 0, sizeof(lockCb));
-   lockCb.hAllocation = pResource->hAllocation;
-   lockCb.Flags.WriteOnly = 1;
-   const HRESULT lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
-   if (SUCCEEDED(lockHr) && lockCb.pData) {
-      util_copy_rect((uint8_t *)lockCb.pData,
-                     res->format,
-                     pResource->wddm_pitch,
-                     0, 0, box.width, box.height,
-                     (const uint8_t *)srcMap,
-                     transfer->stride,
-                     0, 0);
-      D3DDDICB_UNLOCK unlockCb;
-      memset(&unlockCb, 0, sizeof(unlockCb));
-      unlockCb.NumAllocations = 1;
-      unlockCb.phAllocations = &pResource->hAllocation;
-      pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+   HRESULT lockHr = S_FALSE;   /* S_FALSE: not copied */
+   auto copyToAlloc = [&]() {
+      D3DDDICB_LOCK lockCb;
+      memset(&lockCb, 0, sizeof(lockCb));
+      lockCb.hAllocation = pResource->hAllocation;
+      lockCb.Flags.WriteOnly = 1;
+      lockHr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
+      if (SUCCEEDED(lockHr) && lockCb.pData) {
+         util_copy_rect((uint8_t *)lockCb.pData,
+                        res->format,
+                        pResource->wddm_pitch,
+                        0, 0, box.width, box.height,
+                        (const uint8_t *)srcMap,
+                        transfer->stride,
+                        0, 0);
+         D3DDDICB_UNLOCK unlockCb;
+         memset(&unlockCb, 0, sizeof(unlockCb));
+         unlockCb.NumAllocations = 1;
+         unlockCb.phAllocations = &pResource->hAllocation;
+         pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+      }
+   };
+   static volatile LONG s_allocCopy = -1;
+   if (s_allocCopy < 0) {
+      InterlockedExchange(&s_allocCopy,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\alloccopy") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
    }
+   const bool storeOnly = pResource->share_token && !pResource->wddm_primary &&
+                          s_shareBltFromStore == 1 && s_allocCopy == 0;
+   if (!storeOnly)
+      copyToAlloc();
    at[2] = SunxiTicks();
 
    uint32_t gen = 0;
@@ -689,6 +722,9 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
          }
       }
    }
+   /* The store did not take it (full): the allocation has to carry it. */
+   if (storeOnly && FAILED(shareHr))
+      copyToAlloc();
    at[3] = SunxiTicks();
    {
       static const char *const names[3] = { "readback", "lock-copy", "store-write" };
