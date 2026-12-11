@@ -481,6 +481,18 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
        low->intrinsic != nir_intrinsic_store_deref)
       return false;
 
+   /* That lowering only covers SSBO, global and shared memory. A uniform or
+    * push-constant dereference retyped to narrower components reaches
+    * load_ubo as e.g. 16x4, and PCO fetches one dword per component: two
+    * dword loads at offsets 4 and 8 (rejected as 32x2 for alignment) then
+    * read four dwords and repack their low halves, garbage.
+    */
+   if (low->intrinsic == nir_intrinsic_load_deref &&
+       (bit_size != low->def.bit_size || bit_size != high->def.bit_size) &&
+       nir_deref_mode_may_be(nir_src_as_deref(low->src[0]),
+                             nir_var_mem_ubo | nir_var_mem_push_const))
+      return false;
+
    if (bit_size == 32 && ((align_mul | align_offset) & 3))
       return false;
 
