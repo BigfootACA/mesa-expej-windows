@@ -526,6 +526,10 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
  * except in a process started while C:\ProgramData\sunxi\msaa exists, so
  * a single test process can debug it without touching DWM.
  */
+/* Trigger file contents (all optional): "<max block bits> <report 2x>". */
+static unsigned s_msaaMaxBits = 128;
+static int s_msaa2x = 0;
+
 static bool
 SunxiMsaaEnabled(void)
 {
@@ -534,13 +538,27 @@ SunxiMsaaEnabled(void)
 #else
    static int enabled = -1;
    if (enabled < 0) {
-      enabled = GetFileAttributesA("C:\\ProgramData\\sunxi\\msaa") != INVALID_FILE_ATTRIBUTES;
-      if (enabled)
-         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA reporting enabled by trigger file\n",
-                     GetCurrentProcessId());
+      FILE *f = fopen("C:\\ProgramData\\sunxi\\msaa", "r");
+      enabled = f != NULL;
+      if (f) {
+         unsigned bits = 0;
+         int twox = 0;
+         if (fscanf(f, "%u %d", &bits, &twox) >= 1 && bits)
+            s_msaaMaxBits = bits;
+         s_msaa2x = twox;
+         fclose(f);
+         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA reporting enabled by trigger file (max %u bits, 2x %d)\n",
+                     GetCurrentProcessId(), s_msaaMaxBits, s_msaa2x);
+      }
    }
    return enabled != 0;
 #endif
+}
+
+static bool
+SunxiMsaaFormat(enum pipe_format format)
+{
+   return SunxiMsaaEnabled() && util_format_get_blocksizebits(format) <= s_msaaMaxBits;
 }
 
 
@@ -586,7 +604,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
 
-      if (!SunxiMsaaEnabled()) {
+      if (!SunxiMsaaFormat(format)) {
          /* no multisample caps */
       } else if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                              PIPE_BIND_RENDER_TARGET)) {
@@ -603,7 +621,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
                                    PIPE_BIND_SAMPLER_VIEW)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
 
-      if (SunxiMsaaEnabled() &&
+      if (SunxiMsaaFormat(format) &&
           screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                       PIPE_BIND_RENDER_TARGET)) {
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
@@ -617,7 +635,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
     * the runtime refused the device (DXGI_ERROR_DRIVER_INTERNAL_ERROR) while
     * depth formats had quality levels but no multisample cap.
     */
-   if (SunxiMsaaEnabled() && util_format_is_depth_or_stencil(format) &&
+   if (SunxiMsaaFormat(format) && util_format_is_depth_or_stencil(format) &&
        screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                    PIPE_BIND_DEPTH_STENCIL)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
@@ -664,8 +682,12 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
    if (caps == 0 || (caps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED))
       return;
    if (SampleCount == 1 ||
-       (SampleCount == 4 && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)))
+       (SampleCount == 4 && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)) ||
+       (SampleCount == 2 && s_msaa2x && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)))
       *pNumQualityLevels = 1;
+   if (SampleCount > 1 && SampleCount <= 8)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CMQ DXGI %u x%u caps 0x%x -> %u\n", GetCurrentProcessId(),
+                  (unsigned)Format, SampleCount, caps, *pNumQualityLevels);
 }
 
 
