@@ -716,12 +716,23 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    }
 
    /* The D3D10 DDI has no separate depth-stencil caps: multisampled depth
-    * buffers go through the same MULTISAMPLE_RENDERTARGET bit. */
-   if (util_format_is_depth_or_stencil(format) &&
+    * buffers go through the same MULTISAMPLE_RENDERTARGET bit. Not for the
+    * shader-view-only depth formats (R32_FLOAT_X8X24, X32_G8X24,
+    * R24_UNORM_X8, X24_G8): the runtime failed device creation right after
+    * their family was reported with it. */
+   if (Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS &&
+       Format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT &&
+       Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+       Format != DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
+       util_format_is_depth_or_stencil(format) &&
        screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
                                    PIPE_BIND_DEPTH_STENCIL) &&
        SunxiMsaaFamily4x(screen, Format))
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+
+   if (SunxiMsaaFamily4x(screen, Format))
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CFS DXGI %u caps 0x%x\n", GetCurrentProcessId(),
+                  (unsigned)Format, *pFormatCaps);
 }
 
 
