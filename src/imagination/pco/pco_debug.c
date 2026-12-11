@@ -32,6 +32,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "int_smp",
      PCO_DEBUG_INT_SMP,
      "Enable integer coordinate support for sampler instructions." },
+   { "no_itrsmp",
+     PCO_DEBUG_NO_ITRSMP,
+     "Do not fuse iteration into texture sampling (itrsmp) or reuse packed coordinates." },
    DEBUG_NAMED_VALUE_END,
 };
 

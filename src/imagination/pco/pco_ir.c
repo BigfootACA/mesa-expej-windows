@@ -961,7 +961,8 @@ bool pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
    PCO_PASS(_, shader, pco_opt);
-   PCO_PASS(_, shader, pco_fuse_iterated_sampling);
+   if (!PCO_DEBUG(NO_ITRSMP))
+      PCO_PASS(_, shader, pco_fuse_iterated_sampling);
 
    do {
       progress = false;
