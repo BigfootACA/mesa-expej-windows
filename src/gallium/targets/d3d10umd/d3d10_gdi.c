@@ -28,6 +28,7 @@
 
 
 #include "util/u_debug.h"
+#include "util/sunxi_trace.h"
 #include <stdio.h>
 #include <signal.h>
 #include "pipe/p_screen.h"
@@ -53,7 +54,7 @@ sunxi_sigabrt_handler(int sig)
    GetModuleFileNameA(NULL, proc, MAX_PATH);
    snprintf(line, sizeof(line), "SUNXI_UMD[pid=%lu proc=%s]: SIGABRT (%d) backtrace:\n",
             GetCurrentProcessId(), proc, sig);
-   OutputDebugStringA(line);
+   sunxi_trace_write(line);
 
    void *frames[16];
    USHORT n = CaptureStackBackTrace(0, 16, frames, NULL);
@@ -69,7 +70,7 @@ sunxi_sigabrt_handler(int sig)
       }
       snprintf(line, sizeof(line), "  #%02u %s + 0x%llx (%p)\n",
                (unsigned)i, modName[0] ? modName : "?", (unsigned long long)rva, frames[i]);
-      OutputDebugStringA(line);
+      sunxi_trace_write(line);
    }
 }
 
@@ -116,10 +117,10 @@ d3d10_create_screen(void)
          char msg[256];
          snprintf(msg, sizeof(msg), "SUNXI_UMD[pid=%lu]: Zink screen ready: %s\n",
                   GetCurrentProcessId(), screen->get_name ? screen->get_name(screen) : "zink");
-         OutputDebugStringA(msg);
+         sunxi_trace_write(msg);
          return debug_screen_wrap(screen);
       }
-      OutputDebugStringA("SUNXI_UMD: Zink unavailable, falling back to software\n");
+      sunxi_trace_write("SUNXI_UMD: Zink unavailable, falling back to software\n");
    }
 #endif
 

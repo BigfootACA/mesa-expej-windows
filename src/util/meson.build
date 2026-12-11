@@ -79,6 +79,8 @@ files_mesa_util = files(
   'os_memory_fd.c',
   'os_misc.c',
   'os_misc.h',
+  'sunxi_trace.c',
+  'sunxi_trace.h',
   'os_socket.c',
   'os_socket.h',
   'pb_slab.c',

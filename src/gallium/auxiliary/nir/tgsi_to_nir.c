@@ -24,6 +24,7 @@
 
 #include "util/blob.h"
 #include "util/u_debug.h"
+#include "util/sunxi_trace.h"
 #include "util/disk_cache.h"
 #include "util/u_memory.h"
 #include "util/perf/cpu_trace.h"
@@ -48,7 +49,7 @@
 #define TTN_ABORT_MSG(fmt, ...) do { \
    char _ttn_buf[256]; \
    snprintf(_ttn_buf, sizeof(_ttn_buf), "SUNXI_TTN_ABORT: " fmt "\n", ##__VA_ARGS__); \
-   OutputDebugStringA(_ttn_buf); \
+   sunxi_trace_write(_ttn_buf); \
    fprintf(stderr, fmt "\n", ##__VA_ARGS__); \
    abort(); \
 } while (0)

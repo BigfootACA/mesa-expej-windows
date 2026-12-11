@@ -29,6 +29,7 @@
 #include "hash_table.h"
 #include "macros.h"
 #include "os_misc.h"
+#include "sunxi_trace.h"
 #include "os_file.h"
 #include "ralloc.h"
 #include "simple_mtx.h"
@@ -115,7 +116,7 @@ os_log_message(const char *message)
    }
 
 #if DETECT_OS_WINDOWS
-   OutputDebugStringA(message);
+   sunxi_trace_write(message);
 #if !defined(_GAMING_XBOX)
    if(GetConsoleWindow() && !IsDebuggerPresent()) {
       fflush(stdout);

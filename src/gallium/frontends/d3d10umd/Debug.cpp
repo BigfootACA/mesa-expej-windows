@@ -1,4 +1,5 @@
 #include "Debug.h"
+#include "util/sunxi_trace.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -34,7 +35,7 @@ DebugPrintf(const char *format, ...)
     vsnprintf(buf, sizeof buf, format, ap);
     va_end(ap);
 
-    OutputDebugStringA(buf);
+    sunxi_trace_write(buf);
 }
 
 
@@ -200,7 +201,7 @@ SunxiDrawLog(const char *format, ...)
       int n = snprintf(buf, sizeof(buf), "SUNXI_DRAW[%lu]: ", GetCurrentProcessId());
       if (n > 0 && n < (int)sizeof(buf))
          vsnprintf(buf + n, sizeof(buf) - n, format, ap);
-      OutputDebugStringA(buf);
+      sunxi_trace_write(buf);
    }
    va_end(ap);
 }

@@ -22,6 +22,7 @@
  */
 
 #include "zink_screen.h"
+#include "util/sunxi_trace.h"
 
 #include "zink_kopper.h"
 #include "zink_compiler.h"
@@ -3936,7 +3937,7 @@ void VKAPI_PTR zink_stub_function_not_loaded()
     * release build
     */
 #ifdef _WIN32
-   OutputDebugStringA("SUNXI_UMD: ZINK stub_function_not_loaded abort!\n");
+   sunxi_trace_write("SUNXI_UMD: ZINK stub_function_not_loaded abort!\n");
 #endif
    mesa_loge("ZINK: a Vulkan function was called without being loaded");
    abort();

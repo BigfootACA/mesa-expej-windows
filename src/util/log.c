@@ -24,6 +24,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "sunxi_trace.h"
 #include <string.h>
 #include "c11/threads.h"
 #include "util/detect_os.h"
@@ -412,7 +413,7 @@ logger_windbg(enum mesa_log_level level,
          LOGGER_VASNPRINTF_AFFIX_NEWLINE,
          level, tag, format, va);
 
-   OutputDebugStringA(msg);
+   sunxi_trace_write(msg);
 
    if (msg != local_msg)
       free(msg);

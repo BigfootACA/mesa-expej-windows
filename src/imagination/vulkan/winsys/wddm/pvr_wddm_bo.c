@@ -7,9 +7,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "util/sunxi_trace.h"
 static void pvr_wddm_bo_dbg(const char *msg)
 {
-   OutputDebugStringA(msg);
+   sunxi_trace_write(msg);
 }
 #else
 static void pvr_wddm_bo_dbg(const char *msg) { (void)msg; }
