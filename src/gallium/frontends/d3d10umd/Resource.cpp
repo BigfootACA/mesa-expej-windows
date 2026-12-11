@@ -1339,6 +1339,17 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    templat.nr_storage_samples = 1;
    templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
    templat.usage = PIPE_USAGE_DEFAULT;
+   /* This process's copy of a surface that another process draws. It is
+    * filled from the share store, whole, every time the creator publishes
+    * (SunxiShareRefresh). The PowerVR driver would store it compressed or
+    * tiled, and then every upload goes through a temporary image and a GPU
+    * pass, or through a re-tiling on the CPU: 44 ms for a 3 MB surface in
+    * the RDP host, the largest part of a desktop frame. Ask for the linear
+    * layout: the upload is one copy into the texture's memory. */
+   if (!templat.last_level && templat.array_size == 1 &&
+       screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
+                                   templat.nr_storage_samples, templat.bind | PIPE_BIND_LINEAR))
+      templat.bind |= PIPE_BIND_LINEAR;
 
    pResource->Format = dxgiFmt;
    pResource->MipLevels = MAX2(priv->mip_levels, 1u);
