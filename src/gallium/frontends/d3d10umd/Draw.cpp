@@ -46,6 +46,57 @@
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
 #include "tgsi/tgsi_dump.h"
+#include "tgsi/tgsi_ureg.h"
+
+/*
+ * Debug: SUNXI_REDPS=<n> draws the n-th draw of the process (counted from
+ * 0 over Draw/DrawIndexed/DrawInstanced/DrawIndexedInstanced, the numbering
+ * of the drawlog's "fb d<n>" lines) with a pixel shader that writes opaque
+ * red, keeping everything else: a pass that still writes nothing loses its
+ * fragments before the pixel shader.
+ */
+static void *
+SunxiRedFs(struct pipe_context *pipe)
+{
+   static void *fs;
+   if (!fs) {
+      struct ureg_program *ureg = ureg_create(MESA_SHADER_FRAGMENT);
+      if (!ureg)
+         return NULL;
+      struct ureg_dst out = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
+      ureg_MOV(ureg, out, ureg_imm4f(ureg, 1.0f, 0.0f, 0.0f, 1.0f));
+      ureg_END(ureg);
+      fs = ureg_create_shader_and_destroy(ureg, pipe);
+   }
+   return fs;
+}
+
+static bool
+SunxiRedPsBegin(Device *pDevice)
+{
+   static int target = -2;
+   static unsigned count;
+   if (target == -2) {
+      const char *e = getenv("SUNXI_REDPS");
+      target = e ? atoi(e) : -1;
+   }
+   const unsigned n = count++;
+   if (target < 0 || n != (unsigned)target)
+      return false;
+   void *fs = SunxiRedFs(pDevice->pipe);
+   if (!fs)
+      return false;
+   pDevice->pipe->bind_fs_state(pDevice->pipe, fs);
+   return true;
+}
+
+static void
+SunxiRedPsEnd(Device *pDevice, bool red)
+{
+   if (red)
+      pDevice->pipe->bind_fs_state(pDevice->pipe,
+                                   pDevice->sunxi_ps ? pDevice->sunxi_ps->handle : pDevice->empty_fs);
+}
 
 static unsigned
 ClampedUAdd(unsigned a,
@@ -576,7 +627,9 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
                 info.index_size ? "Indexed" : "", (unsigned)info.mode, draw.count,
                 draw.start, info.index_size ? draw.index_bias : 0,
                 info.index_size, info.start_instance, info.instance_count);
+   const bool sunxi_red = SunxiRedPsBegin(pDevice);
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
+   SunxiRedPsEnd(pDevice, sunxi_red);
 
    if (null_ib) {
       pipe_resource_reference(&null_ib, NULL);
@@ -686,7 +739,9 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
                 info.index_size ? "Indexed" : "", (unsigned)info.mode, draw.count,
                 draw.start, info.index_size ? draw.index_bias : 0,
                 info.index_size, info.start_instance, info.instance_count);
+   const bool sunxi_red = SunxiRedPsBegin(pDevice);
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
+   SunxiRedPsEnd(pDevice, sunxi_red);
 
    if (null_ib) {
       pipe_resource_reference(&null_ib, NULL);
