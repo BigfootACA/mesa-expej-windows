@@ -521,6 +521,30 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
 
 
 /*
+ * MSAA reporting (82..85) made the runtime refuse every device with
+ * DXGI_ERROR_DRIVER_INTERNAL_ERROR. Until that is understood it is off,
+ * except in a process started while C:\ProgramData\sunxi\msaa exists, so
+ * a single test process can debug it without touching DWM.
+ */
+static bool
+SunxiMsaaEnabled(void)
+{
+#if SUPPORT_MSAA
+   return true;
+#else
+   static int enabled = -1;
+   if (enabled < 0) {
+      enabled = GetFileAttributesA("C:\\ProgramData\\sunxi\\msaa") != INVALID_FILE_ATTRIBUTES;
+      if (enabled)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA reporting enabled by trigger file\n",
+                     GetCurrentProcessId());
+   }
+   return enabled != 0;
+#endif
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * CheckFormatSupport --
@@ -562,9 +586,10 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
 
-#if SUPPORT_MSAA
-      if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                      PIPE_BIND_RENDER_TARGET)) {
+      if (!SunxiMsaaEnabled()) {
+         /* no multisample caps */
+      } else if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+                                             PIPE_BIND_RENDER_TARGET)) {
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       } else {
          /* FL10_1 wants 4x on (almost) every render target format; the
@@ -572,22 +597,19 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
          DebugPrintf("SUNXI_UMD[pid=%lu]: no 4x MSAA render target for DXGI %u (pipe %u)\n",
                      GetCurrentProcessId(), (unsigned)Format, (unsigned)format);
       }
-#endif
    }
 
    if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
                                    PIPE_BIND_SAMPLER_VIEW)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
 
-#if SUPPORT_MSAA
-      if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+      if (SunxiMsaaEnabled() &&
+          screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                       PIPE_BIND_RENDER_TARGET)) {
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
       }
-#endif
    }
 
-#if SUPPORT_MSAA
    /*
     * The D3D10 DDI has no separate depth-stencil caps: multisampled depth
     * buffers go through the same MULTISAMPLE_RENDERTARGET bit. It must agree
@@ -595,14 +617,13 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
     * the runtime refused the device (DXGI_ERROR_DRIVER_INTERNAL_ERROR) while
     * depth formats had quality levels but no multisample cap.
     */
-   if (util_format_is_depth_or_stencil(format) &&
+   if (SunxiMsaaEnabled() && util_format_is_depth_or_stencil(format) &&
        screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                    PIPE_BIND_DEPTH_STENCIL)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
    }
-#endif
 }
 
 
@@ -633,13 +654,8 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
     * count the driver supports as a render target.
     */
    *pNumQualityLevels = 0;
-#if !SUPPORT_MSAA
-   /* Reporting MSAA (82..85) made the runtime refuse every device with
-    * DXGI_ERROR_DRIVER_INTERNAL_ERROR for a reason not yet known; DWM fell
-    * back to WARP. Keep the old answer until that is understood. */
-   (void)hDevice; (void)Format; (void)SampleCount;
-   return;
-#endif
+   if (!SunxiMsaaEnabled())
+      return;   /* old answer: no levels at all (see SunxiMsaaEnabled) */
    /* Answer exactly what CheckFormatSupport reports, so the runtime's
     * cross-check of the two never finds a mismatch: 1x for every supported
     * format, 4x where the MULTISAMPLE_RENDERTARGET cap is set. */
