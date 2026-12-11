@@ -2129,8 +2129,23 @@ Shader_tgsi_translate(const unsigned *code,
             sx.indexable_temp_offsets[opcode.specific.dcl_indexable_temp.index] =
                sx.declared_temps;
 
-            for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
-               sx.temps[sx.declared_temps + i] = ureg_DECL_temporary(ureg);
+            /*
+             * Declare the indexable temp as a TGSI temporary array (with an
+             * ArrayID). As separate temporaries, relative reads like
+             * x0[r0.x] were indirect accesses of plain temps, which
+             * tgsi_to_nir ignores: every read returned element 0 (a vertex
+             * shader picking positions from a local float2 p[3] drew nothing).
+             */
+            if (opcode.specific.dcl_indexable_temp.count) {
+               struct ureg_dst array =
+                  ureg_DECL_array_temporary(ureg,
+                                            opcode.specific.dcl_indexable_temp.count,
+                                            true);
+               for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
+                  struct ureg_dst elem = array;
+                  elem.Index += i;
+                  sx.temps[sx.declared_temps + i] = elem;
+               }
             }
             sx.declared_temps += opcode.specific.dcl_indexable_temp.count;
          }
