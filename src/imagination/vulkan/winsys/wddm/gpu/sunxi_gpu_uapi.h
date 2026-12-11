@@ -50,6 +50,10 @@ typedef enum {
  * it touches the mappings of an earlier generation any more, it passes that
  * generation here: the kernel driver unmaps and frees them. A process that
  * never does keeps the memory until it exits.
+ * With user_va (1.0.0.145; ignored before) only the buffer mapped at that
+ * address in the calling process is released, whatever its generation: for
+ * a mapping that the user-mode driver has given up (its munmap), while other
+ * buffers of the generation are still in use.
  */
 typedef struct {
     uint32_t magic;
@@ -62,6 +66,7 @@ typedef struct {
     uint32_t current_generation;  /* out: generation of the running device */
     uint64_t released_bytes;      /* out */
     uint64_t orphan_bytes;        /* out: still held, all processes */
+    uint64_t user_va;             /* in: 0, or the mapping to release (generation is ignored then) */
 } SUNXI_GPU_ESC_ORPHAN_RELEASE;
 
 typedef enum {

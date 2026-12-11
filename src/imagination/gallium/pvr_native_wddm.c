@@ -148,6 +148,11 @@ static struct {
    struct hash_table_u64 *maps; /* CPU address -> struct bo */
    struct hash_table_u64 *free_lists; /* free list handle -> address space handle */
    uint32_t job_num;
+   /* CPU addresses of buffers of a removed adapter that the driver has
+    * unmapped, and that the kernel driver has not been told yet: see
+    * dead_maps_flush(). */
+   uintptr_t *dead_maps;
+   unsigned dead_map_count, dead_map_capacity;
 } g = { .lock = SRWLOCK_INIT };
 
 /* Heaps of the 40-bit address space, as sunxi_gpu.sys lays them out. */
@@ -368,6 +373,64 @@ static bool take_unused_old_generation(unsigned generation, struct old_generatio
    return false;
 }
 
+/*
+ * When the device stops, the kernel driver leaves the buffers that this
+ * process has mapped in place, memory included: the process could still be
+ * writing through the mappings. Once the driver unmaps one (the application
+ * has destroyed what was in it), nothing touches it any more and the kernel
+ * driver can take it away. That needs an adapter that is alive, so the
+ * address waits here until there is one. Applications keep adapters and
+ * devices of a removed generation for as long as they like (Explorer never
+ * closes the adapter), so waiting for the whole generation to go is not
+ * enough: a desktop session kept 285 MB per device restart.
+ */
+static void dead_map_add_locked(void *addr)
+{
+   if (g.dead_map_count == g.dead_map_capacity) {
+      const unsigned capacity = g.dead_map_capacity ? g.dead_map_capacity * 2 : 256;
+      uintptr_t *maps = realloc(g.dead_maps, capacity * sizeof(*maps));
+      if (!maps)
+         return; /* stays with the kernel driver until the process exits */
+      g.dead_maps = maps;
+      g.dead_map_capacity = capacity;
+   }
+   g.dead_maps[g.dead_map_count++] = (uintptr_t)addr;
+}
+
+static void dead_maps_flush(void)
+{
+   lock();
+   SUNXI_WDDM_ADAPTER *adapter = InterlockedCompareExchange(&device_removed, 0, 0) ? NULL : g.adapter;
+   uintptr_t *maps = NULL;
+   unsigned count = 0;
+   if (adapter && g.dead_map_count) {
+      maps = g.dead_maps;
+      count = g.dead_map_count;
+      g.dead_maps = NULL;
+      g.dead_map_count = g.dead_map_capacity = 0;
+   }
+   unlock();
+   if (!count)
+      return;
+   uint64_t total = 0;
+   unsigned done = 0;
+   int32_t status = 0;
+   for (unsigned i = 0; i < count; i++) {
+      uint64_t released = 0;
+      status = SunxiWddmOrphanRelease(adapter, 0, maps[i], NULL, &released);
+      if (status)
+         break;
+      total += released;
+      done += released != 0;
+   }
+   free(maps);
+   static volatile long flushes;
+   const long n = InterlockedIncrement(&flushes);
+   if (n <= 16 || !(n & 255) || status)
+      trace("pvr-native: %u unmapped buffers of a removed adapter: %u released, %llu KiB, NTSTATUS 0x%08x (#%ld)\n",
+            count, done, (unsigned long long)(total >> 10), (unsigned)status, n);
+}
+
 static void release_old_generation(struct old_generation *old)
 {
    /* No escapes on the removed adapter (they can block while the kernel
@@ -395,7 +458,7 @@ static void release_old_generation(struct old_generation *old)
    if (!adapter)
       return;
    uint64_t released = 0;
-   const int32_t status = SunxiWddmOrphanRelease(adapter, old->kernel_generation, NULL, &released);
+   const int32_t status = SunxiWddmOrphanRelease(adapter, old->kernel_generation, 0, NULL, &released);
    trace("pvr-native: generation %u (kernel %u): %llu KiB released, NTSTATUS 0x%08x\n", old->generation,
          old->kernel_generation, (unsigned long long)(released >> 10), (unsigned)status);
 }
@@ -462,10 +525,11 @@ int pvr_native_os_open(void)
        * belong to (0 with a kernel driver before 1.0.0.143, which does not
        * keep them either). See release_old_generation. */
       g.kernel_generation = 0;
-      (void)SunxiWddmOrphanRelease(adapter, 0, &g.kernel_generation, NULL);
+      (void)SunxiWddmOrphanRelease(adapter, 0, 0, &g.kernel_generation, NULL);
    }
    int fd = fd_alloc(FD_DEVICE, (struct fence){ 0 });
    unlock();
+   dead_maps_flush();
    if (unused.adapter)
       release_old_generation(&unused);
    if (fd < 0) {
@@ -1001,12 +1065,16 @@ int pvr_native_os_munmap(void *addr, UNUSED size_t length)
    struct bo *bo = g.maps ? _mesa_hash_table_u64_search(g.maps, (uintptr_t)addr) : NULL;
    uint32_t unmap = 0;
    SUNXI_WDDM_ADAPTER *adapter = g.adapter;
+   bool dead = false;
    if (bo && !--bo->map_count) {
       _mesa_hash_table_u64_remove(g.maps, (uintptr_t)addr);
       bo->map = NULL;
-      /* No escape on a removed adapter: closing it unmaps everything. */
+      /* No escape on a removed adapter: the kernel driver keeps the mapping
+       * until it is told that nothing uses it (dead_maps_flush). */
       if (!InterlockedCompareExchange(&device_removed, 0, 0))
          unmap = bo->handle;
+      else
+         dead = true;
    }
    for (unsigned i = 0; !bo && i < OLD_GENERATIONS; i++) {
       if (!g.old[i].adapter)
@@ -1015,8 +1083,11 @@ int pvr_native_os_munmap(void *addr, UNUSED size_t length)
       if (bo && !--bo->map_count) {
          _mesa_hash_table_u64_remove(g.old[i].maps, (uintptr_t)addr);
          bo->map = NULL;
+         dead = true;
       }
    }
+   if (dead)
+      dead_map_add_locked(addr);
    unlock();
    if (!bo) {
       errno = EINVAL;
@@ -1024,6 +1095,8 @@ int pvr_native_os_munmap(void *addr, UNUSED size_t length)
    }
    if (unmap)
       (void)SunxiWddmBoCpuUnmap(adapter, unmap);
+   if (dead)
+      dead_maps_flush();
    return 0;
 }
 

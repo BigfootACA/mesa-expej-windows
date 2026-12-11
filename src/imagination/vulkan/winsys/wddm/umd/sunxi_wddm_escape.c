@@ -254,11 +254,13 @@ int32_t SunxiWddmBoSync(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t offset,
     return SunxiWddmEscape(a, SunxiGpuEscBoSync, &r, (uint32_t)sizeof(r));
 }
 
-int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint32_t *outCurrent, uint64_t *outReleased)
+int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint64_t userVa,
+                               uint32_t *outCurrent, uint64_t *outReleased)
 {
     SUNXI_GPU_ESC_ORPHAN_RELEASE r;
     memset(&r, 0, sizeof(r));
-    r.generation = generation;
+    r.generation = userVa ? 0u : generation;
+    r.user_va = userVa;
     int32_t s = SunxiWddmEscape(a, SunxiGpuEscOrphanRelease, &r, (uint32_t)sizeof(r));
     if (outCurrent) *outCurrent = s == 0 ? r.current_generation : 0u;
     if (outReleased) *outReleased = s == 0 ? r.released_bytes : 0u;
