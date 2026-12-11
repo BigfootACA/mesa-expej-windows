@@ -49,14 +49,17 @@
 #include "tgsi/tgsi_ureg.h"
 
 /*
- * Debug: SUNXI_REDPS=<n> draws the n-th draw of the process (counted from
- * 0 over Draw/DrawIndexed/DrawInstanced/DrawIndexedInstanced, the numbering
- * of the drawlog's "fb d<n>" lines) with a pixel shader that writes opaque
- * red, keeping everything else: a pass that still writes nothing loses its
- * fragments before the pixel shader.
+ * Debug: SUNXI_REDPS=<n>[:<k>|:s<k>] replaces the pixel shader of the n-th
+ * draw of the process (counted from 0 over Draw/DrawIndexed/DrawInstanced/
+ * DrawIndexedInstanced, the numbering of the drawlog's "fb d<n>" lines),
+ * keeping everything else:
+ *   <n>      opaque red: a pass that still writes nothing loses its
+ *            fragments before the pixel shader;
+ *   <n>:<k>  (x, y, 0, 1) of the varying GENERIC[k]: shows texcoords;
+ *   <n>:s<k> SVIEW[0]/SAMP[0] sampled at GENERIC[k].xy, unweighted.
  */
 static void *
-SunxiRedFs(struct pipe_context *pipe)
+SunxiRedFs(struct pipe_context *pipe, int varying, bool sample)
 {
    static void *fs;
    if (!fs) {
@@ -64,7 +67,25 @@ SunxiRedFs(struct pipe_context *pipe)
       if (!ureg)
          return NULL;
       struct ureg_dst out = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
-      ureg_MOV(ureg, out, ureg_imm4f(ureg, 1.0f, 0.0f, 0.0f, 1.0f));
+      if (varying < 0) {
+         ureg_MOV(ureg, out, ureg_imm4f(ureg, 1.0f, 0.0f, 0.0f, 1.0f));
+      } else {
+         struct ureg_src in = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, varying,
+                                                 TGSI_INTERPOLATE_PERSPECTIVE);
+         if (sample) {
+            struct ureg_src src[3];
+            src[0] = in;
+            src[1] = ureg_DECL_sampler_view(ureg, 0, TGSI_TEXTURE_2D, TGSI_RETURN_TYPE_FLOAT,
+                                            TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT,
+                                            TGSI_RETURN_TYPE_FLOAT);
+            src[2] = ureg_DECL_sampler(ureg, 0);
+            ureg_insn(ureg, TGSI_OPCODE_SAMPLE, &out, 1, src, 3, 0);
+         } else {
+            ureg_MOV(ureg, ureg_writemask(out, TGSI_WRITEMASK_XY), in);
+            ureg_MOV(ureg, ureg_writemask(out, TGSI_WRITEMASK_ZW),
+                     ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 1.0f));
+         }
+      }
       ureg_END(ureg);
       fs = ureg_create_shader_and_destroy(ureg, pipe);
    }
@@ -74,16 +95,22 @@ SunxiRedFs(struct pipe_context *pipe)
 static bool
 SunxiRedPsBegin(Device *pDevice)
 {
-   static int target = -2;
+   static int target = -2, varying = -1;
+   static bool sample;
    static unsigned count;
    if (target == -2) {
       const char *e = getenv("SUNXI_REDPS");
       target = e ? atoi(e) : -1;
+      const char *c = e ? strchr(e, ':') : NULL;
+      if (c) {
+         sample = c[1] == 's';
+         varying = atoi(c + 1 + sample);
+      }
    }
    const unsigned n = count++;
    if (target < 0 || n != (unsigned)target)
       return false;
-   void *fs = SunxiRedFs(pDevice->pipe);
+   void *fs = SunxiRedFs(pDevice->pipe, varying, sample);
    if (!fs)
       return false;
    pDevice->pipe->bind_fs_state(pDevice->pipe, fs);
