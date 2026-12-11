@@ -814,6 +814,7 @@ static bool native_finish_draws_locked(struct native_screen *screen);
 static bool native_wait_vertex_buffers_locked(struct native_screen *screen);
 static void native_flush(struct pipe_context *base, struct pipe_fence_handle **fence, unsigned flags);
 static bool native_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src);
+static bool native_try_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src);
 static bool native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *bo);
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
@@ -2859,6 +2860,27 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
          if (!screen->lost && native_submit_draws_locked(screen))
             native_materialize_clear(screen, image);
          mtx_unlock(&screen->mutex);
+      }
+      if (cached && image->compression_header && !image->scanout_fbc &&
+          src->target == PIPE_TEXTURE_2D && dst->target == PIPE_TEXTURE_2D && src->nr_samples <= 1 &&
+          !src_level && !dst_level && !dstx && !dsty && !dstz && !source->x && !source->y && !source->z &&
+          source->depth == 1 && (unsigned)source->width == src->width0 &&
+          (unsigned)source->height == src->height0) {
+         /* A compressed image (what applications and DWM render to) is no
+          * source for the transfer job. A map of it decompresses it with a
+          * draw into a temporary linear image, and the copy on the CPU
+          * then copies that once more: 24 ms for a 1080p read-back, of
+          * which the draw is the small part. Draw into the staging image
+          * itself. */
+         static int32_t draws[2];
+         const bool drawn = native_try_copy_color(ctx, dst, src);
+         const int32_t n = p_atomic_inc_return(&draws[drawn]);
+         if (n <= 4 || !(n & 1023))
+            fprintf(stderr, "PowerVR native copy of a compressed image into a cached staging image: %s (#%d), "
+                    "%ux%u, source bind 0x%x\n", drawn ? "drawn" : "not drawn, copying on the CPU", n,
+                    src->width0, src->height0, src->bind);
+         if (drawn)
+            return;
       }
 #endif
       int result = native_try_transfer_copy(ctx, &blit, source, false, false);
@@ -12988,6 +13010,25 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
    if (copied)
       native_cache_scalar_upload(screen, target, source);
    screen->lost = !copied;
+   mtx_unlock(&screen->mutex);
+   native_color_blit_fini(&copy);
+   return copied;
+}
+
+/* native_copy_color() of two private images for a caller that has another
+ * way to copy: a copy that the draw path turns down does not lose the
+ * screen. Returns once the GPU has written dst. */
+static bool native_try_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src)
+{
+   struct native_screen *screen = (struct native_screen *)base->screen;
+   struct native_context copy;
+   if (dst == src || dst->width0 != src->width0 || dst->height0 != src->height0 ||
+       !native_color_blit_init(base, &copy, false))
+      return false;
+   mtx_lock(&screen->mutex);
+   bool copied = !screen->lost && native_finish_draws_locked(screen) &&
+                 native_color_blit_locked(screen, &copy, dst, src, false) &&
+                 native_finish_draws_locked(screen);
    mtx_unlock(&screen->mutex);
    native_color_blit_fini(&copy);
    return copied;
