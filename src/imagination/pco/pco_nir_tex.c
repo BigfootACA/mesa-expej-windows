@@ -1080,7 +1080,20 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx)
       .ctx = ctx,
    };
 
-   return nir_shader_lower_instructions(shader, is_tex, lower_tex, &state);
+   bool progress = nir_shader_lower_instructions(shader, is_tex, lower_tex, &state);
+
+   /* lower_tex wraps fetches in robustness / null-descriptor ifs. The
+    * helper keeps the control-flow metadata whenever the new def ends up in
+    * the block that now holds the old instruction, which is the case after
+    * the block split: block indices and dominance went stale, and later
+    * passes moved code with a wrong dominance tree (NIR validation failed
+    * after pco_nir_lower_tex; crashes in remat_load_const and miscompiled
+    * D2D glyph shaders). Drop all metadata explicitly. */
+   if (progress) {
+      nir_foreach_function_impl (impl, shader)
+         nir_progress(true, impl, nir_metadata_none);
+   }
+   return progress;
 }
 
 static enum util_format_type nir_type_to_util_type(nir_alu_type nir_type)
