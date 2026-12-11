@@ -3370,7 +3370,12 @@ static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_
        (scaled && blit->filter != PIPE_TEX_FILTER_NEAREST && blit->filter != PIPE_TEX_FILTER_LINEAR) ||
        (src->compression_header && !src->scanout_fbc) ||
        (!present_resolve && (dst->base.bind & external)) ||
-       !(dst->base.bind & PIPE_BIND_RENDER_TARGET) || src->bo.handle == dst->bo.handle)
+       /* A cached staging image has the layout of a linear render target,
+        * and its reader drops the CPU caches before it looks: let the GPU
+        * write it. The copy on the CPU reads the source through a
+        * write-combined mapping (145 MB/s on the A733). */
+       (!(dst->base.bind & PIPE_BIND_RENDER_TARGET) && !dst->cpu_cached) ||
+       src->bo.handle == dst->bo.handle)
       return -ENOTSUP;
 #ifdef HAVE_POWERVR
    if (dst->shared && !present_resolve)

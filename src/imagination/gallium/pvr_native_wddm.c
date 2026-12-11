@@ -894,6 +894,12 @@ static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
       return status ? nt_errno(status) : -ENOMEM;
    }
    bo->size = args->size;
+   if (bo->cached) {
+      static volatile long created;
+      const long n = InterlockedIncrement(&created);
+      if (n <= 4 || !(n & 1023))
+         trace("cached buffer #%ld: handle %u, %llu bytes\n", n, bo->handle, (unsigned long long)args->size);
+   }
    if (bypass)
       bo->mmu_flags |= PVR_MMU_FLAG_SLC_BYPASS;
    if (args->flags & DRM_PVR_BO_PM_FW_PROTECT)
@@ -980,7 +986,10 @@ void pvr_native_os_sync_map(void *addr)
    if (!handle || InterlockedCompareExchange(&device_removed, 0, 0))
       return;
    const int32_t status = SunxiWddmBoSync(adapter, handle, 0, 0);
-   static volatile long logged;
+   static volatile long logged, synced;
+   const long n = InterlockedIncrement(&synced);
+   if (n <= 4 || !(n & 4095))
+      trace("cache sync #%ld: buffer %u, NTSTATUS 0x%08x\n", n, handle, (unsigned)status);
    /* 0xC00000BB: a kernel driver before 1.0.0.142; the mapping is write-combined there. */
    if (status && (uint32_t)status != 0xC00000BBu && InterlockedIncrement(&logged) <= 8)
       trace("cache sync of buffer %u: NTSTATUS 0x%08x\n", handle, (unsigned)status);
