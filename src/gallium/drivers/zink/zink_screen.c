@@ -3425,6 +3425,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
    }
+#ifdef _WIN32
+   /* d3d10umd (no driconf): D3D writes the second dual-source colour to
+    * SV_Target1, i.e. FRAG_RESULT_DATA1. With a dual-source blend bound,
+    * zink must move it to location 0 index 1, or SRC1 factors read
+    * nothing (ClearType text). Only takes effect for dual-source blends. */
+   screen->driconf.dual_color_blend_by_location = true;
+#endif
 
    simple_mtx_lock(&instance_lock);
    if (++instance_refcount == 1) {
