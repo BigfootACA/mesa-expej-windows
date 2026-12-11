@@ -326,6 +326,7 @@ SunxiLogDrawInputs(Device *pDevice)
       SunxiDumpDrawState(pDevice, d);
       /* The bytes the draw fetches first from VB slots 0 and 1 (D2D's glyph
        * instances live at an offset of a shared dynamic buffer). */
+      int inst0_base = -1;
       for (unsigned s = 0; s < 2; ++s) {
          const struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[s];
          struct pipe_resource *res = vb->is_user_buffer ? NULL : vb->buffer.resource;
@@ -338,6 +339,28 @@ SunxiLogDrawInputs(Device *pDevice)
          for (unsigned i = 0; i < n; ++i)
             snprintf(hex + i * 3, 4, "%02x ", bytes[i]);
          SunxiDrawLog("vbdata d%u slot%u off=%u: %s\n", d, s, vb->buffer_offset, hex);
+         if (s == 1 && n >= 16)
+            memcpy(&inst0_base, bytes + 12, 4);   /* D2D glyph instance: R32 base at +12 */
+      }
+      /* PS SRV 0 as a buffer (D2D's glyph cache): how much of its start is
+       * non-zero, and the bytes at the first glyph instance's base. */
+      struct Resource *g = pDevice->srv_owner[MESA_SHADER_FRAGMENT][0];
+      if (g && g->resource && g->resource->target == PIPE_BUFFER) {
+         struct pipe_transfer *xfer = NULL;
+         const uint8_t *p = (const uint8_t *)pipe_buffer_map(pipe, g->resource, PIPE_MAP_READ, &xfer);
+         if (p) {
+            const unsigned w = g->resource->width0;
+            unsigned nz = 0, last_nz = 0;
+            for (unsigned i = 0; i < MIN2(w, 65536u); ++i)
+               if (p[i]) { ++nz; last_nz = i; }
+            char hex[16 * 3 + 1] = "";
+            if (inst0_base >= 0 && (unsigned)inst0_base + 16 <= w)
+               for (unsigned i = 0; i < 16; ++i)
+                  snprintf(hex + i * 3, 4, "%02x ", p[inst0_base + i]);
+            SunxiDrawLog("glyphbuf d%u res=%p w=%u nonzero(64K)=%u last=%u base=%d: %s\n", d,
+                         (void *)g->resource, w, nz, last_nz, inst0_base, hex);
+            pipe_buffer_unmap(pipe, xfer);
+         }
       }
       for (unsigned i = 0; i < 4; ++i) {
          struct Resource *r = pDevice->srv_owner[MESA_SHADER_FRAGMENT][i];
