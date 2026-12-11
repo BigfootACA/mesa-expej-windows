@@ -285,6 +285,26 @@ static bool fence_query(uint64_t seq)
    return signaled;
 }
 
+/* One step of a wait for jobs, of which seq is the oldest one still running
+ * (0: none is known, for example nothing was submitted yet). The kernel
+ * driver wakes this thread from the GPU interrupt when that job completes;
+ * it returns after a few tens of milliseconds at the latest, and the caller
+ * looks at everything again. */
+static void wait_fence_step(uint64_t seq, int64_t deadline_ns, unsigned *steps)
+{
+   uint64_t completed = 0;
+   bool signaled = false;
+   if (!seq) {
+      wait_step(steps);
+      return;
+   }
+   int64_t ms = SUNXI_GPU_FENCE_WAIT_MAX_MS;
+   if (deadline_ns != INT64_MAX)
+      ms = CLAMP((deadline_ns - now_ns() + 999999) / 1000000, 1, (int64_t)SUNXI_GPU_FENCE_WAIT_MAX_MS);
+   if (SunxiWddmFenceWaitOnce(g.adapter, seq, (uint32_t)ms, &completed, &signaled) < 0)
+      wait_step(steps);
+}
+
 /* ---- File descriptors ---- */
 
 static struct fd_slot *fd_slot(int fd, enum fd_kind kind)
@@ -463,8 +483,9 @@ int pvr_native_os_fcntl(int fd, int cmd, UNUSED int arg)
    return copy;
 }
 
-/* True when the sync file has signaled. */
-static bool sync_file_ready(int fd, bool *valid)
+/* True when the sync file has signaled; otherwise *pending is lowered to the
+ * sequence number of its job if that is older. */
+static bool sync_file_ready(int fd, bool *valid, uint64_t *pending)
 {
    lock();
    struct fd_slot *slot = fd_slot(fd, FD_SYNC_FILE);
@@ -478,8 +499,11 @@ static bool sync_file_ready(int fd, bool *valid)
     * sequence numbers of the current one. */
    if (fence.signaled || !fence.valid || old)
       return true;
-   if (!fence_query(fence.seq))
+   if (!fence_query(fence.seq)) {
+      if (!*pending || fence.seq < *pending)
+         *pending = fence.seq;
       return false;
+   }
    lock();
    slot = fd_slot(fd, FD_SYNC_FILE);
    if (slot && slot->fence.seq == fence.seq)
@@ -494,12 +518,13 @@ int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count, int tim
    unsigned steps = 0;
    for (;;) {
       int ready = 0;
+      uint64_t pending = 0;
       for (unsigned i = 0; i < count; i++) {
          fds[i].revents = 0;
          if (fds[i].fd < 0)
             continue;
          bool valid;
-         if (sync_file_ready(fds[i].fd, &valid))
+         if (sync_file_ready(fds[i].fd, &valid, &pending))
             fds[i].revents = fds[i].events & POLLIN;
          else if (!valid)
             fds[i].revents = POLLNVAL;
@@ -508,7 +533,7 @@ int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count, int tim
       }
       if (ready || now_ns() >= deadline)
          return ready;
-      wait_step(&steps);
+      wait_fence_step(pending, deadline, &steps);
    }
 }
 
@@ -610,6 +635,8 @@ static int syncobj_wait(struct drm_syncobj_wait *args)
    unsigned steps = 0;
    for (;;) {
       unsigned signaled = 0;
+      uint64_t pending = 0;
+      bool unsubmitted = false;
       for (unsigned i = 0; i < args->count_handles; i++) {
          struct fence fence;
          if (!sync_read(handles[i], &fence))
@@ -617,11 +644,15 @@ static int syncobj_wait(struct drm_syncobj_wait *args)
          if (!fence.valid) {
             if (!for_submit)
                return -EINVAL;
+            unsubmitted = true;
             continue;
          }
          if (!fence.signaled) {
-            if (!fence_query(fence.seq))
+            if (!fence_query(fence.seq)) {
+               if (!pending || fence.seq < pending)
+                  pending = fence.seq;
                continue;
+            }
             sync_mark_signaled(handles[i], fence.seq);
          }
          if (!signaled++)
@@ -631,7 +662,9 @@ static int syncobj_wait(struct drm_syncobj_wait *args)
          return 0;
       if (args->timeout_nsec <= 0 || now_ns() >= args->timeout_nsec)
          return -ETIME;
-      wait_step(&steps);
+      /* A sync object without a job yet gets one from another thread: the
+       * kernel knows nothing about that, so keep looking. */
+      wait_fence_step(unsubmitted ? 0 : pending, args->timeout_nsec, &steps);
    }
 }
 

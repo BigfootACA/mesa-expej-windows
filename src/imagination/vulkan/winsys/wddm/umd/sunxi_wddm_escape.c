@@ -161,6 +161,7 @@ void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter)
 }
 
 static void SleepMsImpl(uint32_t ms) { Sleep(ms); }
+static uint64_t NowMsImpl(void) { return GetTickCount64(); }
 
 #else
 /* Host non-Windows stub for syntax/unit-test builds on Linux. */
@@ -177,6 +178,7 @@ int32_t SunxiWddmEscape(SUNXI_WDDM_ADAPTER *a, uint32_t op, void *buf, uint32_t 
     return (int32_t)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
 }
 static void SleepMsImpl(uint32_t ms) { (void)ms; }
+static uint64_t NowMsImpl(void) { static uint64_t now; return now += 2u; }
 #endif
 
 int32_t SunxiWddmDevQuery(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_DEV_QUERY *out)
@@ -403,27 +405,64 @@ int32_t SunxiWddmFenceQuery(
     return s;
 }
 
+/* Not zero once the kernel driver refused FENCE_WAIT (it is older than 1.0.0.137). */
+static volatile long g_noFenceWait;
+
+int32_t SunxiWddmFenceWaitOnce(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint32_t timeoutMs,
+    uint64_t *outCompleted,
+    bool *outSignaled)
+{
+    if (!g_noFenceWait) {
+        SUNXI_GPU_ESC_FENCE_WAIT r;
+        memset(&r, 0, sizeof(r));
+        r.fence_seq = fenceSeq;
+        r.timeout_ms = timeoutMs;
+        int32_t s = SunxiWddmEscape(a, SunxiGpuEscFenceWait, &r, (uint32_t)sizeof(r));
+        if (s == 0) {
+            if (outCompleted) *outCompleted = r.completed_seq;
+            if (outSignaled) *outSignaled = (r.signaled != 0u);
+            return 0;
+        }
+        if (s != (int32_t)0xC00000BBu) return s; /* not STATUS_NOT_SUPPORTED */
+        g_noFenceWait = 1;
+    }
+
+    /* Older kernel driver: look, and sleep a little if there is time to. */
+    bool signaled = false;
+    int32_t s = SunxiWddmFenceQuery(a, fenceSeq, outCompleted, &signaled);
+    if (s < 0) return s;
+    if (outSignaled) *outSignaled = signaled;
+    if (!signaled && timeoutMs != 0u) SleepMsImpl(timeoutMs < 2u ? timeoutMs : 2u);
+    return 0;
+}
+
 int32_t SunxiWddmFenceWait(
     SUNXI_WDDM_ADAPTER *a,
     uint64_t fenceSeq,
     uint32_t timeoutMs,
     uint64_t *outCompleted)
 {
-    uint32_t elapsed = 0u;
+    const uint64_t start = NowMsImpl();
     uint64_t done = 0ULL;
     bool signaled = false;
     while (true) {
-        int32_t s = SunxiWddmFenceQuery(a, fenceSeq, &done, &signaled);
+        const uint64_t elapsed = NowMsImpl() - start;
+        const uint32_t left = elapsed >= timeoutMs ? 0u : (uint32_t)(timeoutMs - elapsed);
+        /* With no time left this is a last look. */
+        int32_t s = SunxiWddmFenceWaitOnce(
+            a, fenceSeq, left < SUNXI_GPU_FENCE_WAIT_MAX_MS ? left : SUNXI_GPU_FENCE_WAIT_MAX_MS,
+            &done, &signaled);
         if (s < 0) return s;
         if (signaled) {
             if (outCompleted) *outCompleted = done;
             return 0;
         }
-        if (elapsed >= timeoutMs) {
+        if (left == 0u) {
             if (outCompleted) *outCompleted = done;
             return (int32_t)0xC00000B5u; /* STATUS_IO_TIMEOUT */
         }
-        SleepMsImpl(2u);
-        elapsed += 2u;
     }
 }

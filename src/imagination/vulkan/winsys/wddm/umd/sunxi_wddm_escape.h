@@ -84,6 +84,20 @@ int32_t SunxiWddmFenceQuery(
     uint64_t *outCompleted,
     bool *outSignaled);
 
+/*
+ * One sleep in the kernel driver until the fence completes, at most
+ * timeoutMs (capped at SUNXI_GPU_FENCE_WAIT_MAX_MS; 0 only looks). Returns 0
+ * with *outSignaled telling which. With a kernel driver that has no
+ * FENCE_WAIT it looks and sleeps for a moment instead.
+ */
+int32_t SunxiWddmFenceWaitOnce(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint32_t timeoutMs,
+    uint64_t *outCompleted,
+    bool *outSignaled);
+
+/* Waits until the fence completes; STATUS_IO_TIMEOUT after timeoutMs. */
 int32_t SunxiWddmFenceWait(
     SUNXI_WDDM_ADAPTER *a,
     uint64_t fenceSeq,

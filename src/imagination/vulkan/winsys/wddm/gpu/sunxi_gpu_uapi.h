@@ -36,6 +36,7 @@ typedef enum {
     SunxiGpuEscMmuFlush           = 19,
     SunxiGpuEscBoCpuMap           = 20,
     SunxiGpuEscBoCpuUnmap         = 21,
+    SunxiGpuEscFenceWait          = 28, /* block until a fence completes (STATUS_NOT_SUPPORTED before 1.0.0.137) */
 } SUNXI_GPU_ESC_OP;
 
 typedef enum {
@@ -232,6 +233,23 @@ typedef struct {
     uint32_t signaled;         /* out (0/1) */
     uint32_t reserved;
 } SUNXI_GPU_ESC_FENCE_QUERY;
+
+/*
+ * FENCE_WAIT: like FENCE_QUERY, but sleeps in the kernel until the fence
+ * completes (woken by the GPU interrupt), a hard reset starts or timeout_ms
+ * passes. One call waits at most SUNXI_GPU_FENCE_WAIT_MAX_MS, because the
+ * escape keeps the adapter busy for mode changes; the caller loops until
+ * signaled or its own deadline. timeout_ms 0 is a plain query.
+ */
+#define SUNXI_GPU_FENCE_WAIT_MAX_MS 32u
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t fence_seq;        /* in */
+    uint64_t completed_seq;    /* out */
+    uint32_t timeout_ms;       /* in */
+    uint32_t signaled;         /* out (0/1) */
+} SUNXI_GPU_ESC_FENCE_WAIT;
 
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
