@@ -818,23 +818,34 @@ subResourceBox(struct pipe_resource *resource, // IN
  * drew the wallpaper or slanted stripes (an old image read at another pitch)
  * in a window until the window's first frame arrived through the share store.
  */
+/*
+ * Through clear_render_target, the path ClearRenderTargetView takes, on the
+ * context's own command buffer. clear_texture (1.0.0.119) recorded a separate
+ * dynamic rendering in zink's reordered command buffer; after an RDP
+ * reconnect created a batch of new render targets, DWM, ApplicationFrameHost
+ * and the RDP display driver then crashed in pvr_sub_cmd_gfx_job_init() on
+ * freed or NULL dynamic-rendering state (color_init), DWM in a loop.
+ * Level 0 of colour render targets only: that is what gets composed.
+ */
 static void
 SunxiZeroTexture(struct pipe_context *pipe, struct pipe_resource *res)
 {
-   /* zink clears through a rendering attachment: renderable images only. */
-   if (!pipe->clear_texture || !res || res->target == PIPE_BUFFER ||
-       util_format_is_compressed(res->format) || res->nr_samples > 1 ||
-       !(res->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)))
+   if (!pipe->clear_render_target || !res || res->target == PIPE_BUFFER ||
+       res->target == PIPE_TEXTURE_3D || util_format_is_compressed(res->format) ||
+       util_format_is_depth_or_stencil(res->format) || res->nr_samples > 1 ||
+       !(res->bind & PIPE_BIND_RENDER_TARGET))
       return;
-   static const uint8_t zero[16] = {0};
-   for (unsigned level = 0; level <= res->last_level; ++level) {
-      struct pipe_box box;
-      u_box_3d(0, 0, 0, u_minify(res->width0, level),
-               res->target == PIPE_TEXTURE_1D_ARRAY ? res->array_size : u_minify(res->height0, level),
-               res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : res->array_size,
-               &box);
-      pipe->clear_texture(pipe, res, level, &box, zero);
-   }
+   struct pipe_surface surf;
+   memset(&surf, 0, sizeof surf);
+   pipe_resource_reference(&surf.texture, res);
+   surf.format = res->format;
+   surf.level = 0;
+   surf.first_layer = 0;
+   surf.last_layer = res->array_size ? res->array_size - 1 : 0;
+   union pipe_color_union zero;
+   memset(&zero, 0, sizeof zero);
+   pipe->clear_render_target(pipe, &surf, &zero, 0, 0, res->width0, res->height0, false);
+   pipe_resource_reference(&surf.texture, NULL);
 }
 
 
