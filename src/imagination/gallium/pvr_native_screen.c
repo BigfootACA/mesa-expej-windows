@@ -815,6 +815,7 @@ static bool native_wait_vertex_buffers_locked(struct native_screen *screen);
 static void native_flush(struct pipe_context *base, struct pipe_fence_handle **fence, unsigned flags);
 static bool native_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src);
 static bool native_try_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src);
+static bool native_blit_rgba8(enum pipe_format format);
 static bool native_compute_free_buffer(struct native_screen *screen, struct pvr_native_bo *bo);
 static bool native_copy_color_region(struct native_screen *screen, struct native_resource *dst,
                                        struct native_resource *src, const struct pipe_box *box);
@@ -2567,6 +2568,44 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
     * that one cheap to read. */
    const enum pipe_resource_usage staging_usage =
       usage & PIPE_MAP_WRITE ? PIPE_USAGE_DEFAULT : PIPE_USAGE_STAGING;
+#ifdef _WIN32
+   /* A linear image is mapped as it is, and that mapping is write-combined:
+    * reading a 1080p image through it takes 57 ms on the A733. Let the GPU
+    * copy the rectangle into a cached image instead (1 ms and a memcpy).
+    * Not worth it for a few pixels; a copy that the transfer job turns down
+    * leaves the direct mapping. */
+   if (!(usage & (PIPE_MAP_WRITE | PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
+                  PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DONTBLOCK)) &&
+       resource->target == PIPE_TEXTURE_2D && !level && !resource->last_level && !multisample && !depth &&
+       resource->array_size <= 1 && !res->twiddled && !res->compression_header && !res->scanout_fbc &&
+       !res->cpu_cached && res->bo.map && native_blit_rgba8(resource->format) &&
+       (uint64_t)box->width * box->height >= 256 * 256) {
+      static int32_t reads[2];
+      struct pipe_resource temp = {
+         .target = PIPE_TEXTURE_2D, .format = resource->format,
+         .width0 = box->width, .height0 = box->height, .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR, .usage = PIPE_USAGE_STAGING,
+      };
+      mapping->staging = native_resource_create(ctx->screen, &temp);
+      struct native_resource *linear = (struct native_resource *)mapping->staging;
+      const bool copied = linear && linear->cpu_cached && linear->bo.map &&
+                          native_copy_color_region(screen, linear, res, box);
+      const int32_t n = p_atomic_inc_return(&reads[copied]);
+      if (n <= 4 || !(n & 1023))
+         fprintf(stderr, "PowerVR native read-only map of a linear image: %s (#%d), %ux%u of %ux%u, bind 0x%x\n",
+                 copied ? "through a cached copy" : "direct", n, box->width, box->height,
+                 resource->width0, resource->height0, resource->bind);
+      if (copied) {
+         native_sync_cpu_cached(ctx->screen, mapping->staging);
+         transfer->stride = linear->stride;
+         transfer->layer_stride = linear->stride * box->height;
+         pipe_resource_reference(&transfer->resource, resource);
+         *out_transfer = transfer;
+         return linear->bo.map;
+      }
+      pipe_resource_reference(&mapping->staging, NULL);
+   }
+#endif
    if (resolve || (res->scanout_fbc && !(usage & PIPE_MAP_WRITE))) {
       /* Resolve or decompress only the mapped rectangle. Keep the original
        * resource in the transfer, and retain staging until unmap.
