@@ -110,6 +110,7 @@ struct bo {
    uint64_t size;
    void *map;
    unsigned map_count;
+   bool cached; /* cached CPU mapping, kept coherent with pvr_native_os_sync_map() */
 };
 
 /*
@@ -846,16 +847,20 @@ static int dev_query(struct drm_pvr_ioctl_dev_query_args *args)
 
 static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
 {
-   if (!args->size || (args->flags & ~DRM_PVR_BO_FLAGS_MASK))
+   if (!args->size || (args->flags & ~(DRM_PVR_BO_FLAGS_MASK | PVR_NATIVE_BO_CPU_CACHED)))
       return -EINVAL;
    struct bo *bo = calloc(1, sizeof(*bo));
    if (!bo)
       return -ENOMEM;
 
    const bool bypass = (args->flags & DRM_PVR_BO_BYPASS_DEVICE_CACHE) != 0;
+   /* A cached CPU mapping: the owner calls pvr_native_os_sync_map() around
+    * its CPU accesses (sunxi_gpu_uapi.h, SUNXI_GPU_BO_FLAG_CPU_CACHED). */
+   bo->cached = !bypass && (args->flags & PVR_NATIVE_BO_CPU_CACHED) != 0;
    uint64_t phys = 0;
    int32_t status = SunxiWddmBoCreate(g.adapter, args->size,
-                                      bypass ? SUNXI_GPU_BO_FLAG_UNCACHED : SUNXI_GPU_BO_FLAG_WC,
+                                      bypass ? SUNXI_GPU_BO_FLAG_UNCACHED :
+                                      bo->cached ? SUNXI_GPU_BO_FLAG_CPU_CACHED : SUNXI_GPU_BO_FLAG_WC,
                                       &bo->handle, &phys);
    if (status || !bo->handle) {
       trace("buffer of %llu bytes: NTSTATUS 0x%08x\n", (unsigned long long)args->size, (unsigned)status);
@@ -934,6 +939,25 @@ void *pvr_native_os_mmap(UNUSED void *addr, size_t length, UNUSED int prot, UNUS
    }
    unlock();
    return result;
+}
+
+/* CPU cache maintenance of a mapping of a buffer created with
+ * PVR_NATIVE_BO_CPU_CACHED: dirty lines reach the memory and the lines read
+ * so far are dropped. Nothing to do for any other mapping. */
+void pvr_native_os_sync_map(void *addr)
+{
+   lock();
+   const struct bo *bo = g.maps ? _mesa_hash_table_u64_search(g.maps, (uintptr_t)addr) : NULL;
+   const uint32_t handle = bo && bo->cached ? bo->handle : 0;
+   SUNXI_WDDM_ADAPTER *adapter = g.adapter;
+   unlock();
+   if (!handle || InterlockedCompareExchange(&device_removed, 0, 0))
+      return;
+   const int32_t status = SunxiWddmBoSync(adapter, handle, 0, 0);
+   static volatile long logged;
+   /* 0xC00000BB: a kernel driver before 1.0.0.142; the mapping is write-combined there. */
+   if (status && (uint32_t)status != 0xC00000BBu && InterlockedIncrement(&logged) <= 8)
+      trace("cache sync of buffer %u: NTSTATUS 0x%08x\n", handle, (unsigned)status);
 }
 
 int pvr_native_os_munmap(void *addr, UNUSED size_t length)

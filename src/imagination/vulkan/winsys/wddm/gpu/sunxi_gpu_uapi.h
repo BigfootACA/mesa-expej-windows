@@ -37,6 +37,7 @@ typedef enum {
     SunxiGpuEscBoCpuMap           = 20,
     SunxiGpuEscBoCpuUnmap         = 21,
     SunxiGpuEscFenceWait          = 28, /* block until a fence completes (STATUS_NOT_SUPPORTED before 1.0.0.140) */
+    SunxiGpuEscBoSync             = 29, /* CPU cache maintenance of a CPU_CACHED BO (STATUS_NOT_SUPPORTED before 1.0.0.142) */
 } SUNXI_GPU_ESC_OP;
 
 typedef enum {
@@ -81,6 +82,25 @@ typedef struct {
 #define SUNXI_GPU_BO_FLAG_UNCACHED    (1u << 0)
 #define SUNXI_GPU_BO_FLAG_WC          (1u << 1)
 #define SUNXI_GPU_BO_FLAG_BELOW_4G    (1u << 2)
+/*
+ * The CPU mapping is cached instead of write-combined. Reading a
+ * write-combined mapping runs at about 145 MB/s on the A733, which made every
+ * read-back of a 1080p frame cost 49 ms. The GPU is not cache coherent with
+ * the CPUs, so the user-mode driver must call SunxiGpuEscBoSync
+ *  - after the CPU wrote the buffer and before the GPU reads or writes it, and
+ *  - after the GPU wrote the buffer and before the CPU reads it.
+ * A kernel driver before 1.0.0.142 ignores the flag (the mapping is
+ * write-combined, and BoSync is refused, which is then harmless).
+ */
+#define SUNXI_GPU_BO_FLAG_CPU_CACHED  (1u << 3)
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t bo_handle;    /* in: a BO this process has mapped */
+    uint32_t reserved;
+    uint64_t offset;       /* in: bytes from the start of the BO */
+    uint64_t size;         /* in: bytes; 0 = to the end of the BO */
+} SUNXI_GPU_ESC_BO_SYNC;
 
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;

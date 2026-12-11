@@ -558,6 +558,8 @@ struct native_resource {
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
    bool legacy_linear_scanout, compress_on_clear;
+   /* The CPU mapping of bo is cached (Windows): see native_sync_cpu_cached(). */
+   bool cpu_cached;
    bool gpu_accessed, depth_compressed;
    /* Set once the GPU may write this buffer, and never cleared. Its mapping
     * may then be out of date when a draw is recorded. */
@@ -1792,6 +1794,19 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    size = align(size, page_size);
    res->stream_upload = buffer && templ->usage == PIPE_USAGE_STREAM &&
                         (templ->flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE) && size <= 8 * 1024 * 1024;
+#ifdef _WIN32
+   /* A linear staging texture is there for the CPU to read or write whole
+    * images. Through a write-combined mapping that reads at 145 MB/s on the
+    * A733 (49 ms for a 1080p frame), so map it cached and keep the caches
+    * coherent by hand: see native_sync_cpu_cached(). Images with the
+    * private colour binding are left alone: their storage is recycled
+    * through the texture cache, which assumes write-combined mappings. */
+   res->cpu_cached = templ->usage == PIPE_USAGE_STAGING && templ->target == PIPE_TEXTURE_2D &&
+                     !templ->last_level && samples == 1 && templ->nr_samples <= 1 &&
+                     !res->twiddled && !res->compression_header && !res->compress_on_clear &&
+                     !scanout_fbc && layout == native_implicit &&
+                     !(templ->bind & ~(private_color | PIPE_BIND_LINEAR)) && templ->bind != private_color;
+#endif
    mtx_lock(&screen->mutex);
    if (!buffer && !screen->lost)
       native_reap_textures_locked(screen);
@@ -1812,6 +1827,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    int ret = 0;
    if (!res->bo.handle) {
       uint64_t flags = res->compression_header && !scanout_fbc ? 0 : DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
+      if (res->cpu_cached)
+         flags |= PVR_NATIVE_BO_CPU_CACHED;
       ret = native_create_resource_bo_locked(screen, &res->bo, size, flags);
    }
    if (!ret)
@@ -2378,6 +2395,24 @@ static struct pipe_box native_staging_tiles(const struct pipe_resource *image,
       .height = MIN2(align(box->y + box->height, 16), image->height0) - y};
 }
 
+/* Cache maintenance of an image whose CPU mapping is cached (Windows; see
+ * native_resource_create). The GPU reads and writes the memory behind the
+ * CPU caches. One operation covers both directions: it writes dirty lines
+ * back and drops every line, so
+ *  - before a GPU job is queued that reads or writes the image, what the CPU
+ *    wrote reaches the memory, and cannot land on top of the job's output;
+ *  - after the GPU wrote the image and before the CPU reads it, lines cached
+ *    earlier are gone.
+ * Call it wherever such an image enters the driver: map, copy and blit. */
+static void native_sync_cpu_cached(struct pipe_screen *screen, const struct pipe_resource *resource)
+{
+   if (!resource || !native_owns_resource(screen, resource))
+      return;
+   const struct native_resource *res = (const struct native_resource *)resource;
+   if (res->cpu_cached)
+      pvr_native_bo_sync(&res->bo);
+}
+
 static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *resource,
                                 unsigned level, unsigned usage, const struct pipe_box *box,
                                 struct pipe_transfer **out_transfer)
@@ -2520,10 +2555,17 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       free(mapping);
       return NULL;
    }
+   /* The GPU jobs that wrote this image have finished: drop what the CPU
+    * caches still hold from before them. */
+   native_sync_cpu_cached(ctx->screen, resource);
    struct pipe_transfer *transfer = &mapping->base;
    transfer->usage = usage;
    transfer->level = level;
    transfer->box = *box;
+   /* A read-only map goes through a staging image that the GPU fills: make
+    * that one cheap to read. */
+   const enum pipe_resource_usage staging_usage =
+      usage & PIPE_MAP_WRITE ? PIPE_USAGE_DEFAULT : PIPE_USAGE_STAGING;
    if (resolve || (res->scanout_fbc && !(usage & PIPE_MAP_WRITE))) {
       /* Resolve or decompress only the mapped rectangle. Keep the original
        * resource in the transfer, and retain staging until unmap.
@@ -2531,7 +2573,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       struct pipe_resource temp = {
          .target = PIPE_TEXTURE_2D, .format = resource->format,
          .width0 = box->width, .height0 = box->height, .depth0 = 1, .array_size = 1,
-         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR, .usage = staging_usage,
       };
       mapping->staging = native_resource_create(ctx->screen, &temp);
       struct native_resource *linear = (struct native_resource *)mapping->staging;
@@ -2540,6 +2582,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
          free(mapping);
          return NULL;
       }
+      native_sync_cpu_cached(ctx->screen, mapping->staging);
       transfer->stride = linear->stride;
       transfer->layer_stride = linear->stride * box->height;
       pipe_resource_reference(&transfer->resource, resource);
@@ -2577,6 +2620,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       struct pipe_resource temp = {
          .target = PIPE_TEXTURE_2D, .format = resource->format, .width0 = width, .height0 = height,
          .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR,
+         .usage = staging_usage,
       };
       mapping->staging = native_resource_create(ctx->screen, &temp);
       bool overwrite = (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
@@ -2588,6 +2632,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
          free(mapping);
          return NULL;
       }
+      native_sync_cpu_cached(ctx->screen, mapping->staging);
       struct native_resource *linear = (struct native_resource *)mapping->staging;
       uint8_t *pixels = (uint8_t *)linear->bo.map + box->y * linear->stride + box->x * 4;
       if (usage & PIPE_MAP_FLUSH_EXPLICIT) {
@@ -2784,6 +2829,8 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
    if (buffer != (dst->target == PIPE_BUFFER) ||
        !native_owns_resource(ctx->screen, src) || !native_owns_resource(ctx->screen, dst))
       return;
+   native_sync_cpu_cached(ctx->screen, src);
+   native_sync_cpu_cached(ctx->screen, dst);
    unsigned cpp = buffer ? 1 : util_format_get_blocksize(src->format);
    if (!buffer && (cpp != util_format_get_blocksize(dst->format) ||
                    util_format_is_compressed(src->format) || util_format_is_compressed(dst->format)))
@@ -3889,6 +3936,8 @@ static void native_blit(struct pipe_context *ctx, const struct pipe_blit_info *b
       return;
 
    const struct pipe_resource *src = blit->src.resource, *dst = blit->dst.resource;
+   native_sync_cpu_cached(ctx->screen, src);
+   native_sync_cpu_cached(ctx->screen, dst);
    /* A newly allocated multisample drawable inherits the single-sample
     * drawable contents. A pixel-rate copy replicates color to every sample. */
    bool expand = src && dst && src->nr_samples <= 1 &&

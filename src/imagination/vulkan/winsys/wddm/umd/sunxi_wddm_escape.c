@@ -244,6 +244,16 @@ int32_t SunxiWddmBoCpuUnmap(SUNXI_WDDM_ADAPTER *a, uint32_t handle)
     return SunxiWddmEscape(a, SunxiGpuEscBoCpuUnmap, &r, (uint32_t)sizeof(r));
 }
 
+int32_t SunxiWddmBoSync(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t offset, uint64_t size)
+{
+    SUNXI_GPU_ESC_BO_SYNC r;
+    memset(&r, 0, sizeof(r));
+    r.bo_handle = handle;
+    r.offset = offset;
+    r.size = size;
+    return SunxiWddmEscape(a, SunxiGpuEscBoSync, &r, (uint32_t)sizeof(r));
+}
+
 int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys)
 {
     SUNXI_GPU_ESC_VM_CREATE r;

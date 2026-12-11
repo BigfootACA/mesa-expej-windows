@@ -78,6 +78,13 @@ int pvr_native_os_ioctl(int fd, unsigned long request, void *arg);
 void *pvr_native_os_mmap(void *addr, size_t length, int prot, int flags, int fd,
                          int64_t offset);
 int pvr_native_os_munmap(void *addr, size_t length);
+/* DRM_IOCTL_PVR_CREATE_BO flag, Windows only: map the buffer cached instead
+ * of write-combined. Reading a write-combined mapping is slow (145 MB/s on
+ * the A733). The GPU is not cache coherent with the CPUs, so the owner calls
+ * pvr_native_os_sync_map() on the mapping after it wrote the buffer and
+ * before the GPU uses it, and after the GPU wrote it and before reading it. */
+#define PVR_NATIVE_BO_CPU_CACHED (1ull << 63)
+void pvr_native_os_sync_map(void *addr);
 int pvr_native_os_close(int fd);
 int pvr_native_os_fcntl(int fd, int cmd, int arg);
 int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count,

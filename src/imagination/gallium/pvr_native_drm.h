@@ -15,6 +15,22 @@ struct pvr_native_bo {
    void *map;
 };
 
+/* Cached CPU mappings exist on Windows only (win32/pvr_native_win32.h); the
+ * Linux kernel driver maps write-combined and has nothing to synchronise. */
+#ifdef _WIN32
+static inline void pvr_native_bo_sync(const struct pvr_native_bo *bo)
+{
+   if (bo->map)
+      pvr_native_os_sync_map(bo->map);
+}
+#else
+#define PVR_NATIVE_BO_CPU_CACHED 0ull
+static inline void pvr_native_bo_sync(const struct pvr_native_bo *bo)
+{
+   (void)bo;
+}
+#endif
+
 struct pvr_native_fw_stream {
    const void *data;
    uint32_t bytes;
