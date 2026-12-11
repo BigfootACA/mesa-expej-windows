@@ -121,6 +121,7 @@ struct bo {
  */
 struct old_generation {
    unsigned generation;
+   uint32_t kernel_generation;      /* of the kernel device it was opened on; 0: unknown */
    SUNXI_WDDM_ADAPTER *adapter;     /* NULL: slot free */
    struct hash_table_u64 *bos;
    struct hash_table_u64 *maps;
@@ -135,6 +136,7 @@ static struct {
    /* Bumped when a removed adapter is replaced (see pvr_native_os_open):
     * descriptors from an older generation only get -ENODEV. */
    unsigned generation;
+   uint32_t kernel_generation;
    struct old_generation old[OLD_GENERATIONS];
    SUNXI_GPU_ESC_DEV_QUERY query;
    struct pvr_device_info info;
@@ -377,6 +379,25 @@ static void release_old_generation(struct old_generation *old)
    _mesa_hash_table_u64_destroy(old->maps);
    _mesa_hash_table_u64_destroy(old->free_lists);
    SunxiWddmCloseAdapter(old->adapter);
+
+   /* The kernel driver left this generation's buffers mapped, and their
+    * memory allocated, when the device stopped: this process could still
+    * have been writing through the mappings. Nothing of it does any more
+    * (the last descriptor of the generation is closed), so have them
+    * unmapped and freed, through the adapter that is alive now. Without
+    * that the memory stays until the process exits (210 MB per device
+    * restart for a desktop session). */
+   if (!old->kernel_generation)
+      return;
+   lock();
+   SUNXI_WDDM_ADAPTER *adapter = InterlockedCompareExchange(&device_removed, 0, 0) ? NULL : g.adapter;
+   unlock();
+   if (!adapter)
+      return;
+   uint64_t released = 0;
+   const int32_t status = SunxiWddmOrphanRelease(adapter, old->kernel_generation, NULL, &released);
+   trace("pvr-native: generation %u (kernel %u): %llu KiB released, NTSTATUS 0x%08x\n", old->generation,
+         old->kernel_generation, (unsigned long long)(released >> 10), (unsigned)status);
 }
 
 bool pvr_native_os_device_removed(int fd)
@@ -398,7 +419,7 @@ int pvr_native_os_open(void)
        * (pvr_native_os_close); their ioctls are refused from now on. */
       trace("pvr-native: replacing the removed adapter (generation %u)\n", g.generation + 1);
       const struct old_generation old = {
-         .generation = g.generation, .adapter = g.adapter,
+         .generation = g.generation, .kernel_generation = g.kernel_generation, .adapter = g.adapter,
          .bos = g.bos, .maps = g.maps, .free_lists = g.free_lists,
       };
       if (!generation_fds(g.generation)) {
@@ -437,6 +458,11 @@ int pvr_native_os_open(void)
       g.maps = _mesa_hash_table_u64_create(NULL);
       g.free_lists = _mesa_hash_table_u64_create(NULL);
       g.adapter = adapter;
+      /* Which lifetime of the kernel device the buffers made from now on
+       * belong to (0 with a kernel driver before 1.0.0.143, which does not
+       * keep them either). See release_old_generation. */
+      g.kernel_generation = 0;
+      (void)SunxiWddmOrphanRelease(adapter, 0, &g.kernel_generation, NULL);
    }
    int fd = fd_alloc(FD_DEVICE, (struct fence){ 0 });
    unlock();

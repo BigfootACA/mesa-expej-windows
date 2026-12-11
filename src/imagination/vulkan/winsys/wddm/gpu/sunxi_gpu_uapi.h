@@ -38,7 +38,31 @@ typedef enum {
     SunxiGpuEscBoCpuUnmap         = 21,
     SunxiGpuEscFenceWait          = 28, /* block until a fence completes (STATUS_NOT_SUPPORTED before 1.0.0.140) */
     SunxiGpuEscBoSync             = 29, /* CPU cache maintenance of a CPU_CACHED BO (STATUS_NOT_SUPPORTED before 1.0.0.142) */
+    SunxiGpuEscOrphanRelease      = 30, /* BOs of a stopped device, see below (STATUS_NOT_SUPPORTED before 1.0.0.143) */
 } SUNXI_GPU_ESC_OP;
+
+/*
+ * ORPHAN_RELEASE. When the device stops (driver update, restart, removal),
+ * the buffers that a process has mapped stay mapped, and their memory stays
+ * allocated, because the process may still be writing through the mappings.
+ * Each lifetime of the device has a generation number. A process reads it
+ * when it opens the adapter (generation = 0 only asks), and once nothing of
+ * it touches the mappings of an earlier generation any more, it passes that
+ * generation here: the kernel driver unmaps and frees them. A process that
+ * never does keeps the memory until it exits.
+ */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t status;
+    uint32_t payload_bytes;
+    uint32_t reserved;
+    uint32_t generation;          /* in: generation to release for the calling process; 0 = none */
+    uint32_t current_generation;  /* out: generation of the running device */
+    uint64_t released_bytes;      /* out */
+    uint64_t orphan_bytes;        /* out: still held, all processes */
+} SUNXI_GPU_ESC_ORPHAN_RELEASE;
 
 typedef enum {
     SunxiGpuDmGeom = 1,

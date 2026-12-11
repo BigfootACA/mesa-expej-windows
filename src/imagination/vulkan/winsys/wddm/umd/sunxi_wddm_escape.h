@@ -40,6 +40,9 @@ int32_t SunxiWddmBoCpuMap(SUNXI_WDDM_ADAPTER *a, uint32_t handle, void **outPtr)
 int32_t SunxiWddmBoCpuUnmap(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
 /* CPU cache maintenance of a BO created with SUNXI_GPU_BO_FLAG_CPU_CACHED (size 0: to its end). */
 int32_t SunxiWddmBoSync(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t offset, uint64_t size);
+/* Reads the generation of the kernel device and, with generation != 0, has this
+ * process's buffers of that earlier generation unmapped and freed (sunxi_gpu_uapi.h). */
+int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint32_t *outCurrent, uint64_t *outReleased);
 
 int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys);
 int32_t SunxiWddmVmDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
