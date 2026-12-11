@@ -381,6 +381,7 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
    struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];
    for (UINT i = 0; i < NumViews; i++) {
       ShaderResourceView *srv = CastShaderResourceView(phShaderResourceViews[i]);
+      SunxiSrvFollowResource(pDevice, srv);
       struct pipe_sampler_view *sampler_view = srv ? srv->handle : NULL;
       SunxiDrawLog("SetSRV stage=%u slot=%u view=%p res=%p\n", (unsigned)shader_type, Offset + i,
                    (void *)sampler_view, sampler_view ? (void *)sampler_view->texture : NULL);
@@ -392,6 +393,7 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
       if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
          sampler_views[Offset + i] = sampler_view;
          pDevice->srv_owner[shader_type][Offset + i] = srv ? srv->owner_resource : NULL;
+         pDevice->srv_bound[shader_type][Offset + i] = srv;
       } else {
          if (sampler_view) {
             LOG_UNSUPPORTED(true);
@@ -401,6 +403,49 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
    }
 
    BindShaderResources(pDevice, shader_type);
+}
+
+
+/*
+ * A shader resource view whose resource was given another image by
+ * _RotateResourceIdentities: recreate it on that image from its own state.
+ * Wherever the old view is bound, the new one is bound in its place before
+ * the old one is released.
+ */
+void
+SunxiSrvFollowResource(Device *pDevice, ShaderResourceView *v)
+{
+   if (!pDevice || !v || !v->handle || !v->owner_resource || !v->owner_resource->resource ||
+       v->handle->texture == v->owner_resource->resource)
+      return;
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_sampler_view *old = v->handle;
+   struct pipe_sampler_view templ = *old;
+   struct pipe_sampler_view *fresh = pipe->create_sampler_view(pipe, v->owner_resource->resource, &templ);
+   if (!fresh) {
+      static volatile LONG s_failed;
+      if (InterlockedIncrement(&s_failed) <= 8)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: a shader resource view could not follow its rotated resource\n",
+                     GetCurrentProcessId());
+      return;   /* keeps sampling the old image: wrong, but alive */
+   }
+
+   bool rebind[MESA_SHADER_STAGES] = {};
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         if (pDevice->sampler_views[s][i] == old) {
+            pDevice->sampler_views[s][i] = fresh;
+            rebind[s] = true;
+         }
+      }
+   }
+   v->handle = fresh;
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      if (rebind[s])
+         BindShaderResources(pDevice, (mesa_shader_stage)s);
+   }
+   pipe->sampler_view_release(pipe, old);
 }
 
 
@@ -1483,8 +1528,6 @@ CreateShaderResourceView(
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
-   pSRView->sunxi_link.next = pSRView->sunxi_link.prev = NULL;
-   pSRView->sunxi_old_handle = NULL;
    struct pipe_resource *resource;
    enum pipe_format format;
 
@@ -1545,10 +1588,6 @@ CreateShaderResourceView(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
-   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
-   Device *pDevice = CastDevice(hDevice);
-   SunxiPresentViewLink(pDevice, &pSRView->sunxi_link, &pDevice->sunxi_present_srvs,
-                        pSRView->owner_resource);
 }
 
 
@@ -1574,8 +1613,6 @@ CreateShaderResourceView1(
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
-   pSRView->sunxi_link.next = pSRView->sunxi_link.prev = NULL;
-   pSRView->sunxi_old_handle = NULL;
    struct pipe_resource *resource;
    enum pipe_format format;
 
@@ -1638,10 +1675,6 @@ CreateShaderResourceView1(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
-   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
-   Device *pDevice = CastDevice(hDevice);
-   SunxiPresentViewLink(pDevice, &pSRView->sunxi_link, &pDevice->sunxi_present_srvs,
-                        pSRView->owner_resource);
 }
 
 
@@ -1669,7 +1702,13 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 
-   SunxiPresentViewUnlink(&pSRView->sunxi_link);
+   /* Never leave a dangling pointer for _RotateResourceIdentities. */
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         if (pDevice->srv_bound[s][i] == pSRView)
+            pDevice->srv_bound[s][i] = NULL;
+      }
+   }
    pipe->sampler_view_release(pipe, pSRView->handle);
    pSRView->handle = NULL;
 }
@@ -1698,6 +1737,7 @@ GenMips(D3D10DDI_HDEVICE hDevice,                           // IN
    }
 
    struct pipe_context *pipe = pDevice->pipe;
+   SunxiSrvFollowResource(pDevice, CastShaderResourceView(hShaderResourceView));
    struct pipe_sampler_view *sampler_view = CastPipeShaderResourceView(hShaderResourceView);
 
    util_gen_mipmap(pipe,

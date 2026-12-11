@@ -1505,18 +1505,8 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
       for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
          if (pDevice->srv_owner[s][i] == pResource) {
             pDevice->srv_owner[s][i] = NULL;
+            pDevice->srv_bound[s][i] = NULL;
          }
-      }
-   }
-   /* Nor a view that _RotateResourceIdentities would match with a later resource at this address. */
-   if (pResource->wddm_present && pDevice->sunxi_present_rtvs.next) {
-      list_for_each_entry_safe(RenderTargetView, v, &pDevice->sunxi_present_rtvs, sunxi_link) {
-         if (v->owner_resource == pResource)
-            SunxiPresentViewUnlink(&v->sunxi_link);
-      }
-      list_for_each_entry_safe(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
-         if (v->owner_resource == pResource)
-            SunxiPresentViewUnlink(&v->sunxi_link);
       }
    }
 

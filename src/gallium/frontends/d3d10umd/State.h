@@ -33,7 +33,6 @@
 
 #include "DriverIncludes.h"
 #include "util/u_hash_table.h"
-#include "util/list.h"
 #include "cso_cache/cso_context.h"
 #include "util/sunxi_trace.h"
 #include "ShaderParse.h"
@@ -121,11 +120,10 @@ struct Device
    struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
-   /* The views of swap chain buffers (Resource::wddm_present), which
-    * _RotateResourceIdentities points at other images instead of copying
-    * the pixels. Zeroed with the device: see SunxiPresentViewLists. */
-   struct list_head sunxi_present_rtvs;
-   struct list_head sunxi_present_srvs;
+   /* The view bound at each slot of srv_owner, for _RotateResourceIdentities
+    * (SunxiSrvFollowResource): a view is not on any list, because the
+    * runtime may never destroy the views an application releases. */
+   struct ShaderResourceView *srv_bound[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
    /* Shared surfaces this device drew into or cleared since its last present.
     * Presentable shared surfaces (DComp atlases) are published only at a
     * present; _Present also publishes these, so that a surface the device
@@ -314,7 +312,6 @@ struct RenderTargetView
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
    Resource *owner_resource;
-   struct list_head sunxi_link;   /* in Device::sunxi_present_rtvs; next == NULL when not linked */
 };
 
 
@@ -471,8 +468,6 @@ struct ShaderResourceView
 {
    struct pipe_sampler_view *handle;
    Resource *owner_resource;
-   struct list_head sunxi_link;   /* in Device::sunxi_present_srvs; next == NULL when not linked */
-   struct pipe_sampler_view *sunxi_old_handle;   /* only inside _RotateResourceIdentities */
 };
 
 
@@ -484,38 +479,21 @@ CastShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
 
 
 /*
- * The lists of the views of swap chain buffers. The device is cleared with
- * memset when it is created, which leaves the list heads zero.
+ * _RotateResourceIdentities gives a swap chain buffer the image of another
+ * one. Its views follow when they are next used (and at once where they are
+ * bound): a render target view is only a description of the surface, a
+ * shader resource view is recreated (Shader.cpp).
  */
 static inline void
-SunxiPresentViewLists(Device *pDevice)
+SunxiRtvFollowResource(RenderTargetView *v)
 {
-   if (!pDevice->sunxi_present_rtvs.next) {
-      list_inithead(&pDevice->sunxi_present_rtvs);
-      list_inithead(&pDevice->sunxi_present_srvs);
+   if (v && v->owner_resource && v->owner_resource->resource && v->surface.texture &&
+       v->surface.texture != v->owner_resource->resource) {
+      pipe_resource_reference(&v->surface.texture, v->owner_resource->resource);
    }
 }
 
-/* A view that was never linked, or was unlinked, has next == NULL. */
-static inline void
-SunxiPresentViewLink(Device *pDevice, struct list_head *link, struct list_head *head,
-                     const Resource *owner)
-{
-   link->next = link->prev = NULL;
-   if (pDevice && owner && owner->wddm_present && !owner->buffer) {
-      SunxiPresentViewLists(pDevice);
-      list_addtail(link, head);
-   }
-}
-
-static inline void
-SunxiPresentViewUnlink(struct list_head *link)
-{
-   if (link->next) {
-      list_del(link);
-      link->next = link->prev = NULL;
-   }
-}
+void SunxiSrvFollowResource(Device *pDevice, ShaderResourceView *v);
 
 
 static inline struct pipe_sampler_view *

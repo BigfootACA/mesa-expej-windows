@@ -322,12 +322,14 @@ _QueryResourceResidency( DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *QueryResourceResid
  * one, instead of copying every buffer whole (N + 1 copies for N buffers:
  * 25-42 ms of a 1080p frame over RDP, 79 ms for DWM on the console).
  *
- * Whatever holds the image of a rotated Resource is pointed at the new one:
- * its render target views (a pipe_surface is only a description here), its
- * shader resource views (recreated from their own state), and the
- * framebuffer and sampler views that are bound right now. The WDDM
- * allocation rotates the same way in SunxiWddmRotateIdentities, so an image
- * and its allocation stay together for good.
+ * The framebuffer and the sampler views that are bound right now are pointed
+ * at the new images here. Every other view of a rotated Resource follows
+ * when it is next used (SunxiRtvFollowResource, SunxiSrvFollowResource):
+ * views are deliberately not kept on a list, because the runtime does not
+ * destroy the views an application releases every frame (1.0.0.156: the
+ * list grew by one view per frame). The WDDM allocation rotates the same
+ * way in SunxiWddmRotateIdentities, so an image and its allocation stay
+ * together for good.
  *
  * false = something here is not a plain swap chain buffer; nothing was
  * changed and the caller copies as before. The file
@@ -385,38 +387,20 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
       return false;
    };
 
-   unsigned numRtvs = 0, numSrvs = 0, failedSrvs = 0;
-   SunxiPresentViewLists(pDevice);
-   list_for_each_entry(RenderTargetView, v, &pDevice->sunxi_present_rtvs, sunxi_link) {
-      if (v->owner_resource && rotated(v->owner_resource)) {
-         pipe_resource_reference(&v->surface.texture, v->owner_resource->resource);
-         ++numRtvs;
-      }
-   }
-
-   bool rebind[MESA_SHADER_STAGES] = {};
-   list_for_each_entry(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
-      v->sunxi_old_handle = NULL;
-      if (!v->handle || !v->owner_resource || !rotated(v->owner_resource))
-         continue;
-      struct pipe_sampler_view templ = *v->handle;
-      struct pipe_sampler_view *fresh =
-         pipe->create_sampler_view(pipe, v->owner_resource->resource, &templ);
-      if (!fresh) {
-         ++failedSrvs;   /* keeps sampling the old image: wrong, but alive */
-         continue;
-      }
-      for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
-         for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
-            if (pDevice->sampler_views[s][i] == v->handle) {
-               pDevice->sampler_views[s][i] = fresh;
-               rebind[s] = true;
-            }
+   /*
+    * What is bound now follows at once; every other view follows when it is
+    * next used (SunxiRtvFollowResource, SunxiSrvFollowResource).
+    */
+   unsigned numSrvs = 0;
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         ShaderResourceView *v = pDevice->srv_bound[s][i];
+         if (v && v->owner_resource && rotated(v->owner_resource) && v->handle &&
+             v->handle->texture != v->owner_resource->resource) {
+            SunxiSrvFollowResource(pDevice, v);   /* fixes every slot this view is bound at */
+            ++numSrvs;
          }
       }
-      v->sunxi_old_handle = v->handle;
-      v->handle = fresh;
-      ++numSrvs;
    }
 
    bool fbChanged = false;
@@ -429,24 +413,12 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
    }
    if (fbChanged)
       pipe->set_framebuffer_state(pipe, &pDevice->fb);
-   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
-      if (rebind[s])
-         BindShaderResources(pDevice, (mesa_shader_stage)s);
-   }
-   /* Only now, when nothing is bound to them any more. */
-   list_for_each_entry(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
-      if (v->sunxi_old_handle) {
-         pipe->sampler_view_release(pipe, v->sunxi_old_handle);
-         v->sunxi_old_handle = NULL;
-      }
-   }
 
    static volatile LONG s_diag;
    const LONG d = InterlockedIncrement(&s_diag);
-   if (d <= 8 || failedSrvs) {
-      DebugPrintf("SUNXI_UMD[pid=%lu]: rotate by swap #%ld: %u buffers, %u RTVs, %u SRVs (%u failed), framebuffer %s\n",
-                  GetCurrentProcessId(), d, n, numRtvs, numSrvs, failedSrvs,
-                  fbChanged ? "rebound" : "not bound");
+   if (d <= 8) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: rotate by swap #%ld: %u buffers, %u bound SRVs moved, framebuffer %s\n",
+                  GetCurrentProcessId(), d, n, numSrvs, fbChanged ? "rebound" : "not bound");
    }
    return true;
 }

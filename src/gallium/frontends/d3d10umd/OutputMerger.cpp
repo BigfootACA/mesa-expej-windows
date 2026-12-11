@@ -86,7 +86,6 @@ CreateRenderTargetView(
 
    struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
-   pRTView->sunxi_link.next = pRTView->sunxi_link.prev = NULL;
 
    struct pipe_surface desc;
 
@@ -133,10 +132,6 @@ CreateRenderTargetView(
 
    pRTView->surface = desc;
    pRTView->owner_resource = CastResource(pCreateRenderTargetView->hDrvResource);
-   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
-   Device *pDevice = CastDevice(hDevice);
-   SunxiPresentViewLink(pDevice, &pRTView->sunxi_link, &pDevice->sunxi_present_rtvs,
-                        pRTView->owner_resource);
 }
 
 
@@ -160,7 +155,6 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
 
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
 
-   SunxiPresentViewUnlink(&pRTView->sunxi_link);
    pipe_resource_reference(&pRTView->surface.texture, NULL);
 }
 
@@ -212,6 +206,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    LOG_ENTRYPOINT();
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
+   SunxiRtvFollowResource(CastRenderTargetView(hRenderTargetView));
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
    SunxiDrawLog("ClearRTV res=%p fmt=%u color=%.3f,%.3f,%.3f,%.3f\n",
@@ -848,6 +843,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
    pDevice->fb.nr_cbufs = 0;
    for (unsigned i = 0; i < RTargets; ++i) {
       RenderTargetView *rtv = CastRenderTargetView(phRenderTargetView[i]);
+      SunxiRtvFollowResource(rtv);
       struct pipe_surface *psurf = rtv ? &rtv->surface : NULL;
       pDevice->rt_resources[i] = rtv ? rtv->owner_resource : NULL;
       pipe_resource_reference(&pDevice->fb.cbufs[i].texture,
