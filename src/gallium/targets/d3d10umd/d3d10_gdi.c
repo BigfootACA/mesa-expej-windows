@@ -115,14 +115,15 @@ d3d10_create_screen(void)
    struct sw_winsys *winsys;
 
 #ifdef GALLIUM_POWERVR
-   /* Bring-up of the PowerVR Gallium driver: Zink on the PowerVR Vulkan
-    * driver stays the default until this driver runs the desktop. The
-    * environment variable SUNXI_GALLIUM=powervr selects it for one process,
-    * a file named C:\ProgramData\sunxi\powervr for every process that
-    * creates its first device afterwards. */
+   /* The PowerVR Gallium driver is the default (it runs the desktop since
+    * 1.0.0.129). Zink on the PowerVR Vulkan driver is the fallback when it
+    * cannot create a screen, or by choice: the environment variable
+    * SUNXI_GALLIUM=zink (any value other than "powervr") for one process, a
+    * file named C:\ProgramData\sunxi\zink for every process that creates its
+    * first device afterwards. */
    const char *gallium = getenv("SUNXI_GALLIUM");
    if (gallium ? !strcmp(gallium, "powervr")
-               : GetFileAttributesA("C:\\ProgramData\\sunxi\\powervr") != INVALID_FILE_ATTRIBUTES) {
+               : GetFileAttributesA("C:\\ProgramData\\sunxi\\zink") == INVALID_FILE_ATTRIBUTES) {
       int fd = pvr_native_os_open();
       if (fd >= 0) {
          screen = pvr_native_create_screen(fd);
