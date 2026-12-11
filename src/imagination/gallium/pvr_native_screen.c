@@ -1605,7 +1605,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
 #ifdef _WIN32
    /* A primary (d3d10umd): see scanout_contiguous. Only a hint. */
    if (!buffer)
-      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT;
+      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY;
 #endif
    unsigned bind = templ->bind;
    /* Mesa adds SAMPLER_VIEW to renderbuffer allocations. A depth-only
@@ -1855,7 +1855,9 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          res->scanout_contiguous =
             !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS);
       }
-      if (!res->scanout_contiguous)
+      if (!res->scanout_contiguous && (templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY))
+         ret = -ENOMEM;
+      else if (!res->scanout_contiguous)
 #endif
       ret = native_create_resource_bo_locked(screen, &res->bo, size, flags);
    }
@@ -2326,6 +2328,12 @@ bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *
    const uint32_t handle = res->bo.handle, stride = res->stride;
    mtx_unlock(&screen->mutex);
    return ok && !pvr_native_os_scanout_bind(key, handle, resource->width0, resource->height0, stride);
+}
+
+bool pvr_native_scanout_capable(const struct pipe_resource *resource)
+{
+   return resource && pvr_native_owns_screen(resource->screen) &&
+          ((const struct native_resource *)resource)->scanout_contiguous;
 }
 
 /* The primary named key goes away. 1: its storage is still on screen and

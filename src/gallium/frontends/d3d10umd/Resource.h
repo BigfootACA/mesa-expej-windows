@@ -96,6 +96,8 @@ void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pReso
 /* Direct scan-out of primaries (Resource.cpp). */
 void SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource);
 void SunxiScanoutReap(struct Device *pDevice, bool all);
+/* DxgiFns.cpp: the buffer moves into image, which holds its pixels already. */
+bool SunxiResourceReplaceImage(struct Device *pDevice, struct Resource *pResource, struct pipe_resource *image);
 void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmRefreshBoundShared(struct Device *pDevice);
 /* Remember / publish / forget shared surfaces written by this device. */

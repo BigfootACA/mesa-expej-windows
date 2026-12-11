@@ -99,10 +99,15 @@ int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, ui
  * from its own storage (PIPE_RESOURCE_FLAG_DRV_PRIV). The frontend repeats
  * this value and the two declarations below: it does not include this file. */
 #define PVR_NATIVE_RESOURCE_FLAG_SCANOUT (1 << 12)
+/* With it: no such storage, no resource (the frontend asks again later for a
+ * primary that did not get it, and does not want an ordinary image then). */
+#define PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY (1 << 13)
 struct pipe_context;
 struct pipe_resource;
 struct pipe_screen;
 bool pvr_native_owns_screen(const struct pipe_screen *screen);
+/* Is this image in storage the display engine can show? */
+bool pvr_native_scanout_capable(const struct pipe_resource *resource);
 bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
 int pvr_native_scanout_release(uint64_t key);
 /* Since the process started: jobs sent, waits for jobs, microseconds in

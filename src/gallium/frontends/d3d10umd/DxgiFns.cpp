@@ -323,6 +323,74 @@ _QueryResourceResidency( DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *QueryResourceResid
 
 
 /*
+ * These Resources have just been given other images. The framebuffer and the
+ * sampler views that are bound right now are pointed at them here; every
+ * other view follows when it is next used (SunxiRtvFollowResource,
+ * SunxiSrvFollowResource).
+ */
+static void
+SunxiImagesChanged(Device *pDevice, Resource *const *rs, UINT n, unsigned *numSrvs, bool *fbChanged)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   auto changed = [rs, n](const Resource *r) {
+      for (UINT i = 0; i < n; ++i) {
+         if (rs[i] == r)
+            return true;
+      }
+      return false;
+   };
+
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+         ShaderResourceView *v = pDevice->srv_bound[s][i];
+         if (v && v->owner_resource && changed(v->owner_resource) && v->handle &&
+             v->handle->texture != v->owner_resource->resource) {
+            SunxiSrvFollowResource(pDevice, v);   /* fixes every slot this view is bound at */
+            ++*numSrvs;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+      Resource *r = pDevice->rt_resources[i];
+      if (r && pDevice->fb.cbufs[i].texture && changed(r)) {
+         pipe_resource_reference(&pDevice->fb.cbufs[i].texture, r->resource);
+         *fbChanged = true;
+      }
+   }
+   if (*fbChanged)
+      pipe->set_framebuffer_state(pipe, &pDevice->fb);
+}
+
+
+/*
+ * A swap chain buffer moves into another image of the same kind, which
+ * already holds its pixels (SunxiScanoutPresent: a primary that did not get
+ * storage the display engine can show, and gets it later). Takes over the
+ * caller's reference to image. false = the buffer is mapped; nothing changed
+ * and the reference is the caller's still.
+ */
+bool
+SunxiResourceReplaceImage(Device *pDevice, Resource *pResource, struct pipe_resource *image)
+{
+   if (!pDevice || !pResource || !pResource->resource || !image || pResource->buffer)
+      return false;
+   for (UINT s = 0; s < pResource->NumSubResources; ++s) {
+      if (pResource->transfers && pResource->transfers[s])
+         return false;   /* mapped: the mapping belongs to the image */
+   }
+   struct pipe_resource *old = pResource->resource;
+   pResource->resource = image;
+   unsigned numSrvs = 0;
+   bool fbChanged = false;
+   Resource *const one[1] = { pResource };
+   SunxiImagesChanged(pDevice, one, 1, &numSrvs, &fbChanged);
+   pipe_resource_reference(&old, NULL);
+   return true;
+}
+
+
+/*
  * Rotate swap chain buffers by handing each Resource the image of the next
  * one, instead of copying every buffer whole (N + 1 copies for N buffers:
  * 25-42 ms of a 1080p frame over RDP, 79 ms for DWM on the console).
@@ -351,7 +419,6 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
    if (s_forceCopy == 1 || !pDevice || n < 2 || n > 32)
       return false;
 
-   struct pipe_context *pipe = pDevice->pipe;
    const struct pipe_resource *r0 = rs[0] ? rs[0]->resource : NULL;
    for (UINT i = 0; i < n; ++i) {
       const Resource *r = rs[i];
@@ -384,40 +451,9 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
    rs[n - 1]->resource = firstImage;
    rs[n - 1]->transfers = firstTransfers;
 
-   auto rotated = [rs, n](const Resource *r) {
-      for (UINT i = 0; i < n; ++i) {
-         if (rs[i] == r)
-            return true;
-      }
-      return false;
-   };
-
-   /*
-    * What is bound now follows at once; every other view follows when it is
-    * next used (SunxiRtvFollowResource, SunxiSrvFollowResource).
-    */
    unsigned numSrvs = 0;
-   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
-      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
-         ShaderResourceView *v = pDevice->srv_bound[s][i];
-         if (v && v->owner_resource && rotated(v->owner_resource) && v->handle &&
-             v->handle->texture != v->owner_resource->resource) {
-            SunxiSrvFollowResource(pDevice, v);   /* fixes every slot this view is bound at */
-            ++numSrvs;
-         }
-      }
-   }
-
    bool fbChanged = false;
-   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
-      Resource *r = pDevice->rt_resources[i];
-      if (r && pDevice->fb.cbufs[i].texture && rotated(r)) {
-         pipe_resource_reference(&pDevice->fb.cbufs[i].texture, r->resource);
-         fbChanged = true;
-      }
-   }
-   if (fbChanged)
-      pipe->set_framebuffer_state(pipe, &pDevice->fb);
+   SunxiImagesChanged(pDevice, rs, n, &numSrvs, &fbChanged);
 
    static volatile LONG s_diag;
    const LONG d = InterlockedIncrement(&s_diag);

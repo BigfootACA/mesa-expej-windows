@@ -442,7 +442,9 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
  * C:\ProgramData\sunxi\noscanout turns this off, to compare the two paths.
  */
 #define SUNXI_RESOURCE_FLAG_SCANOUT PIPE_RESOURCE_FLAG_DRV_PRIV   /* PVR_NATIVE_RESOURCE_FLAG_SCANOUT */
+#define SUNXI_RESOURCE_FLAG_SCANOUT_ONLY (PIPE_RESOURCE_FLAG_DRV_PRIV << 1)   /* ..._SCANOUT_ONLY */
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
+extern "C" bool pvr_native_scanout_capable(const struct pipe_resource *resource);
 extern "C" bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
 extern "C" int pvr_native_scanout_release(uint64_t key);
 
@@ -504,6 +506,65 @@ SunxiScanoutRelease(struct Device *pDevice, struct Resource *pResource)
                GetCurrentProcessId(), (unsigned long long)key);
 }
 
+/*
+ * A primary whose image is not in storage the display engine can show: one
+ * run of megabytes was not to be had when it was made (1.0.0.162: the third
+ * primary of a second DWM, which then copied every third frame). Ask again
+ * now and then, and move the buffer into the new image when there is one.
+ * A refusal costs one failed allocation in the kernel driver, so the wait
+ * doubles from 2 s to 32 s; C:\ProgramData\sunxi\noscanoutretry turns this
+ * off.
+ */
+static void
+SunxiScanoutRetry(struct Device *pDevice, struct Resource *pResource)
+{
+   static volatile LONG s_off = -1;
+   if (s_off < 0) {
+      InterlockedExchange(&s_off,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\noscanoutretry") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+   }
+   const uint64_t now = GetTickCount64();
+   if (s_off == 1 || now < pDevice->scanout_retry_at)
+      return;
+   if (!pDevice->scanout_retry_at) {
+      /* The first present of such a primary only starts the clock. */
+      pDevice->scanout_retry_wait = 2000;
+      pDevice->scanout_retry_at = now + pDevice->scanout_retry_wait;
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *old = pResource->resource;
+   struct pipe_resource templat = *old;
+   templat.next = NULL;
+   templat.flags |= SUNXI_RESOURCE_FLAG_SCANOUT | SUNXI_RESOURCE_FLAG_SCANOUT_ONLY;
+   struct pipe_resource *image = pipe->screen->resource_create(pipe->screen, &templat);
+   bool moved = false;
+   if (image && pvr_native_scanout_capable(image)) {
+      struct pipe_box box;
+      u_box_2d(0, 0, old->width0, old->height0, &box);
+      pipe->resource_copy_region(pipe, image, 0, 0, 0, 0, old, 0, &box);
+      moved = SunxiResourceReplaceImage(pDevice, pResource, image);
+   }
+   if (!moved)
+      pipe_resource_reference(&image, NULL);
+
+   static volatile LONG s_log;
+   if (moved) {
+      pDevice->scanout_retry_wait = 2000;    /* its neighbours may be waiting too */
+   } else if (pDevice->scanout_retry_wait < 32000) {
+      pDevice->scanout_retry_wait *= 2;
+   }
+   pDevice->scanout_retry_at = now + pDevice->scanout_retry_wait;
+   if (moved || InterlockedIncrement(&s_log) <= 8) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: scan-out: primary %ux%u key 0x%llx %s\n",
+                  GetCurrentProcessId(), old->width0, old->height0,
+                  (unsigned long long)pResource->scanout_key,
+                  moved ? "moved into storage the display engine can show" :
+                          "still has no such storage; asking again later");
+   }
+}
+
 /* Before the present callback of a primary. */
 void
 SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource)
@@ -511,6 +572,8 @@ SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource)
    if (!pDevice || !pResource || !pResource->scanout_key || !pResource->resource)
       return;
    SunxiScanoutReap(pDevice, false);
+   if (pResource->scanout_swap && !pvr_native_scanout_capable(pResource->resource))
+      SunxiScanoutRetry(pDevice, pResource);
    /* Not before the chain has rotated once by exchanging images (the first
     * frame, and a chain that rotates by copy, go through the allocation). */
    const bool direct = pResource->scanout_swap &&
@@ -1335,6 +1398,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_shared = isShared || isPresent;
          pResource->share_token = scanoutKey ? 0u : priv.share_token;
          pResource->scanout_key = scanoutKey;
+         if (scanoutKey && !pvr_native_scanout_capable(pResource->resource)) {
+            /* Silent until 1.0.0.162: such a primary is copied at every flip. */
+            static volatile LONG s_log;
+            if (InterlockedIncrement(&s_log) <= 8) {
+               DebugPrintf("SUNXI_UMD[pid=%lu]: scan-out: primary %ux%u key 0x%llx got no storage the display engine can show; it is copied until it does\n",
+                           GetCurrentProcessId(), w, h, (unsigned long long)scanoutKey);
+            }
+         }
          pResource->wddm_present = isPresent;
          if (pResource->share_token) {
             /* same-process opens use this pipe_resource directly */

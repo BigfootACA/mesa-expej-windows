@@ -131,6 +131,11 @@ struct Device
       struct pipe_resource *resource;
       uint64_t key;
    } scanout_zombies[8];
+   /* When to ask again for storage the display engine can show, for a
+    * primary that did not get it (GetTickCount64), and how long to wait
+    * after the next refusal. See SunxiScanoutRetry. */
+   uint64_t scanout_retry_at;
+   unsigned scanout_retry_wait;
    /* Shared surfaces this device drew into or cleared since its last present.
     * Presentable shared surfaces (DComp atlases) are published only at a
     * present; _Present also publishes these, so that a surface the device
