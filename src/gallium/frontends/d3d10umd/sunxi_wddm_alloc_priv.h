@@ -22,6 +22,12 @@ typedef UINT64 sunxi_u64_t;
 #define SUNXI_WDDM_ALLOC_PRESENTABLE (1u << 2)
 #define SUNXI_WDDM_ALLOC_SHADOW      (1u << 3)
 #define SUNXI_WDDM_ALLOC_STAGING     (1u << 4)
+/*
+ * share_token is not a share-store token but the key that names this primary
+ * in SunxiGpuEscScanoutBind (sunxi_gpu_uapi.h, "Direct scan-out"). Never set
+ * together with SUNXI_WDDM_ALLOC_SHARED.
+ */
+#define SUNXI_WDDM_ALLOC_SCANOUT_KEY (1u << 5)
 
 typedef struct SUNXI_WDDM_ALLOC_PRIV {
     sunxi_u32_t magic;

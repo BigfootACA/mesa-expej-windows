@@ -293,6 +293,26 @@ static bool fence_query(uint64_t seq)
    return signaled;
 }
 
+/* See win32/pvr_native_win32.h. */
+int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
+                               uint32_t pitch)
+{
+   lock();
+   SUNXI_WDDM_ADAPTER *adapter = g.adapter;
+   unlock();
+   if (!adapter || InterlockedCompareExchange(&device_removed, 0, 0))
+      return -ENODEV;
+   uint32_t on_screen = 0;
+   const int32_t status = SunxiWddmScanoutBind(adapter, key, handle, width, height, pitch, &on_screen);
+   static volatile long logged;
+   if (status && InterlockedIncrement(&logged) <= 8)
+      trace("scan-out of key 0x%llx from buffer %u: NTSTATUS 0x%08x\n", (unsigned long long)key, handle,
+            (unsigned)status);
+   if (status)
+      return nt_errno(status);
+   return !handle && on_screen ? 1 : 0;
+}
+
 /* One step of a wait for jobs, of which seq is the oldest one still running
  * (0: none is known, for example nothing was submitted yet). The kernel
  * driver wakes this thread from the GPU interrupt when that job completes;
@@ -962,7 +982,8 @@ static int dev_query(struct drm_pvr_ioctl_dev_query_args *args)
 
 static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
 {
-   if (!args->size || (args->flags & ~(DRM_PVR_BO_FLAGS_MASK | PVR_NATIVE_BO_CPU_CACHED)))
+   if (!args->size ||
+       (args->flags & ~(DRM_PVR_BO_FLAGS_MASK | PVR_NATIVE_BO_CPU_CACHED | PVR_NATIVE_BO_CONTIGUOUS)))
       return -EINVAL;
    struct bo *bo = calloc(1, sizeof(*bo));
    if (!bo)
@@ -973,9 +994,14 @@ static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
     * its CPU accesses (sunxi_gpu_uapi.h, SUNXI_GPU_BO_FLAG_CPU_CACHED). */
    bo->cached = !bypass && (args->flags & PVR_NATIVE_BO_CPU_CACHED) != 0;
    uint64_t phys = 0;
+   /* For the display engine: one run of pages, below 4 GiB (its primary
+    * plane has only ever been given such addresses). A kernel driver before
+    * 1.0.0.155 ignores the flag; binding the buffer for scan-out fails then. */
+   const uint32_t contiguous = (args->flags & PVR_NATIVE_BO_CONTIGUOUS) && !bypass ?
+      SUNXI_GPU_BO_FLAG_CONTIGUOUS | SUNXI_GPU_BO_FLAG_BELOW_4G : 0;
    int32_t status = SunxiWddmBoCreate(g.adapter, args->size,
-                                      bypass ? SUNXI_GPU_BO_FLAG_UNCACHED :
-                                      bo->cached ? SUNXI_GPU_BO_FLAG_CPU_CACHED : SUNXI_GPU_BO_FLAG_WC,
+                                      (bypass ? SUNXI_GPU_BO_FLAG_UNCACHED :
+                                       bo->cached ? SUNXI_GPU_BO_FLAG_CPU_CACHED : SUNXI_GPU_BO_FLAG_WC) | contiguous,
                                       &bo->handle, &phys);
    if (status || !bo->handle) {
       trace("buffer of %llu bytes: NTSTATUS 0x%08x\n", (unsigned long long)args->size, (unsigned)status);

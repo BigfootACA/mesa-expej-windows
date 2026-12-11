@@ -426,6 +426,108 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
                (unsigned long long)token, gen, path);
 }
 
+/*
+ * Direct scan-out. On the WDDM 2.x adapter a primary is an allocation in
+ * scattered pages that the display engine cannot show, so every flip cost
+ * a read-back of the frame, a CPU copy into the allocation and a second CPU
+ * copy in the kernel driver into the firmware's frame buffer (1080p: 8 MiB
+ * each; the last one alone took 18-21 ms). The PowerVR driver can put the
+ * primary's image into one run of pages instead, which the display engine
+ * scans out as it is: the kernel driver is told before each present which
+ * buffer holds the primary (sunxi_gpu_uapi.h, "Direct scan-out"), and
+ * nothing is copied.
+ *
+ * The three functions are the PowerVR Gallium driver's (declared again in
+ * its win32/pvr_native_win32.h; that header is not visible here).
+ * C:\ProgramData\sunxi\noscanout turns this off, to compare the two paths.
+ */
+#define SUNXI_RESOURCE_FLAG_SCANOUT PIPE_RESOURCE_FLAG_DRV_PRIV   /* PVR_NATIVE_RESOURCE_FLAG_SCANOUT */
+extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
+extern "C" bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
+extern "C" int pvr_native_scanout_release(uint64_t key);
+
+static bool
+SunxiScanoutWanted(struct pipe_screen *screen)
+{
+   static volatile LONG s_off = -1;
+   if (s_off < 0) {
+      InterlockedExchange(&s_off,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\noscanout") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+   }
+   return s_off == 0 && pvr_native_owns_screen(screen);
+}
+
+/* Give back the images of destroyed primaries that have left the screen. */
+void
+SunxiScanoutReap(struct Device *pDevice, bool all)
+{
+   if (!pDevice)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(pDevice->scanout_zombies); ++i) {
+      if (!pDevice->scanout_zombies[i].resource)
+         continue;
+      /* `all`: the device goes away. An image still on screen then stays
+       * with the kernel driver, which frees it once the screen moved on. */
+      if (pvr_native_scanout_release(pDevice->scanout_zombies[i].key) == 1 && !all)
+         continue;
+      pipe_resource_reference(&pDevice->scanout_zombies[i].resource, NULL);
+      pDevice->scanout_zombies[i].key = 0;
+   }
+}
+
+/*
+ * The primary is destroyed: take its binding away before its image is
+ * freed. If the display engine still shows the image (the usual case for
+ * the front buffer of a swap chain that is being replaced), keep the image
+ * until it does not.
+ */
+static void
+SunxiScanoutRelease(struct Device *pDevice, struct Resource *pResource)
+{
+   const uint64_t key = pResource->scanout_key;
+   pResource->scanout_key = 0;
+   pResource->scanout_direct = false;
+   if (!key || !pDevice)
+      return;
+   if (pvr_native_scanout_release(key) != 1 || !pResource->resource)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(pDevice->scanout_zombies); ++i) {
+      if (!pDevice->scanout_zombies[i].resource) {
+         pipe_resource_reference(&pDevice->scanout_zombies[i].resource, pResource->resource);
+         pDevice->scanout_zombies[i].key = key;
+         return;
+      }
+   }
+   /* No room: freeing it fails in the kernel driver while it is on screen,
+    * and the buffer then lives until this process exits. */
+   DebugPrintf("SUNXI_UMD[pid=%lu]: scan-out: no slot to keep the image of key 0x%llx\n",
+               GetCurrentProcessId(), (unsigned long long)key);
+}
+
+/* Before the present callback of a primary. */
+void
+SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice || !pResource || !pResource->scanout_key || !pResource->resource)
+      return;
+   SunxiScanoutReap(pDevice, false);
+   /* Not before the chain has rotated once by exchanging images (the first
+    * frame, and a chain that rotates by copy, go through the allocation). */
+   const bool direct = pResource->scanout_swap &&
+      pvr_native_scanout_present(pDevice->pipe, pResource->resource, pResource->scanout_key);
+   /* The kernel driver must not go on showing an image this frame is not in. */
+   if (!direct && pResource->scanout_direct)
+      pvr_native_scanout_release(pResource->scanout_key);
+   static volatile LONG s_log;
+   if (direct != pResource->scanout_direct && InterlockedIncrement(&s_log) <= 16) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: scan-out: primary %ux%u key 0x%llx alloc=0x%x is %s\n",
+                  GetCurrentProcessId(), pResource->resource->width0, pResource->resource->height0,
+                  (unsigned long long)pResource->scanout_key, (unsigned)pResource->hAllocation,
+                  direct ? "shown from its own image" : "copied (no contiguous image, or refused)");
+   }
+   pResource->scanout_direct = direct;
+}
+
 void
 SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
 {
@@ -433,6 +535,11 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    if (!pDevice || !pResource || !pDevice->has_wddm_context ||
        !pResource->hAllocation || !pResource->resource || pResource->buffer ||
        !pDevice->KTCallbacks.pfnLockCb || !pDevice->KTCallbacks.pfnUnlockCb) {
+      return;
+   }
+   /* The display engine shows this image itself: the allocation is not read. */
+   if (pResource->scanout_direct) {
+      pResource->wddm_dirty = false;
       return;
    }
 
@@ -1137,6 +1244,15 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       }
    }
 
+   /* A primary of this process: ask for an image the display engine can
+    * show itself (see SunxiScanoutPresent). Only a hint to the driver. */
+   const bool wantScanout = pCreateResource->pPrimaryDesc != NULL &&
+      !(pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+      templat.target == PIPE_TEXTURE_2D && templat.nr_samples <= 1 && !templat.last_level &&
+      util_format_get_blocksize(templat.format) == 4 && SunxiScanoutWanted(screen);
+   if (wantScanout)
+      templat.flags |= SUNXI_RESOURCE_FLAG_SCANOUT;
+
    pResource->resource = screen->resource_create(screen, &templat);
    if (!pResource->resource) {
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateResource failed: %s target=%u bind=0x%x %ux%ux%u layers=%u levels=%u\n",
@@ -1184,6 +1300,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
        * a second full-frame copy into the share store on every present.
        */
       priv.share_token = isShared ? SunxiNewShareToken() : 0u;
+      /* Direct scan-out: the field then carries the key that names this
+       * primary to the kernel driver, which keeps no share store for it. */
+      uint64_t scanoutKey = 0;
+      if (wantScanout && isPrimary && !isShared) {
+         scanoutKey = SunxiNewShareToken();
+         priv.flags |= SUNXI_WDDM_ALLOC_SCANOUT_KEY;
+         priv.share_token = scanoutKey;
+      }
 
       D3DDDI_ALLOCATIONINFO allocInfo;
       memset(&allocInfo, 0, sizeof(allocInfo));
@@ -1209,11 +1333,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_height = h;
          pResource->wddm_primary = isPrimary;
          pResource->wddm_shared = isShared || isPresent;
-         pResource->share_token = priv.share_token;
+         pResource->share_token = scanoutKey ? 0u : priv.share_token;
+         pResource->scanout_key = scanoutKey;
          pResource->wddm_present = isPresent;
-         if (priv.share_token) {
+         if (pResource->share_token) {
             /* same-process opens use this pipe_resource directly */
-            SunxiAliasSet(priv.share_token, pResource->resource);
+            SunxiAliasSet(pResource->share_token, pResource->resource);
             pResource->sunxi_alias_registered = true;
          }
          SunxiWddmMakeResident(pDevice, allocInfo.hAllocation);
@@ -1378,6 +1503,8 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
 
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_screen *screen = pipe->screen;
+   /* A scan-out key (its creator's primary) is not a share-store token. */
+   const uint64_t shareToken = (priv->flags & SUNXI_WDDM_ALLOC_SCANOUT_KEY) ? 0u : priv->share_token;
 
    DXGI_FORMAT dxgiFmt = (DXGI_FORMAT)priv->dxgi_format;
    if (dxgiFmt == DXGI_FORMAT_UNKNOWN) {
@@ -1419,7 +1546,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
 
    /* Created in this process: share the creator's GPU image (see
     * SunxiAliasSet) instead of a copy fed through the share store. */
-   struct pipe_resource *alias = SunxiAliasGet(priv->share_token, screen);
+   struct pipe_resource *alias = SunxiAliasGet(shareToken, screen);
    if (alias && (alias->target != PIPE_TEXTURE_2D || alias->width0 != priv->width ||
                  alias->height0 != priv->height ||
                  util_format_get_blocksize(alias->format) != util_format_get_blocksize(templat.format))) {
@@ -1441,7 +1568,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
       pResource->wddm_opened = false;   /* no share store refresh: same image */
       pResource->wddm_present = (priv->flags & SUNXI_WDDM_ALLOC_PRESENTABLE) != 0;
       pResource->sunxi_alias = true;
-      pResource->share_token = priv->share_token;
+      pResource->share_token = shareToken;
       sunxi_trace_printf("SHALIAS pid=%lu tok=0x%llx %ux%u\n", GetCurrentProcessId(),
                          (unsigned long long)priv->share_token, priv->width, priv->height);
       SunxiWddmMakeResident(pDevice, pResource->hAllocation);
@@ -1466,7 +1593,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    pResource->wddm_primary = (priv->flags & SUNXI_WDDM_ALLOC_PRIMARY) != 0;
    pResource->wddm_shared = true;
    pResource->wddm_opened = true;
-   pResource->share_token = priv->share_token;
+   pResource->share_token = shareToken;
    pResource->share_generation = 0;
 
    SunxiWddmMakeResident(pDevice, pResource->hAllocation);
@@ -1527,6 +1654,10 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
       }
    }
    free(pResource->transfers);
+
+   /* Before the image goes: the display engine may still be showing it. */
+   if (pResource->scanout_key)
+      SunxiScanoutRelease(pDevice, pResource);
 
    pipe_resource_reference(&pResource->resource, NULL);
 
@@ -2191,6 +2322,8 @@ struct SunxiWddmIdentity {
    unsigned wddm_refresh_serial;
    uint64_t share_token;
    unsigned share_generation;
+   uint64_t scanout_key;
+   bool scanout_direct;
    bool wddm_dirty;
 };
 
@@ -2207,6 +2340,8 @@ SunxiWddmGetIdentity(const struct Resource *r, struct SunxiWddmIdentity *id)
    id->wddm_opened = r->wddm_opened;
    id->wddm_refresh_serial = r->wddm_refresh_serial;
    id->share_token = r->share_token;
+   id->scanout_key = r->scanout_key;
+   id->scanout_direct = r->scanout_direct;
    id->share_generation = r->share_generation;
    id->wddm_dirty = r->wddm_dirty;
 }
@@ -2224,6 +2359,8 @@ SunxiWddmSetIdentity(struct Resource *r, const struct SunxiWddmIdentity *id)
    r->wddm_opened = id->wddm_opened;
    r->wddm_refresh_serial = id->wddm_refresh_serial;
    r->share_token = id->share_token;
+   r->scanout_key = id->scanout_key;
+   r->scanout_direct = id->scanout_direct;
    r->share_generation = id->share_generation;
    r->wddm_dirty = id->wddm_dirty;
 }

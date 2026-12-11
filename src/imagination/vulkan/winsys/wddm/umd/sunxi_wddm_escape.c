@@ -267,6 +267,21 @@ int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint6
     return s;
 }
 
+int32_t SunxiWddmScanoutBind(SUNXI_WDDM_ADAPTER *a, uint64_t key, uint32_t handle,
+                             uint32_t width, uint32_t height, uint32_t pitch, uint32_t *outOnScreen)
+{
+    SUNXI_GPU_ESC_SCANOUT_BIND r;
+    memset(&r, 0, sizeof(r));
+    r.key = key;
+    r.bo_handle = handle;
+    r.width = width;
+    r.height = height;
+    r.pitch = pitch;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscScanoutBind, &r, (uint32_t)sizeof(r));
+    if (outOnScreen) *outOnScreen = s == 0 ? r.on_screen : 0u;
+    return s;
+}
+
 int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys)
 {
     SUNXI_GPU_ESC_VM_CREATE r;

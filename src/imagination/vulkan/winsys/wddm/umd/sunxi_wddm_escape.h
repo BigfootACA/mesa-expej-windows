@@ -45,6 +45,10 @@ int32_t SunxiWddmBoSync(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t offset,
  * else, with generation != 0, all of that earlier generation (sunxi_gpu_uapi.h). */
 int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint64_t userVa,
                                uint32_t *outCurrent, uint64_t *outReleased);
+/* Direct scan-out (sunxi_gpu_uapi.h): the primary named key is shown from this contiguous
+ * BO; handle 0 takes the binding away and says whether its pages are still on screen. */
+int32_t SunxiWddmScanoutBind(SUNXI_WDDM_ADAPTER *a, uint64_t key, uint32_t handle,
+                             uint32_t width, uint32_t height, uint32_t pitch, uint32_t *outOnScreen);
 
 int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys);
 int32_t SunxiWddmVmDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);

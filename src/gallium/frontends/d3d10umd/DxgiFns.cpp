@@ -169,6 +169,11 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
+      /* A primary the display engine shows from its own image: the frame is
+       * finished and named to the kernel driver, and the sync below then
+       * has nothing to copy. */
+      if (pSrcResource->scanout_key && !pDstResource)
+         SunxiScanoutPresent(device, pSrcResource);
       SunxiWddmSyncResourceToAlloc(device, pSrcResource);
       SunxiDebugDumpPresent(device, pSrcResource);
       if (pDstResource && pDstResource->resource && pSrcResource->resource) {
@@ -463,6 +468,15 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
             rs[i] = CastResource(RotateResourceIdentities->pResources[i]);
          }
          swapped = SunxiRotateBySwap(CastDevice(RotateResourceIdentities->hDevice), rs, n);
+      }
+      if (n <= ARRAY_SIZE(rs)) {
+         /* Only a chain whose images change hands may be shown from its own
+          * images: with the copy below, the next frame would be drawn into
+          * the image that is on screen. */
+         for (UINT i = 0; i < n; ++i) {
+            if (rs[i])
+               rs[i]->scanout_swap = swapped;
+         }
       }
       if (swapped) {
          SunxiWddmRotateIdentities(rs, n);

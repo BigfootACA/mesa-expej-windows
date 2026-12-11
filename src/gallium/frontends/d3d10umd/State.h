@@ -124,6 +124,13 @@ struct Device
     * (SunxiSrvFollowResource): a view is not on any list, because the
     * runtime may never destroy the views an application releases. */
    struct ShaderResourceView *srv_bound[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   /* Images of destroyed primaries that were still on screen (direct
+    * scan-out): kept until a later flip moved the screen elsewhere, so the
+    * display engine never shows freed memory. See SunxiScanoutReap. */
+   struct {
+      struct pipe_resource *resource;
+      uint64_t key;
+   } scanout_zombies[8];
    /* Shared surfaces this device drew into or cleared since its last present.
     * Presentable shared surfaces (DComp atlases) are published only at a
     * present; _Present also publishes these, so that a surface the device
@@ -259,6 +266,15 @@ struct Resource
     * generation this process last pulled (consumers). */
    uint64_t share_token;
    unsigned share_generation;
+   /* Direct scan-out (Resource.cpp, SunxiScanoutPresent): a primary whose
+    * image the display engine may show itself. The key names its WDDM
+    * allocation to the kernel driver; scanout_direct says the last present
+    * went that way, so nothing has to be copied into the allocation. */
+   uint64_t scanout_key;
+   bool scanout_direct;
+   /* Buffer of a swap chain that rotates by exchanging images: never drawn
+    * into while it is the one on screen. Stays with the Resource. */
+   bool scanout_swap;
    /* Pipe content changed since the last SyncToAlloc (draw, clear, CPU map). */
    bool wddm_dirty;
    /* Swap chain buffer (BIND_PRESENT): published at Present only, never mid-frame. */

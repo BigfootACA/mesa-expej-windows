@@ -475,6 +475,7 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    struct pipe_context *pipe = pDevice->pipe;
 
    pipe->flush(pipe, NULL, 0);
+   SunxiScanoutReap(pDevice, true);
 
    for (i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
       pipe_so_target_reference(&pDevice->so_targets[i], NULL);

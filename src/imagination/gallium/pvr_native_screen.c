@@ -564,6 +564,9 @@ struct native_resource {
    bool legacy_linear_scanout, compress_on_clear;
    /* The CPU mapping of bo is cached (Windows): see native_sync_cpu_cached(). */
    bool cpu_cached;
+   /* bo is one physically contiguous run of pages (Windows), which the
+    * display engine can scan out: see pvr_native_scanout_present(). */
+   bool scanout_contiguous;
    bool gpu_accessed, depth_compressed;
    /* Set once the GPU may write this buffer, and never cleared. Its mapping
     * may then be out of date when a draw is recorded. */
@@ -1599,6 +1602,11 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    unsigned allowed_flags = buffer ? PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT |
                                      PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE :
                                      PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+#ifdef _WIN32
+   /* A primary (d3d10umd): see scanout_contiguous. Only a hint. */
+   if (!buffer)
+      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT;
+#endif
    unsigned bind = templ->bind;
    /* Mesa adds SAMPLER_VIEW to renderbuffer allocations. A depth-only
     * renderbuffer can be allocated without exposing depth sampling.
@@ -1836,6 +1844,19 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       uint64_t flags = res->compression_header && !scanout_fbc ? 0 : DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
       if (res->cpu_cached)
          flags |= PVR_NATIVE_BO_CPU_CACHED;
+#ifdef _WIN32
+      /* A linear 32-bit image the frontend wants shown from its own
+       * storage: try for one run of pages. Without one (old kernel driver,
+       * fragmented memory) it is an ordinary image, and presenting it copies. */
+      if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT) && templ->target == PIPE_TEXTURE_2D &&
+          cpp == 4 && samples == 1 && templ->nr_samples <= 1 && !templ->last_level && res->stride &&
+          !res->twiddled && !res->compression_header && !res->compress_on_clear && !scanout_fbc &&
+          !res->cpu_cached && !screen->lost) {
+         res->scanout_contiguous =
+            !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS);
+      }
+      if (!res->scanout_contiguous)
+#endif
       ret = native_create_resource_bo_locked(screen, &res->bo, size, flags);
    }
    if (!ret)
@@ -2265,6 +2286,55 @@ static bool native_resource_get_handle(struct pipe_screen *base, struct pipe_con
    mtx_unlock(&screen->mutex);
    return ok;
 }
+
+#ifdef _WIN32
+/* For the d3d10umd frontend (declared in win32/pvr_native_win32.h), whose
+ * screen may also be another driver's: only on this one may it set
+ * PVR_NATIVE_RESOURCE_FLAG_SCANOUT and call the functions below. */
+bool pvr_native_owns_screen(const struct pipe_screen *screen)
+{
+   return screen && screen->resource_get_handle == native_resource_get_handle;
+}
+
+/*
+ * The frontend is about to present resource, a primary: finish what was
+ * drawn into it and have the display engine show its storage from the next
+ * flip of the primary named key. False if the image is not in one run of
+ * pages, the kernel driver cannot do this, or the device is lost: the
+ * frontend then copies the frame as before. */
+bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key)
+{
+   if (!ctx || !resource || !pvr_native_owns_screen(ctx->screen))
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (!key || !res->scanout_contiguous || !res->bo.handle || !res->stride || res->twiddled ||
+       res->compression_header)
+      return false;
+   /* Through the context, so that a threaded one hands its batches over. */
+   struct pipe_fence_handle *fence = NULL;
+   ctx->flush(ctx, &fence, 0);
+   if (fence) {
+      ctx->screen->fence_finish(ctx->screen, ctx, fence, OS_TIMEOUT_INFINITE);
+      ctx->screen->fence_reference(ctx->screen, &fence, NULL);
+   }
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && native_finish_draws_locked(screen);
+   /* A clear that was only recorded so far has to be in the pixels now. */
+   if (ok && (res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)))
+      ok = native_materialize_clear(screen, res) && native_finish_draws_locked(screen);
+   const uint32_t handle = res->bo.handle, stride = res->stride;
+   mtx_unlock(&screen->mutex);
+   return ok && !pvr_native_os_scanout_bind(key, handle, resource->width0, resource->height0, stride);
+}
+
+/* The primary named key goes away. 1: its storage is still on screen and
+ * must not be freed yet (ask again after a later present); 0: it is not. */
+int pvr_native_scanout_release(uint64_t key)
+{
+   return key ? pvr_native_os_scanout_bind(key, 0, 0, 0, 0) == 1 : 0;
+}
+#endif
 
 static bool native_resource_get_param(struct pipe_screen *base, struct pipe_context *ctx,
                                       struct pipe_resource *resource, unsigned plane,

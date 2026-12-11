@@ -93,6 +93,9 @@ void APIENTRY ResourceUpdateSubResourceUP(
 struct Device;
 struct Resource;
 void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource);
+/* Direct scan-out of primaries (Resource.cpp). */
+void SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource);
+void SunxiScanoutReap(struct Device *pDevice, bool all);
 void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmRefreshBoundShared(struct Device *pDevice);
 /* Remember / publish / forget shared surfaces written by this device. */

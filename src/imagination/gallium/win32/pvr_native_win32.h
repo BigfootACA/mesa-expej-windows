@@ -85,6 +85,26 @@ int pvr_native_os_munmap(void *addr, size_t length);
  * before the GPU uses it, and after the GPU wrote it and before reading it. */
 #define PVR_NATIVE_BO_CPU_CACHED (1ull << 63)
 void pvr_native_os_sync_map(void *addr);
+/* DRM_IOCTL_PVR_CREATE_BO flag, Windows only: one physically contiguous run
+ * of pages below 4 GiB, for a primary the display engine scans out of the
+ * buffer itself (it has no IOMMU). Creation fails if there is no such run. */
+#define PVR_NATIVE_BO_CONTIGUOUS (1ull << 62)
+/* The primary named key (the d3d10umd frontend picks it) is shown from this
+ * buffer from its next flip on; handle 0 takes that away. Returns 0, or 1 if
+ * handle is 0 and pages that were bound to key are still on screen (the
+ * buffer cannot be freed yet: ask again), or -errno. */
+int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
+                               uint32_t pitch);
+/* pipe_resource::flags of a primary the d3d10umd frontend would like shown
+ * from its own storage (PIPE_RESOURCE_FLAG_DRV_PRIV). The frontend repeats
+ * this value and the two declarations below: it does not include this file. */
+#define PVR_NATIVE_RESOURCE_FLAG_SCANOUT (1 << 12)
+struct pipe_context;
+struct pipe_resource;
+struct pipe_screen;
+bool pvr_native_owns_screen(const struct pipe_screen *screen);
+bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
+int pvr_native_scanout_release(uint64_t key);
 /* Since the process started: jobs sent, waits for jobs, microseconds in
  * those waits, waits that slept in the kernel driver. */
 void pvr_native_os_stats(uint64_t stats[4]);
