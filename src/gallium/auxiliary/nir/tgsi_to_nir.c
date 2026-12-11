@@ -605,7 +605,7 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
             c->imm_array = nir_local_variable_create(
                b->impl, glsl_array_type(glsl_uvec4_type(), c->next_imm, 0), "imm_array");
             const nir_cursor saved = b->cursor;
-            b->cursor = nir_after_instr(c->imm_defs[c->next_imm - 1]->parent_instr);
+            b->cursor = nir_after_instr(nir_def_instr(c->imm_defs[c->next_imm - 1]));
             for (unsigned i = 0; i < c->next_imm; i++) {
                nir_deref_instr *elem = nir_build_deref_array_imm(
                   b, nir_build_deref_var(b, c->imm_array), i);
