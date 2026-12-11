@@ -57,6 +57,7 @@ CastAdapter(D3D10DDI_HADAPTER hAdapter)
 struct Shader
 {
    void *handle;
+   void *handle_dual;      /* pixel shader variant for dual-source blending, made on first use (NIR screens) */
    uint type;
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
@@ -83,6 +84,11 @@ struct Device
    unsigned ib_offset;
    void *samplers[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
    struct pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   bool nir_shaders;                  /* the screen takes NIR only (the PowerVR Gallium driver) */
+   void *fs_current;                  /* the pixel shader state bound in the driver */
+   void *default_sampler;             /* the D3D default sampler, bound to every slot the application left empty */
+   unsigned max_samplers[MESA_SHADER_STAGES];        /* how many slots the screen has per stage */
+   unsigned max_sampler_views[MESA_SHADER_STAGES];
 
    void *empty_fs;
    struct Shader *sunxi_ps;           /* bound pixel shader, for the draw trace */

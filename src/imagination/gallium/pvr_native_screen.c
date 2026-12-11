@@ -961,7 +961,10 @@ native_compute_image_format(enum pipe_format format)
 enum {
    native_texel_buffer_alignment = 16,
    native_texel_buffer_width = 8192,
-   native_texel_buffer_elements = 65536,
+   /* The view is a strided image native_texel_buffer_width wide, and an
+    * image can be 16384 rows high: 2^27 elements, which is also what
+    * Direct3D 10 requires of a buffer view. */
+   native_texel_buffer_elements = native_texel_buffer_width * 16384,
 };
 
 static bool native_shareable_color_format(enum pipe_format format)
@@ -1687,7 +1690,17 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    }
    /* The sampler switches to raw texels when either logical dimension
     * falls below one complete block. Both layouts share one allocation. */
-   bool compressed_mips = templ->target == PIPE_TEXTURE_2D && templ->last_level &&
+   /* Keep every private image uncompressed. On the A733 under Windows a
+    * render that samples a compressed image returns a few texels that are
+    * off by one bit, differently on every pass, and the firmware sometimes
+    * reports a fragment lockup; uncompressed images are exact. Until that is
+    * understood compression is opt-in there (PVR_NATIVE_NO_FBC=0). */
+#ifdef _WIN32
+   const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", true);
+#else
+   const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", false);
+#endif
+   bool compressed_mips = !no_fbc && templ->target == PIPE_TEXTURE_2D && templ->last_level &&
       templ->format == PIPE_FORMAT_R8G8B8A8_UNORM && (bind & private_color) == private_color &&
       !(bind & (external | PIPE_BIND_SHADER_IMAGE)) && samples == 1 &&
       !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
@@ -1720,7 +1733,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       res->compression_header = align(base_body / 32, page_size);
       size = align(res->compression_header + native_image_offset(res, templ->last_level + 1, 0), page_size);
       res->pending_clear = res->pristine_clear = true;
-   } else if (templ->target == PIPE_TEXTURE_2D && !templ->last_level &&
+   } else if (!no_fbc && templ->target == PIPE_TEXTURE_2D && !templ->last_level &&
               templ->format == PIPE_FORMAT_Z24X8_UNORM && samples == 1 &&
               (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & (external | PIPE_BIND_SHADER_IMAGE)) &&
               MIN2(templ->width0, templ->height0) >= 32 &&
@@ -1730,7 +1743,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        * contents disposable. Both layouts live in the same private BO. */
       res->depth_header = align(size / 32, page_size);
       size += res->depth_header;
-   } else if (!scanout_fbc && !volume &&
+   } else if (!no_fbc && !scanout_fbc && !volume &&
        (compress_rgbx || templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
        (!(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) || compress_sampled_color) &&
        !(bind & PIPE_BIND_SHADER_IMAGE) &&

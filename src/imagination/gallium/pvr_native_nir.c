@@ -2664,6 +2664,10 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
 
    pco_data v = {0}, g = {0}, f = {0};
    v.common.native_texture_fetch = g.common.native_texture_fetch = f.common.native_texture_fetch = true;
+#ifdef _WIN32
+   /* Direct3D defines a Load outside the resource as zero. */
+   v.common.robust_image_access = g.common.robust_image_access = f.common.robust_image_access = true;
+#endif
    if (!geometry && !vertex->info.has_transform_feedback_varyings)
       v.vs.uniform_input_words = vertex_constant_dwords;
    memcpy(v.vs.attrib_formats, attributes, sizeof(v.vs.attrib_formats));

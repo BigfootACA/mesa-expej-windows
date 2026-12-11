@@ -114,6 +114,7 @@ SunxiRedPsBegin(Device *pDevice)
    if (!fs)
       return false;
    pDevice->pipe->bind_fs_state(pDevice->pipe, fs);
+   pDevice->fs_current = fs;
    return true;
 }
 
@@ -121,8 +122,7 @@ static void
 SunxiRedPsEnd(Device *pDevice, bool red)
 {
    if (red)
-      pDevice->pipe->bind_fs_state(pDevice->pipe,
-                                   pDevice->sunxi_ps ? pDevice->sunxi_ps->handle : pDevice->empty_fs);
+      BindPixelShader(pDevice);
 }
 
 static unsigned
@@ -485,6 +485,8 @@ ResolveState(Device *pDevice)
    }
    if (SunxiDrawLogEnabled())
       SunxiLogDrawInputs(pDevice);
+   /* The blend state may have changed which pixel shader variant is needed. */
+   BindPixelShader(pDevice);
    /* Debug: SUNXI_DRAWFLUSH=1 (test processes only) finishes all earlier GPU
     * work before every draw, so consecutive draws never overlap. */
    static int drawflush = -1;
@@ -601,11 +603,26 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
    SunxiDrawLog("Draw mode=%u count=%u start=%u\n", (unsigned)pDevice->primitive,
                 VertexCount, StartVertexLocation);
    const bool sunxi_red = SunxiRedPsBegin(pDevice);
-   util_draw_arrays(pDevice->pipe,
-                    pDevice->primitive,
-                    StartVertexLocation,
-                    VertexCount);
+   /* Through cso: on the PowerVR screen u_vbuf converts vertex formats. */
+   cso_draw_arrays(pDevice->cso,
+                   pDevice->primitive,
+                   StartVertexLocation,
+                   VertexCount);
    SunxiRedPsEnd(pDevice, sunxi_red);
+}
+
+
+/*
+ * The cut index restarts a strip. Direct3D also defines it for lists (it
+ * drops the primitive it lands in), but a driver that cannot restart the
+ * current primitive type rejects the whole draw, so there the index is drawn
+ * as an ordinary one. Lists with a cut index in them are not expected.
+ */
+static bool
+SunxiRestartSupported(const Device *pDevice)
+{
+   return (pDevice->pipe->screen->caps.supported_prim_modes_with_restart &
+           BITFIELD_BIT(pDevice->primitive)) != 0;
 }
 
 
@@ -655,7 +672,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
    draw.count = IndexCount;
    info.index.resource = null_ib ? null_ib : pDevice->index_buffer;
    draw.index_bias = BaseVertexLocation;
-   info.primitive_restart = true;
+   info.primitive_restart = SunxiRestartSupported(pDevice);
    info.restart_index = restart_index;
 
    SunxiDrawLog("Draw%s mode=%u count=%u start=%u bias=%d isize=%u inst=%u/%u\n",
@@ -663,7 +680,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
                 draw.start, info.index_size ? draw.index_bias : 0,
                 info.index_size, info.start_instance, info.instance_count);
    const bool sunxi_red = SunxiRedPsBegin(pDevice);
-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
+   cso_draw_vbo(pDevice->cso, &info, 0, NULL, &draw, 1);
    SunxiRedPsEnd(pDevice, sunxi_red);
 
    if (null_ib) {
@@ -704,12 +721,12 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    SunxiDrawLog("DrawInstanced mode=%u\n", (unsigned)pDevice->primitive);
    const bool sunxi_red = SunxiRedPsBegin(pDevice);
-   util_draw_arrays_instanced(pDevice->pipe,
-                              pDevice->primitive,
-                              StartVertexLocation,
-                              VertexCountPerInstance,
-                              StartInstanceLocation,
-                              InstanceCount);
+   cso_draw_arrays_instanced(pDevice->cso,
+                             pDevice->primitive,
+                             StartVertexLocation,
+                             VertexCountPerInstance,
+                             StartInstanceLocation,
+                             InstanceCount);
    SunxiRedPsEnd(pDevice, sunxi_red);
 }
 
@@ -769,7 +786,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
    draw.index_bias = BaseVertexLocation;
    info.start_instance = StartInstanceLocation;
    info.instance_count = InstanceCount;
-   info.primitive_restart = true;
+   info.primitive_restart = SunxiRestartSupported(pDevice);
    info.restart_index = restart_index;
 
    SunxiDrawLog("Draw%s mode=%u count=%u start=%u bias=%d isize=%u inst=%u/%u\n",
@@ -777,7 +794,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
                 draw.start, info.index_size ? draw.index_bias : 0,
                 info.index_size, info.start_instance, info.instance_count);
    const bool sunxi_red = SunxiRedPsBegin(pDevice);
-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
+   cso_draw_vbo(pDevice->cso, &info, 0, NULL, &draw, 1);
    SunxiRedPsEnd(pDevice, sunxi_red);
 
    if (null_ib) {
@@ -826,5 +843,5 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
    memset(&indirect, 0, sizeof indirect);
    indirect.count_from_stream_output = pDevice->draw_so_target;
 
-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, NULL, 1);
+   cso_draw_vbo(pDevice->cso, &info, 0, &indirect, NULL, 1);
 }

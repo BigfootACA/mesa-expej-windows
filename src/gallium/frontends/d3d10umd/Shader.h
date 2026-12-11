@@ -41,11 +41,21 @@ struct Shader;
 void *
 CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
-                  const struct pipe_shader_state *state);
+                  const struct pipe_shader_state *state,
+                  bool dual_source = false);
+
+void
+BindPixelShader(Device *pDevice);
 
 void *
 CreateEmptyShader(Device *pDevice,
                   mesa_shader_stage processor);
+
+void *
+CreateDefaultSampler(Device *pDevice);
+
+void
+BindSamplers(Device *pDevice, mesa_shader_stage shader_type);
 
 void
 DeleteEmptyShader(Device *pDevice,

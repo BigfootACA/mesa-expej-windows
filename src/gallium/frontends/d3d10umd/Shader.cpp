@@ -42,7 +42,10 @@
 
 #include "tgsi/tgsi_ureg.h"
 #include "nir/tgsi_to_nir.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "util/u_gen_mipmap.h"
+#include "util/u_dual_blend.h"
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
 #include <stdlib.h>
@@ -60,21 +63,71 @@
  * ----------------------------------------------------------------------
  */
 
+/*
+ * SV_VertexID counts from zero whatever the first vertex or the base vertex
+ * of the draw is. The PowerVR compiler has only the vertex id that includes
+ * them. The two are the same for a draw that starts at vertex 0 with base
+ * vertex 0, which is what the shaders that use the id (full screen
+ * triangles) are drawn with.
+ * TODO: rebase the vertex buffers of any other draw of such a shader.
+ */
+static bool
+LowerVertexIdZeroBase(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id_zero_base)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_vertex_id(b));
+   return true;
+}
+
+
 void *
 CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
-                  const struct pipe_shader_state *state)
+                  const struct pipe_shader_state *state,
+                  bool dual_source)
 {
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_shader_state create = *state;
 
    if (!(pipe->screen->shader_caps[processor].supported_irs &
          (1 << PIPE_SHADER_IR_TGSI))) {
-      create.type = PIPE_SHADER_IR_NIR;
-      create.ir.nir = tgsi_to_nir(state->tokens, pipe->screen, false);
-      create.tokens = NULL;
-      if (!create.ir.nir)
+      nir_shader *nir = (nir_shader *)tgsi_to_nir(state->tokens, pipe->screen, false);
+      if (!nir)
          return NULL;
+      nir_shader_intrinsics_pass(nir, LowerVertexIdZeroBase,
+                                 nir_metadata_control_flow, NULL);
+      /* The translation from TGSI samples every texture with the sampler of
+       * the texture's own slot, but leaves sampler 0 on the instructions that
+       * take no sampler (Load and the size queries). The PowerVR compiler
+       * wants the two indices equal on every instruction. */
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex) {
+                  nir_tex_instr *tex = nir_instr_as_tex(instr);
+                  tex->sampler_index = tex->texture_index;
+               }
+            }
+         }
+      }
+      /* The translation from TGSI makes the second colour output a second
+       * render target. With a dual-source blend state it is the second
+       * input of the blend of render target 0 instead. */
+      if (dual_source && processor == MESA_SHADER_FRAGMENT) {
+         nir_foreach_shader_out_variable(var, nir) {
+            if (var->data.location == FRAG_RESULT_DATA1) {
+               var->data.location = FRAG_RESULT_DATA0;
+               var->data.index = 1;
+            }
+         }
+      }
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      create.type = PIPE_SHADER_IR_NIR;
+      create.ir.nir = nir;
+      create.tokens = NULL;
    }
 
    switch (processor) {
@@ -244,7 +297,56 @@ SetSamplers(mesa_shader_stage shader_type,     // IN
       SunxiDrawLog("SetSampler stage=%u slot=%u cso=%p\n", (unsigned)shader_type, Offset + i, samplers[Offset + i]);
    }
 
-   pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);
+   BindSamplers(pDevice, shader_type);
+}
+
+
+/*
+ * Bind the samplers of one stage. A slot the application left empty samples
+ * with the D3D default sampler state, and a driver is given no more slots
+ * than it has: one that is handed more can ignore the whole call.
+ */
+void
+BindSamplers(Device *pDevice, mesa_shader_stage shader_type)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   const unsigned count = pDevice->max_samplers[shader_type];
+   void *bound[PIPE_MAX_SAMPLERS];
+
+   for (unsigned i = 0; i < count; i++) {
+      void *sampler = pDevice->samplers[shader_type][i];
+      bound[i] = sampler ? sampler : pDevice->default_sampler;
+   }
+   if (count)
+      pipe->bind_sampler_states(pipe, shader_type, 0, count, bound);
+}
+
+
+/*
+ * The sampler state of a slot that has no sampler object
+ * (D3D10_SAMPLER_DESC defaults).
+ */
+void *
+CreateDefaultSampler(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_sampler_state state;
+
+   memset(&state, 0, sizeof state);
+   state.seamless_cube_map = 1;
+   state.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   state.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   state.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   state.min_img_filter = PIPE_TEX_FILTER_LINEAR;
+   state.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+   state.min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
+   state.min_lod = 0.0f;
+   state.max_lod = FLT_MAX;
+   state.border_color.f[0] = 1.0f;
+   state.border_color.f[1] = 1.0f;
+   state.border_color.f[2] = 1.0f;
+   state.border_color.f[3] = 1.0f;
+   return pipe->create_sampler_state(pipe, &state);
 }
 
 
@@ -296,8 +398,9 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
     * XXX: Now that the semantics are actually the same in gallium, should
     * probably think about not updating all always... It should just work.
     */
-   pipe->set_sampler_views(pipe, shader_type, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS,
-                           0, sampler_views);
+   if (pDevice->max_sampler_views[shader_type])
+      pipe->set_sampler_views(pipe, shader_type, 0, pDevice->max_sampler_views[shader_type],
+                              0, sampler_views);
 }
 
 
@@ -343,6 +446,19 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
+
+   if (pShader->type == MESA_SHADER_FRAGMENT) {
+      Device *pDevice = CastDevice(hDevice);
+      /* A deleted state must not stay bound in the driver. */
+      if (pDevice->fs_current &&
+          (pDevice->fs_current == pShader->handle || pDevice->fs_current == pShader->handle_dual)) {
+         pipe->bind_fs_state(pipe, pDevice->empty_fs);
+         pDevice->fs_current = pDevice->empty_fs;
+      }
+      if (pShader->handle_dual)
+         pipe->delete_fs_state(pipe, pShader->handle_dual);
+      pShader->handle_dual = NULL;
+   }
 
    if (pShader->handle) {
       switch (pShader->type) {
@@ -1063,6 +1179,7 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pShader->type = MESA_SHADER_FRAGMENT;
    pShader->output_resolved = true;
+   pShader->handle_dual = NULL;
    /* pShaderCode[1] is the length in DWORDs; kept for the draw trace dump */
    pShader->sunxi_code = (unsigned *)malloc(pShaderCode[1] * sizeof(unsigned));
    if (pShader->sunxi_code)
@@ -1095,15 +1212,39 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
-   struct pipe_context *pipe = pDevice->pipe;
    void *state = CastPipeShader(hShader);
 
    pDevice->sunxi_ps = state ? CastShader(hShader) : NULL;
-   if (!state) {
-      state = pDevice->empty_fs;
+   BindPixelShader(pDevice);
+}
+
+
+/*
+ * Bind the pixel shader state that goes with the bound pixel shader and
+ * blend state. A screen that takes NIR needs to be told in the shader that
+ * its second colour output feeds a dual-source blend; that variant is made
+ * the first time the shader is drawn with such a blend state. Called when
+ * the pixel shader changes and before every draw.
+ */
+void
+BindPixelShader(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *ps = pDevice->sunxi_ps;
+   void *state = ps && ps->handle ? ps->handle : pDevice->empty_fs;
+
+   if (pDevice->nir_shaders && ps && ps->handle && ps->state.tokens && pDevice->sunxi_blend &&
+       util_blend_state_is_dual(&pDevice->sunxi_blend->sunxi_desc, 0)) {
+      if (!ps->handle_dual)
+         ps->handle_dual = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, true);
+      if (ps->handle_dual)
+         state = ps->handle_dual;
    }
 
-   pipe->bind_fs_state(pipe, state);
+   if (state != pDevice->fs_current) {
+      pipe->bind_fs_state(pipe, state);
+      pDevice->fs_current = state;
+   }
 }
 
 

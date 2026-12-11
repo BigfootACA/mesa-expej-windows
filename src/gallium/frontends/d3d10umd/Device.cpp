@@ -203,7 +203,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       cb.data = pDevice;
       pipe->set_device_reset_callback(pipe, &cb);
    }
-   pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
+   /* The PowerVR Gallium driver (NIR only) lacks vertex formats D3D needs
+    * (e.g. R8G8B8A8_UNORM): let u_vbuf translate them there. Zink keeps
+    * CSO_NO_VBUF. Draws go through cso_draw_* (Draw.cpp) either way. */
+   pDevice->cso = cso_create_context(pipe,
+      (screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs & (1 << PIPE_SHADER_IR_TGSI)) ?
+      CSO_NO_VBUF : 0);
    if (!pDevice->cso) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: cso_create_context returned NULL\n",
                   GetCurrentProcessId());
@@ -227,10 +232,26 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    pipe->bind_vs_state(pipe, pDevice->empty_vs);
    pipe->bind_fs_state(pipe, pDevice->empty_fs);
+   pDevice->fs_current = pDevice->empty_fs;
+   pDevice->nir_shaders = !(screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs &
+                            (1 << PIPE_SHADER_IR_TGSI));
    pDevice->velems_changed = true;   /* bind an (empty) vertex element state before the first draw */
 
    pDevice->max_dual_source_render_targets =
          screen->caps.max_dual_source_render_targets;
+
+   /* Every sampler slot starts with the D3D default sampler. */
+   pDevice->default_sampler = CreateDefaultSampler(pDevice);
+   static const mesa_shader_stage sampler_stages[] = {
+      MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY, MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(sampler_stages); i++) {
+      const mesa_shader_stage stage = sampler_stages[i];
+      const struct pipe_shader_caps *caps = &screen->shader_caps[stage];
+      pDevice->max_samplers[stage] = MIN2(caps->max_texture_samplers, PIPE_MAX_SAMPLERS);
+      pDevice->max_sampler_views[stage] = MIN2(caps->max_sampler_views, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+      BindSamplers(pDevice, stage);
+   }
 
    pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
    pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
@@ -469,13 +490,20 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    pipe_resource_reference(&pDevice->index_buffer, NULL);
 
    static struct pipe_sampler_view * sampler_views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   static void * no_samplers[PIPE_MAX_SAMPLERS];
    memset(sampler_views, 0, sizeof sampler_views);
-   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
-   pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
-   pipe->set_sampler_views(pipe, MESA_SHADER_GEOMETRY, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
+   static const mesa_shader_stage sampler_stages[] = {
+      MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY,
+   };
+   for (i = 0; i < ARRAY_SIZE(sampler_stages); i++) {
+      const mesa_shader_stage stage = sampler_stages[i];
+      if (pDevice->max_sampler_views[stage])
+         pipe->set_sampler_views(pipe, stage, 0, pDevice->max_sampler_views[stage], 0, sampler_views);
+      if (pDevice->max_samplers[stage])
+         pipe->bind_sampler_states(pipe, stage, 0, pDevice->max_samplers[stage], no_samplers);
+   }
+   if (pDevice->default_sampler)
+      pipe->delete_sampler_state(pipe, pDevice->default_sampler);
 
    pipe->destroy(pipe);
 

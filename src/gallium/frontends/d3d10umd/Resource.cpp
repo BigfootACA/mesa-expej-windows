@@ -973,6 +973,18 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    templat.bind       = translate_resource_flags(pCreateResource->BindFlags);
    templat.usage      = translate_resource_usage(pCreateResource->Usage);
 
+   /* Direct3D lets any DEFAULT texture be the destination of a copy or of a
+    * multisample resolve. The PowerVR Gallium driver does those on the GPU
+    * only into an image it can render to, and loses the device otherwise. */
+   if (!(screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs & (1 << PIPE_SHADER_IR_TGSI)) &&
+       templat.target != PIPE_BUFFER && templat.usage == PIPE_USAGE_DEFAULT &&
+       templat.nr_samples <= 1 && !(templat.bind & PIPE_BIND_DEPTH_STENCIL) &&
+       !util_format_is_depth_or_stencil(templat.format) &&
+       screen->is_format_supported(screen, templat.format, templat.target,
+                                   templat.nr_samples, templat.nr_storage_samples,
+                                   templat.bind | PIPE_BIND_RENDER_TARGET))
+      templat.bind |= PIPE_BIND_RENDER_TARGET;
+
    if (templat.target != PIPE_BUFFER) {
       if (!screen->is_format_supported(screen,
                                        templat.format,
