@@ -204,6 +204,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                       FLOAT pColorRGBA[4])                           // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    SunxiRtvFollowResource(CastRenderTargetView(hRenderTargetView));
@@ -822,6 +823,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
                  D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView)          // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
 
    Device *pDevice = CastDevice(hDevice);
 

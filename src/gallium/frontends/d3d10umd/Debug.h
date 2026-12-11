@@ -66,6 +66,15 @@ enum SunxiFrameStage {
    SUNXI_FT_PRESENT_FLUSH,  /* Present: flush of the frame */
    SUNXI_FT_PRESENT_PUBLISH,/* Present: surfaces to the WDDM allocations and the share store */
    SUNXI_FT_PRESENT_CB,     /* Present: the runtime's present callback */
+   SUNXI_FT_BIND,           /* SetShaderResources, SetRenderTargets, ClearRenderTargetView */
+   SUNXI_FT_UPDATE,         /* ResourceUpdateSubResourceUP */
+   /*
+    * From here on: time that is already inside one of the stages above (or
+    * may be), traced on a line of its own and not part of the sum.
+    */
+   SUNXI_FT_INSIDE_FIRST,
+   SUNXI_FT_CONSUME = SUNXI_FT_INSIDE_FIRST, /* SunxiWddmSyncResourceFromAlloc: a surface of another process */
+   SUNXI_FT_PUBLISH,        /* SunxiWddmSyncResourceToAlloc: a surface for other processes, wherever it is called */
    SUNXI_FT_COUNT
 };
 

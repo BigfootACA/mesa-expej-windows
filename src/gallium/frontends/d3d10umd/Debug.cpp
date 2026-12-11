@@ -246,32 +246,59 @@ SunxiFrameTimePresent(void)
    uint64_t stats[4] = { 0, 0, 0, 0 };
    pvr_native_os_stats(stats);
 
+   /*
+    * CPU time, in 100 ns: of the thread that presents, and of all threads
+    * of the process. A presenting thread whose CPU time is far below the
+    * period spends the rest waiting (for the GPU, for DWM, for vsync).
+    */
+   static LONG64 s_lastThreadCpu, s_lastProcessCpu;
+   LONG64 threadCpu = 0, processCpu = 0;
+   {
+      FILETIME c, e, k, u;
+      if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
+         threadCpu = (((LONG64)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+                     (((LONG64)u.dwHighDateTime << 32) | u.dwLowDateTime);
+      if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u))
+         processCpu = (((LONG64)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+                      (((LONG64)u.dwHighDateTime << 32) | u.dwLowDateTime);
+   }
+
    if (s_lastAt) {
       LARGE_INTEGER freq;
       QueryPerformanceFrequency(&freq);
       const double us = 1e6 / (double)freq.QuadPart / every;
-      double t[SUNXI_FT_COUNT], sum = 0.0;
+      double t[SUNXI_FT_COUNT], c[SUNXI_FT_COUNT], sum = 0.0;
       for (unsigned i = 0; i < SUNXI_FT_COUNT; ++i) {
          t[i] = (double)(ticks[i] - s_lastTicks[i]) * us;
-         sum += t[i];
+         c[i] = (double)(calls[i] - s_lastCalls[i]) / every;
+         if (i < SUNXI_FT_INSIDE_FIRST)
+            sum += t[i];
       }
       const double period = (double)(now - s_lastAt) * us;
-      sunxi_trace_printf("FRTIME pid=%lu n=%ld per frame us: period=%.0f (%.1f fps) "
-                         "draw=%.0f x%.1f flush=%.0f x%.1f map=%.0f x%.1f copy=%.0f x%.1f rotate=%.0f "
-                         "present-flush=%.0f present-publish=%.0f present-cb=%.0f other=%.0f; "
-                         "GPU: jobs %.1f, waits %.1f taking %.0f us, kernel waits %.1f\n",
-                         GetCurrentProcessId(), n, period, period > 0.0 ? 1e6 / period : 0.0,
-                         t[SUNXI_FT_DRAW], (double)(calls[SUNXI_FT_DRAW] - s_lastCalls[SUNXI_FT_DRAW]) / every,
-                         t[SUNXI_FT_FLUSH], (double)(calls[SUNXI_FT_FLUSH] - s_lastCalls[SUNXI_FT_FLUSH]) / every,
-                         t[SUNXI_FT_MAP], (double)(calls[SUNXI_FT_MAP] - s_lastCalls[SUNXI_FT_MAP]) / every,
-                         t[SUNXI_FT_COPY], (double)(calls[SUNXI_FT_COPY] - s_lastCalls[SUNXI_FT_COPY]) / every,
-                         t[SUNXI_FT_ROTATE], t[SUNXI_FT_PRESENT_FLUSH], t[SUNXI_FT_PRESENT_PUBLISH],
+      const unsigned long pid = GetCurrentProcessId();
+      /* Three lines: the ETW consumer cuts a line at about 220 characters. */
+      sunxi_trace_printf("FRTIME pid=%lu n=%ld us/frame: period=%.0f (%.1f fps) draw=%.0f x%.1f flush=%.0f x%.1f "
+                         "map=%.0f x%.1f copy=%.0f x%.1f bind=%.0f x%.1f update=%.0f x%.1f\n",
+                         pid, n, period, period > 0.0 ? 1e6 / period : 0.0,
+                         t[SUNXI_FT_DRAW], c[SUNXI_FT_DRAW], t[SUNXI_FT_FLUSH], c[SUNXI_FT_FLUSH],
+                         t[SUNXI_FT_MAP], c[SUNXI_FT_MAP], t[SUNXI_FT_COPY], c[SUNXI_FT_COPY],
+                         t[SUNXI_FT_BIND], c[SUNXI_FT_BIND], t[SUNXI_FT_UPDATE], c[SUNXI_FT_UPDATE]);
+      sunxi_trace_printf("FRTIME2 pid=%lu n=%ld us/frame: rotate=%.0f present-flush=%.0f present-publish=%.0f "
+                         "present-cb=%.0f other=%.0f; cpu: this thread %.0f, process %.0f\n",
+                         pid, n, t[SUNXI_FT_ROTATE], t[SUNXI_FT_PRESENT_FLUSH], t[SUNXI_FT_PRESENT_PUBLISH],
                          t[SUNXI_FT_PRESENT_CB], period - sum,
+                         (double)(threadCpu - s_lastThreadCpu) / 10.0 / every,
+                         (double)(processCpu - s_lastProcessCpu) / 10.0 / every);
+      sunxi_trace_printf("FRTIME3 pid=%lu n=%ld us/frame, inside the stages: consume=%.0f x%.1f publish=%.0f x%.1f; "
+                         "GPU: jobs %.1f, waits %.1f taking %.0f us, kernel waits %.1f\n",
+                         pid, n, t[SUNXI_FT_CONSUME], c[SUNXI_FT_CONSUME], t[SUNXI_FT_PUBLISH], c[SUNXI_FT_PUBLISH],
                          (double)(stats[0] - s_lastStats[0]) / every,
                          (double)(stats[1] - s_lastStats[1]) / every,
                          (double)(stats[2] - s_lastStats[2]) / every,
                          (double)(stats[3] - s_lastStats[3]) / every);
    }
+   s_lastThreadCpu = threadCpu;
+   s_lastProcessCpu = processCpu;
    s_lastAt = now;
    for (unsigned i = 0; i < SUNXI_FT_COUNT; ++i) {
       s_lastTicks[i] = ticks[i];

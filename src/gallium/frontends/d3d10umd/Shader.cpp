@@ -373,6 +373,7 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
                    UINT NumViews,                                              // IN
                    const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)  // IN
 {
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 

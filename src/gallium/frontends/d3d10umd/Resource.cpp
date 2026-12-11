@@ -429,6 +429,7 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
 void
 SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
 {
+   SunxiFrameTimer frameTimer(SUNXI_FT_PUBLISH);
    if (!pDevice || !pResource || !pDevice->has_wddm_context ||
        !pResource->hAllocation || !pResource->resource || pResource->buffer ||
        !pDevice->KTCallbacks.pfnLockCb || !pDevice->KTCallbacks.pfnUnlockCb) {
@@ -548,6 +549,7 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
 void
 SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource)
 {
+   SunxiFrameTimer frameTimer(SUNXI_FT_CONSUME);
    static volatile LONG s_diagSkip;
    if (!pDevice || !pResource || !pDevice->has_wddm_context ||
        !pResource->hAllocation || !pResource->resource || pResource->buffer ||
@@ -2095,6 +2097,7 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
                             UINT DepthPitch)                         // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_UPDATE);
 
    Device *pDevice = CastDevice(hDevice);
    if (!CheckPredicate(pDevice)) {
