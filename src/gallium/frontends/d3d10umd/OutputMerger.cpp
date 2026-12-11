@@ -170,6 +170,34 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
  * ----------------------------------------------------------------------
  */
 
+/*
+ * Clear a whole view on a driver that has no clear_render_target /
+ * clear_depth_stencil (the PowerVR Gallium driver): make the view the
+ * framebuffer for one clear, then bind the device's framebuffer again.
+ */
+static void
+SunxiClearView(Device *pDevice, struct pipe_surface *surface, unsigned buffers,
+               const union pipe_color_union *color, double depth, unsigned stencil)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_framebuffer_state fb;
+
+   memset(&fb, 0, sizeof fb);
+   fb.width = pipe_surface_width(surface);
+   fb.height = pipe_surface_height(surface);
+   if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
+      fb.zsbuf = *surface;
+   } else {
+      fb.cbufs[0] = *surface;
+      fb.nr_cbufs = 1;
+   }
+
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, buffers, ~0u, 0xff, NULL, color, depth, stencil);
+   pipe->set_framebuffer_state(pipe, &pDevice->fb);
+}
+
+
 void APIENTRY
 ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                       D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
@@ -235,13 +263,16 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
       clear_color.f[3] = pColorRGBA[3];
    }
 
-   pipe->clear_render_target(pipe,
-                             surface,
-                             &clear_color,
-                             0, 0,
-                             pipe_surface_width(surface),
-                             pipe_surface_height(surface),
-                             true);
+   if (pipe->clear_render_target)
+      pipe->clear_render_target(pipe,
+                                surface,
+                                &clear_color,
+                                0, 0,
+                                pipe_surface_width(surface),
+                                pipe_surface_height(surface),
+                                true);
+   else
+      SunxiClearView(CastDevice(hDevice), surface, PIPE_CLEAR_COLOR0, &clear_color, 0.0, 0);
 
    /*
     * A cleared shared surface has new content. While bound as a render
@@ -402,15 +433,18 @@ ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,                      // IN
       flags |= PIPE_CLEAR_STENCIL;
    }
 
-   pipe->clear_depth_stencil(pipe,
-                             surface,
-                             flags,
-                             Depth,
-                             Stencil,
-                             0, 0,
-                             pipe_surface_width(surface),
-                             pipe_surface_height(surface),
-                             true);
+   if (pipe->clear_depth_stencil)
+      pipe->clear_depth_stencil(pipe,
+                                surface,
+                                flags,
+                                Depth,
+                                Stencil,
+                                0, 0,
+                                pipe_surface_width(surface),
+                                pipe_surface_height(surface),
+                                true);
+   else if (flags)
+      SunxiClearView(CastDevice(hDevice), surface, flags, NULL, Depth, Stencil);
 }
 
 

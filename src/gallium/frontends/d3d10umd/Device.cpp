@@ -185,6 +185,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    }
 
    AcquireSRWLockExclusive(&g_ctxCreateLock);
+   FormatSetScreen(screen);
+
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    ReleaseSRWLockExclusive(&g_ctxCreateLock);
    if (!pipe) {

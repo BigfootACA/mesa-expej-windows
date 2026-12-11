@@ -955,7 +955,9 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
       assert(pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER);
-      templat.format = PIPE_FORMAT_R8_UINT;
+      /* Gallium's format of untyped buffer storage; the PowerVR Gallium
+       * driver takes no other. */
+      templat.format = PIPE_FORMAT_R8_UNORM;
    } else {
       BOOL bindDepthStencil = !!(pCreateResource->BindFlags & D3D10_DDI_BIND_DEPTH_STENCIL);
       templat.format = FormatTranslate(pCreateResource->Format, bindDepthStencil);

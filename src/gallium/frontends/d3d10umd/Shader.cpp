@@ -1279,6 +1279,8 @@ CreateShaderResourceView(
    u_sampler_view_default_template(&desc,
                                    resource,
                                    format);
+   if (FormatViewOpaque(pCreateSRView->Format))
+      desc.swizzle_a = PIPE_SWIZZLE_1;
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -1361,6 +1363,8 @@ CreateShaderResourceView1(
    u_sampler_view_default_template(&desc,
                                    resource,
                                    format);
+   if (FormatViewOpaque(pCreateSRView->Format))
+      desc.swizzle_a = PIPE_SWIZZLE_1;
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {

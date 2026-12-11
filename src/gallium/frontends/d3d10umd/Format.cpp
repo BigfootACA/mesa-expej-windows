@@ -43,6 +43,27 @@
 #define HAVE_SRGB 1
 
 
+/* What DXGI_FORMAT_B8G8R8X8_UNORM_SRGB is stored as. The D3D10.1 runtime
+ * refuses a device without it, so a screen that has no such format stores
+ * it with an alpha channel, and shader views of it read alpha as one
+ * (FormatViewOpaque). */
+static enum pipe_format s_bgrx_srgb = PIPE_FORMAT_B8G8R8X8_SRGB;
+
+void
+FormatSetScreen(struct pipe_screen *screen)
+{
+   if (!screen->is_format_supported(screen, PIPE_FORMAT_B8G8R8X8_SRGB, PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET))
+      s_bgrx_srgb = PIPE_FORMAT_B8G8R8A8_SRGB;
+}
+
+bool
+FormatViewOpaque(DXGI_FORMAT Format)
+{
+   return Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
+
 enum pipe_format
 FormatTranslate(DXGI_FORMAT Format, BOOL depth)
 {
@@ -260,7 +281,7 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
       return PIPE_FORMAT_B8G8R8X8_UNORM;
    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
 #if HAVE_SRGB
-      return PIPE_FORMAT_B8G8R8X8_SRGB;
+      return s_bgrx_srgb;
 #else
       return PIPE_FORMAT_B8G8R8X8_UNORM;
 #endif

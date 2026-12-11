@@ -48,6 +48,13 @@
 int pvr_native_os_clock_gettime(int clock, struct timespec *now);
 #define clock_gettime pvr_native_os_clock_gettime
 
+/* The driver reports what it rejects (a draw, a submission) on stderr, which
+ * a service such as DWM does not have: stderr output goes to the trace. */
+int pvr_native_os_fprintf(FILE *stream, const char *format, ...);
+#ifndef PVR_NATIVE_WIN32_NO_REDIRECT
+#define fprintf pvr_native_os_fprintf
+#endif
+
 void *pvr_native_os_memmem(const void *haystack, size_t haystack_len, const void *needle,
                            size_t needle_len);
 #define memmem pvr_native_os_memmem

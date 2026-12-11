@@ -155,6 +155,19 @@ static void trace(const char *format, ...)
    sunxi_trace_write(line);
 }
 
+int pvr_native_os_fprintf(FILE *stream, const char *format, ...)
+{
+   char line[512];
+   va_list args;
+   va_start(args, format);
+   const int length = vsnprintf(line, sizeof(line), format, args);
+   va_end(args);
+   if (stream != stderr)
+      return fputs(line, stream) < 0 ? -1 : length;
+   trace("%s", line);
+   return length;
+}
+
 static int nt_errno(int32_t status)
 {
    switch ((uint32_t)status) {

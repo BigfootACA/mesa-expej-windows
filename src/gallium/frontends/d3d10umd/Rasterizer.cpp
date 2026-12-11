@@ -79,12 +79,20 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
       states[i].translate[0] = half_width + x;
       states[i].translate[1] = half_height + y;
       states[i].translate[2] = z;
+
+      states[i].swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+      states[i].swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+      states[i].swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+      states[i].swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
    }
    if (ClearViewports) {
       memset(states + NumViewports, 0,
              sizeof(struct pipe_viewport_state) * ClearViewports);
    }
-   pipe->set_viewport_states(pipe, 0, NumViewports + ClearViewports,
+   /* The runtime always sets all 16; a screen with fewer gets its own. */
+   pipe->set_viewport_states(pipe, 0,
+                             MIN2(NumViewports + ClearViewports,
+                                  (UINT)pipe->screen->caps.max_viewports),
                              states);
    if (NumViewports)
       SunxiDrawLog("SetViewports n=%u clear=%u vp0=%.1f,%.1f %.1fx%.1f depth=%.3f..%.3f\n", NumViewports,
@@ -132,7 +140,9 @@ SetScissorRects(D3D10DDI_HDEVICE hDevice,                            // IN
       memset(states + NumScissorRects, 0,
              sizeof(struct pipe_scissor_state) * ClearScissorRects);
    }
-   pipe->set_scissor_states(pipe, 0, NumScissorRects + ClearScissorRects,
+   pipe->set_scissor_states(pipe, 0,
+                            MIN2(NumScissorRects + ClearScissorRects,
+                                 (UINT)pipe->screen->caps.max_viewports),
                             states);
    if (NumScissorRects)
       SunxiDrawLog("SetScissorRects n=%u clear=%u r0=%ld,%ld-%ld,%ld\n", NumScissorRects,

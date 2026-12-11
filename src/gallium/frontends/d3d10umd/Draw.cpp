@@ -538,7 +538,13 @@ ResolveState(Device *pDevice)
    update_velems(pDevice);
 
    if (pDevice->vbuffers_changed) {
-      cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
+      /* Up to the last slot that holds a buffer, as the interface asks; the
+       * PowerVR Gallium driver drops a set longer than its 16 slots. */
+      unsigned count = MIN2((unsigned)PIPE_MAX_ATTRIBS,
+                            (unsigned)pDevice->pipe->screen->caps.max_vertex_buffers);
+      while (count && !pDevice->vertex_buffers[count - 1].buffer.resource)
+         count--;
+      cso_set_vertex_buffers(pDevice->cso, count, pDevice->vertex_buffers);
       pDevice->vbuffers_changed = false;
    }
    return true;

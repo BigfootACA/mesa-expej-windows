@@ -38,6 +38,12 @@
 enum pipe_format
 FormatTranslate(DXGI_FORMAT Format, BOOL depth);
 
+void
+FormatSetScreen(struct pipe_screen *screen);
+
+bool
+FormatViewOpaque(DXGI_FORMAT Format);
+
 const char *
 FormatToName(DXGI_FORMAT Format);
 
