@@ -167,7 +167,12 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
       return E_OUTOFMEMORY;
    }
 
+   /* What starting a D3D program costs here (the first open in a process
+    * creates the screen; later ones share it). */
+   const ULONGLONG before = GetTickCount64();
    pAdaptor->screen = AcquireSharedScreen();
+   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: OpenAdapter #%u: screen in %llu ms\n", GetCurrentProcessId(),
+                      (unsigned)numAdapters, (unsigned long long)(GetTickCount64() - before));
    if (!pAdaptor->screen) {
       free(pAdaptor);
       --numAdapters;

@@ -188,11 +188,13 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       return E_OUTOFMEMORY;
    }
 
+   const ULONGLONG createStart = GetTickCount64();
    AcquireSRWLockExclusive(&g_ctxCreateLock);
    FormatSetScreen(screen);
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    ReleaseSRWLockExclusive(&g_ctxCreateLock);
+   const ULONGLONG contextDone = GetTickCount64();
    if (!pipe) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: context_create returned NULL (screen=%s)\n",
                   GetCurrentProcessId(), screen->get_name ? screen->get_name(screen) : "(null)");
@@ -426,6 +428,11 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource =
          _ResolveSharedResource;
    }
+
+   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateDevice took %llu ms: context %llu, the rest %llu\n",
+                      GetCurrentProcessId(), (unsigned long long)(GetTickCount64() - createStart),
+                      (unsigned long long)(contextDone - createStart),
+                      (unsigned long long)(GetTickCount64() - contextDone));
 
    static LONG s_devLog = 0;
    if (InterlockedIncrement(&s_devLog) <= 16) {
