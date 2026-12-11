@@ -586,6 +586,23 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       }
 #endif
    }
+
+#if SUPPORT_MSAA
+   /*
+    * The D3D10 DDI has no separate depth-stencil caps: multisampled depth
+    * buffers go through the same MULTISAMPLE_RENDERTARGET bit. It must agree
+    * with CheckMultisampleQualityLevels, which reports depth formats too;
+    * the runtime refused the device (DXGI_ERROR_DRIVER_INTERNAL_ERROR) while
+    * depth formats had quality levels but no multisample cap.
+    */
+   if (util_format_is_depth_or_stencil(format) &&
+       screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+                                   PIPE_BIND_DEPTH_STENCIL)) {
+      *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+   }
+#endif
 }
 
 
