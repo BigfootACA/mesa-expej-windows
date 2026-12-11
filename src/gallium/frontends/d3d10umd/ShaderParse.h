@@ -168,9 +168,27 @@ void
 Shader_opcode_free(struct Shader_opcode *opcode);
 
 
+/*
+ * Texture slot pairing. D3D10 binds shader resources (t#) and samplers (s#)
+ * independently and a shader may sample any t# with any s#; gallium drivers
+ * get one sampler view and one sampler per texture unit (tgsi_to_nir samples
+ * a view with the sampler of the same index). When a shader samples some t#
+ * with an s# of another index, the translator gives every (t#, s#) pair it
+ * uses a texture unit of its own and records here what to bind there.
+ * count == 0: identity (unit n = t# n and s# n).
+ */
+#define SHADER_MAX_TEX_SLOTS 16
+
+struct Shader_tex_slots {
+   unsigned count;
+   unsigned char view[SHADER_MAX_TEX_SLOTS];   /* t# bound at unit k */
+   signed char sampler[SHADER_MAX_TEX_SLOTS];  /* s# bound at unit k, -1: none used */
+};
+
 const struct tgsi_token *
 Shader_tgsi_translate(const unsigned *code,
-                      unsigned *output_mapping);
+                      unsigned *output_mapping,
+                      struct Shader_tex_slots *tex_slots);
 
 
 #ifdef __cplusplus

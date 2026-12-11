@@ -112,12 +112,29 @@ struct bo {
    unsigned map_count;
 };
 
+/*
+ * A removed adapter of an earlier generation, kept until the last of its
+ * device descriptors is closed (the screens on it are destroyed): then its
+ * handle is closed, which lets the kernel tear the old adapter instance down
+ * and give back its memory.
+ */
+struct old_generation {
+   unsigned generation;
+   SUNXI_WDDM_ADAPTER *adapter;     /* NULL: slot free */
+   struct hash_table_u64 *bos;
+   struct hash_table_u64 *maps;
+   struct hash_table_u64 *free_lists;
+};
+
+#define OLD_GENERATIONS 8
+
 static struct {
    SRWLOCK lock;
    SUNXI_WDDM_ADAPTER *adapter;
    /* Bumped when a removed adapter is replaced (see pvr_native_os_open):
     * descriptors from an older generation only get -ENODEV. */
    unsigned generation;
+   struct old_generation old[OLD_GENERATIONS];
    SUNXI_GPU_ESC_DEV_QUERY query;
    struct pvr_device_info info;
    struct fd_slot fds[FD_COUNT];
@@ -261,7 +278,9 @@ static bool fence_query(uint64_t seq)
 {
    uint64_t completed = 0;
    bool signaled = false;
-   if (!seq || SunxiWddmFenceQuery(g.adapter, seq, &completed, &signaled) < 0)
+   /* A removed adapter completes nothing more: report done, never wait. */
+   if (!seq || !g.adapter || InterlockedCompareExchange(&device_removed, 0, 0) ||
+       SunxiWddmFenceQuery(g.adapter, seq, &completed, &signaled) < 0)
       return true;
    return signaled;
 }
@@ -294,6 +313,42 @@ static int fd_alloc(enum fd_kind kind, struct fence fence)
    return -EMFILE;
 }
 
+/* Caller holds the lock. The device descriptors open on a generation. */
+static unsigned generation_fds(unsigned generation)
+{
+   unsigned count = 0;
+   for (unsigned i = 0; i < FD_COUNT; i++)
+      count += g.fds[i].kind == FD_DEVICE && g.fds[i].generation == generation;
+   return count;
+}
+
+/* Caller holds the lock. Takes an old generation that no descriptor uses
+ * any more out of g.old; the caller closes it with release_old_generation. */
+static bool take_unused_old_generation(unsigned generation, struct old_generation *out)
+{
+   for (unsigned i = 0; i < OLD_GENERATIONS; i++) {
+      if (g.old[i].adapter && g.old[i].generation == generation && !generation_fds(generation)) {
+         *out = g.old[i];
+         memset(&g.old[i], 0, sizeof(g.old[i]));
+         return true;
+      }
+   }
+   return false;
+}
+
+static void release_old_generation(struct old_generation *old)
+{
+   /* No escapes on the removed adapter (they can block while the kernel
+    * stops it); closing the handle frees what the generation still had. */
+   trace("pvr-native: closing the removed adapter of generation %u\n", old->generation);
+   hash_table_u64_foreach(old->bos, entry)
+      free(entry.data);
+   _mesa_hash_table_u64_destroy(old->bos);
+   _mesa_hash_table_u64_destroy(old->maps);
+   _mesa_hash_table_u64_destroy(old->free_lists);
+   SunxiWddmCloseAdapter(old->adapter);
+}
+
 bool pvr_native_os_device_removed(int fd)
 {
    lock();
@@ -306,13 +361,29 @@ bool pvr_native_os_device_removed(int fd)
 int pvr_native_os_open(void)
 {
    lock();
+   struct old_generation unused = { 0 };
    if (g.adapter && InterlockedCompareExchange(&device_removed, 0, 0)) {
       /* The adapter was removed: start a new generation on a fresh one.
-       * The old handle and its tables are left alone (leaked): screens of
-       * the old generation may still hold mappings into them, and their
-       * ioctls are refused from now on. */
+       * The old one is kept until its screens close their descriptors
+       * (pvr_native_os_close); their ioctls are refused from now on. */
       trace("pvr-native: replacing the removed adapter (generation %u)\n", g.generation + 1);
+      const struct old_generation old = {
+         .generation = g.generation, .adapter = g.adapter,
+         .bos = g.bos, .maps = g.maps, .free_lists = g.free_lists,
+      };
+      if (!generation_fds(g.generation)) {
+         unused = old;
+      } else {
+         unsigned i = 0;
+         while (i < OLD_GENERATIONS && g.old[i].adapter)
+            i++;
+         if (i < OLD_GENERATIONS)
+            g.old[i] = old;
+         else
+            trace("pvr-native: too many removed adapters in use, leaking generation %u\n", g.generation);
+      }
       g.adapter = NULL;
+      g.bos = g.maps = g.free_lists = NULL;
       g.generation++;
       InterlockedExchange(&device_removed, 0);
    }
@@ -326,6 +397,8 @@ int pvr_native_os_open(void)
          if (adapter)
             SunxiWddmCloseAdapter(adapter);
          unlock();
+         if (unused.adapter)
+            release_old_generation(&unused);
          errno = ENODEV;
          return -1;
       }
@@ -337,6 +410,8 @@ int pvr_native_os_open(void)
    }
    int fd = fd_alloc(FD_DEVICE, (struct fence){ 0 });
    unlock();
+   if (unused.adapter)
+      release_old_generation(&unused);
    if (fd < 0) {
       errno = -fd;
       return -1;
@@ -351,8 +426,15 @@ int pvr_native_os_close(int fd)
    lock();
    struct fd_slot *slot = &g.fds[fd - FD_BASE];
    const bool open = slot->kind != FD_FREE;
+   const bool device = slot->kind == FD_DEVICE;
+   const unsigned generation = slot->generation;
    slot->kind = FD_FREE;
+   struct old_generation old;
+   const bool release = device && generation != g.generation &&
+                        take_unused_old_generation(generation, &old);
    unlock();
+   if (release)
+      release_old_generation(&old);
    if (!open) {
       errno = EBADF;
       return -1;
@@ -371,6 +453,8 @@ int pvr_native_os_fcntl(int fd, int cmd, UNUSED int arg)
    lock();
    const struct fd_slot slot = g.fds[fd - FD_BASE];
    int copy = slot.kind == FD_FREE ? -EBADF : fd_alloc(slot.kind, slot.fence);
+   if (copy >= 0)
+      g.fds[copy - FD_BASE].generation = slot.generation; /* a copy stays on its generation */
    unlock();
    if (copy < 0) {
       errno = -copy;
@@ -385,11 +469,14 @@ static bool sync_file_ready(int fd, bool *valid)
    lock();
    struct fd_slot *slot = fd_slot(fd, FD_SYNC_FILE);
    const struct fence fence = slot ? slot->fence : (struct fence){ 0 };
+   const bool old = slot && slot->generation != g.generation;
    unlock();
    *valid = slot != NULL;
    if (!slot)
       return false;
-   if (fence.signaled || !fence.valid)
+   /* A fence of an older adapter generation is not comparable with the
+    * sequence numbers of the current one. */
+   if (fence.signaled || !fence.valid || old)
       return true;
    if (!fence_query(fence.seq))
       return false;
@@ -781,7 +868,10 @@ void *pvr_native_os_mmap(UNUSED void *addr, size_t length, UNUSED int prot, UNUS
 {
    void *result = MAP_FAILED;
    lock();
-   struct bo *bo = fd_slot(fd, FD_DEVICE) ? _mesa_hash_table_u64_search(g.bos, (uint64_t)offset >> 12) : NULL;
+   const struct fd_slot *slot = fd_slot(fd, FD_DEVICE);
+   struct bo *bo = slot && slot->generation == g.generation && g.bos &&
+                   !InterlockedCompareExchange(&device_removed, 0, 0) ?
+                   _mesa_hash_table_u64_search(g.bos, (uint64_t)offset >> 12) : NULL;
    if (!bo || length > bo->size) {
       errno = EINVAL;
    } else if (bo->map) {
@@ -807,12 +897,24 @@ void *pvr_native_os_mmap(UNUSED void *addr, size_t length, UNUSED int prot, UNUS
 int pvr_native_os_munmap(void *addr, UNUSED size_t length)
 {
    lock();
-   struct bo *bo = _mesa_hash_table_u64_search(g.maps, (uintptr_t)addr);
+   struct bo *bo = g.maps ? _mesa_hash_table_u64_search(g.maps, (uintptr_t)addr) : NULL;
    uint32_t unmap = 0;
+   SUNXI_WDDM_ADAPTER *adapter = g.adapter;
    if (bo && !--bo->map_count) {
       _mesa_hash_table_u64_remove(g.maps, (uintptr_t)addr);
       bo->map = NULL;
-      unmap = bo->handle;
+      /* No escape on a removed adapter: closing it unmaps everything. */
+      if (!InterlockedCompareExchange(&device_removed, 0, 0))
+         unmap = bo->handle;
+   }
+   for (unsigned i = 0; !bo && i < OLD_GENERATIONS; i++) {
+      if (!g.old[i].adapter)
+         continue;
+      bo = _mesa_hash_table_u64_search(g.old[i].maps, (uintptr_t)addr);
+      if (bo && !--bo->map_count) {
+         _mesa_hash_table_u64_remove(g.old[i].maps, (uintptr_t)addr);
+         bo->map = NULL;
+      }
    }
    unlock();
    if (!bo) {
@@ -820,7 +922,7 @@ int pvr_native_os_munmap(void *addr, UNUSED size_t length)
       return -1;
    }
    if (unmap)
-      (void)SunxiWddmBoCpuUnmap(g.adapter, unmap);
+      (void)SunxiWddmBoCpuUnmap(adapter, unmap);
    return 0;
 }
 
@@ -1441,7 +1543,12 @@ int pvr_native_os_ioctl(int fd, unsigned long request, void *arg)
 {
    lock();
    const enum fd_kind kind = fd_is_ours(fd) ? g.fds[fd - FD_BASE].kind : FD_FREE;
-   const bool stale = kind != FD_FREE && g.fds[fd - FD_BASE].generation != g.generation;
+   /* A descriptor of an older generation, or of this one once its adapter
+    * reported removal: no escapes any more (one on a removed adapter can
+    * block while the kernel stops it, and a destroy that blocks hangs the
+    * caller, e.g. the RDP display driver's host). */
+   const bool stale = kind != FD_FREE && (g.fds[fd - FD_BASE].generation != g.generation ||
+                                          InterlockedCompareExchange(&device_removed, 0, 0));
    unlock();
 
    int ret;

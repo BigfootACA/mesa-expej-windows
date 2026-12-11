@@ -212,6 +212,13 @@ struct Shader_xlate {
    struct Shader_resource resources[SHADER_MAX_RESOURCES];
    struct ureg_src sv[SHADER_MAX_RESOURCES];
    struct ureg_src samplers[SHADER_MAX_SAMPLERS];
+   /* Texture slot pairing (see ShaderParse.h): with tex_slots->count, the
+    * resource and sampler operands of the instruction being translated are
+    * texture unit cur_slot. */
+   const struct Shader_tex_slots *tex_slots;
+   int cur_slot;
+   struct ureg_src slot_sv[SHADER_MAX_TEX_SLOTS];
+   struct ureg_src slot_samplers[SHADER_MAX_TEX_SLOTS];
    struct ureg_src imms;
    struct ureg_src prim_id;
 
@@ -981,7 +988,8 @@ translate_src_operand(struct Shader_xlate *sx,
       assert(operand->base.index[0].index_rep == D3D10_SB_OPERAND_INDEX_IMMEDIATE32);
       assert(operand->base.index[0].imm < SHADER_MAX_SAMPLERS);
 
-      reg = sx->samplers[operand->base.index[0].imm];
+      reg = sx->cur_slot >= 0 ? sx->slot_samplers[sx->cur_slot] :
+                                sx->samplers[operand->base.index[0].imm];
       break;
 
    case D3D10_SB_OPERAND_TYPE_RESOURCE:
@@ -989,7 +997,8 @@ translate_src_operand(struct Shader_xlate *sx,
       assert(operand->base.index[0].index_rep == D3D10_SB_OPERAND_INDEX_IMMEDIATE32);
       assert(operand->base.index[0].imm < SHADER_MAX_RESOURCES);
 
-      reg = sx->sv[operand->base.index[0].imm];
+      reg = sx->cur_slot >= 0 ? sx->slot_sv[sx->cur_slot] :
+                                sx->sv[operand->base.index[0].imm];
       break;
 
    case D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER:
@@ -1241,9 +1250,103 @@ expand_unary_to_scalarf(struct ureg_program *ureg, unary_ureg_func func,
    ureg_release_temporary(ureg, tmp);
 }
 
+/* The t# and s# an instruction names (-1: none). */
+static void
+tex_operands(const struct Shader_opcode *opcode, int *t, int *s)
+{
+   *t = *s = -1;
+   for (unsigned i = 0; i < opcode->num_src; i++) {
+      const struct Shader_operand *op = &opcode->src[i].base;
+      if (op->index_dim != 1 || op->index[0].index_rep != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+         continue;
+      if (op->type == D3D10_SB_OPERAND_TYPE_RESOURCE)
+         *t = (int)op->index[0].imm;
+      else if (op->type == D3D10_SB_OPERAND_TYPE_SAMPLER)
+         *s = (int)op->index[0].imm;
+   }
+}
+
+/* The texture unit of (t, s); s < 0: any unit with view t. -1: none. */
+static int
+tex_slot_find(const struct Shader_tex_slots *slots, int t, int s)
+{
+   for (unsigned k = 0; k < slots->count; k++)
+      if (slots->view[k] == t && (s < 0 || slots->sampler[k] == s))
+         return (int)k;
+   return -1;
+}
+
+/*
+ * Pre-pass: the (t#, s#) pairs the shader samples with. Identity when every
+ * pair has t# == s#; otherwise one texture unit per pair, plus one per t#
+ * that is only fetched (ld, resinfo) and has no pair.
+ */
+static void
+tex_slots_plan(const unsigned *code, struct Shader_tex_slots *slots)
+{
+   struct Shader_parser parser;
+   struct Shader_opcode opcode;
+   struct Shader_tex_slots plan;
+   int fetched[SHADER_MAX_TEX_SLOTS * 2];
+   unsigned num_fetched = 0;
+   bool identity = true, overflow = false;
+
+   memset(slots, 0, sizeof *slots);
+   memset(&plan, 0, sizeof plan);
+   Shader_parse_init(&parser, code);
+   while (Shader_parse_opcode(&parser, &opcode)) {
+      int t, s;
+      tex_operands(&opcode, &t, &s);
+      Shader_opcode_free(&opcode);
+      if (t < 0)
+         continue;
+      if (s < 0) {
+         bool seen = false;
+         for (unsigned i = 0; i < num_fetched; i++)
+            seen = seen || fetched[i] == t;
+         if (!seen && num_fetched < ARRAY_SIZE(fetched))
+            fetched[num_fetched++] = t;
+         else if (!seen)
+            overflow = true;
+         continue;
+      }
+      if (t != s)
+         identity = false;
+      if (tex_slot_find(&plan, t, s) >= 0)
+         continue;
+      if (plan.count == SHADER_MAX_TEX_SLOTS || t > 255 || s > 127) {
+         overflow = true;
+         continue;
+      }
+      plan.view[plan.count] = (unsigned char)t;
+      plan.sampler[plan.count] = (signed char)s;
+      plan.count++;
+   }
+   if (identity)
+      return;
+   for (unsigned i = 0; i < num_fetched; i++) {
+      if (tex_slot_find(&plan, fetched[i], -1) >= 0)
+         continue;
+      if (plan.count == SHADER_MAX_TEX_SLOTS || fetched[i] > 255) {
+         overflow = true;
+         continue;
+      }
+      plan.view[plan.count] = (unsigned char)fetched[i];
+      plan.sampler[plan.count] = -1;
+      plan.count++;
+   }
+   if (overflow) {
+      debug_printf("d3d10umd: more than %u (texture, sampler) pairs, sampling with t#'s own s#\n",
+                   SHADER_MAX_TEX_SLOTS);
+      return;
+   }
+   *slots = plan;
+}
+
 const struct tgsi_token *
 Shader_tgsi_translate(const unsigned *code,
-                      unsigned *output_mapping)
+                      unsigned *output_mapping,
+                      struct Shader_tex_slots *tex_slots)
 {
    struct Shader_xlate sx;
    struct Shader_parser parser;
@@ -1256,6 +1359,15 @@ Shader_tgsi_translate(const unsigned *code,
    uint i, j;
 
    memset(&sx, 0, sizeof sx);
+
+   struct Shader_tex_slots no_slots;
+   memset(&no_slots, 0, sizeof no_slots);
+   if (tex_slots && !(st_debug & ST_DEBUG_OLD_TEX_OPS))
+      tex_slots_plan(code, tex_slots);
+   else if (tex_slots)
+      memset(tex_slots, 0, sizeof *tex_slots);
+   sx.tex_slots = tex_slots ? tex_slots : &no_slots;
+   sx.cur_slot = -1;
 
    Shader_parse_init(&parser, code);
 
@@ -1298,6 +1410,13 @@ Shader_tgsi_translate(const unsigned *code,
       const struct dx10_opcode_xlate *ox;
 
       assert(opcode.type < D3D10_SB_NUM_OPCODES);
+      sx.cur_slot = -1;
+      if (sx.tex_slots->count) {
+         int t, s;
+         tex_operands(&opcode, &t, &s);
+         if (t >= 0)
+            sx.cur_slot = tex_slot_find(sx.tex_slots, t, s);
+      }
       ox = &opcode_xlate[opcode.type];
 
       switch (opcode.type) {
@@ -1834,7 +1953,18 @@ Shader_tgsi_translate(const unsigned *code,
 
          target = translate_resource_dimension(opcode.specific.dcl_resource_dimension);
          sx.resources[res_index].target = target;
-         if (!(st_debug & ST_DEBUG_OLD_TEX_OPS)) {
+         if (sx.tex_slots->count) {
+            for (unsigned k = 0; k < sx.tex_slots->count; k++) {
+               if (sx.tex_slots->view[k] != res_index)
+                  continue;
+               sx.slot_sv[k] =
+                  ureg_DECL_sampler_view(ureg, k, target,
+                                         trans_dcl_ret_type(opcode.dcl_resource_ret_type[0]),
+                                         trans_dcl_ret_type(opcode.dcl_resource_ret_type[1]),
+                                         trans_dcl_ret_type(opcode.dcl_resource_ret_type[2]),
+                                         trans_dcl_ret_type(opcode.dcl_resource_ret_type[3]));
+            }
+         } else if (!(st_debug & ST_DEBUG_OLD_TEX_OPS)) {
             sx.sv[res_index] =
                ureg_DECL_sampler_view(ureg, res_index, target,
                                       trans_dcl_ret_type(opcode.dcl_resource_ret_type[0]),
@@ -1867,6 +1997,12 @@ Shader_tgsi_translate(const unsigned *code,
          assert(opcode.dst[0].base.index_dim == 1);
          assert(opcode.dst[0].base.index[0].imm < SHADER_MAX_SAMPLERS);
 
+         if (sx.tex_slots->count) {
+            for (unsigned k = 0; k < sx.tex_slots->count; k++)
+               if (sx.tex_slots->sampler[k] == (int)opcode.dst[0].base.index[0].imm)
+                  sx.slot_samplers[k] = ureg_DECL_sampler(ureg, k);
+            break;
+         }
          sx.samplers[opcode.dst[0].base.index[0].imm] =
             ureg_DECL_sampler(ureg,
                               opcode.dst[0].base.index[0].imm);

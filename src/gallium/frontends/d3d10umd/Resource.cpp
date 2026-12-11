@@ -987,6 +987,17 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
                                    templat.bind | PIPE_BIND_RENDER_TARGET))
       templat.bind |= PIPE_BIND_RENDER_TARGET;
 
+   /* A screen without A8_UNORM (the PowerVR one) stores it as R8_UNORM:
+    * the same bytes; shader resource views read it as (0, 0, 0, R)
+    * (Shader.cpp SunxiAlphaViewFormat). DWM makes A8 mask textures. */
+   if (templat.target != PIPE_BUFFER && templat.format == PIPE_FORMAT_A8_UNORM &&
+       !(templat.bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR)) &&
+       !screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
+                                    templat.nr_storage_samples, templat.bind) &&
+       screen->is_format_supported(screen, PIPE_FORMAT_R8_UNORM, templat.target, templat.nr_samples,
+                                   templat.nr_storage_samples, templat.bind))
+      templat.format = PIPE_FORMAT_R8_UNORM;
+
    if (templat.target != PIPE_BUFFER) {
       if (!screen->is_format_supported(screen,
                                        templat.format,
@@ -994,8 +1005,13 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
                                        templat.nr_samples,
                                        templat.nr_storage_samples,
                                        templat.bind)) {
-         debug_printf("%s: unsupported format %s\n",
-                     __func__, util_format_name(templat.format));
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateResource unsupported: dxgi=%u %s target=%u bind=0x%x "
+                            "samples=%u %ux%ux%u layers=%u levels=%u misc=0x%x\n",
+                            GetCurrentProcessId(), (unsigned)pCreateResource->Format,
+                            util_format_name(templat.format), (unsigned)templat.target, templat.bind,
+                            templat.nr_samples, templat.width0, templat.height0, templat.depth0,
+                            templat.array_size, templat.last_level + 1u,
+                            (unsigned)pCreateResource->MiscFlags);
          SetError(hDevice, E_OUTOFMEMORY);
          return;
       }
@@ -1003,7 +1019,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pResource->resource = screen->resource_create(screen, &templat);
    if (!pResource->resource) {
-      DebugPrintf("%s: failed to create resource\n", __func__);
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateResource failed: %s target=%u bind=0x%x %ux%ux%u layers=%u levels=%u\n",
+                         GetCurrentProcessId(), util_format_name(templat.format), (unsigned)templat.target,
+                         templat.bind, templat.width0, templat.height0, templat.depth0, templat.array_size,
+                         templat.last_level + 1u);
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }

@@ -58,6 +58,9 @@ void
 BindSamplers(Device *pDevice, mesa_shader_stage shader_type);
 
 void
+BindShaderResources(Device *pDevice, mesa_shader_stage shader_type);
+
+void
 DeleteEmptyShader(Device *pDevice,
                   mesa_shader_stage processor, void *handle);
 

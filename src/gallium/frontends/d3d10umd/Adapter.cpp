@@ -52,10 +52,14 @@ static struct pipe_screen *g_sharedScreen = NULL;
 static unsigned long g_sharedScreenRefs = 0;
 /* A device on the shared screen saw its adapter go away (SunxiDeviceLost).
  * The next adapter open detaches that screen and creates a new one; the
- * detached screen stays with the adapters that still use it and is never
- * destroyed (it belongs to a removed adapter, tearing it down only risks). */
+ * detached screen stays with the adapters that still use it and is
+ * destroyed when the last of them closes (its winsys then closes the removed
+ * adapter, which gives its memory back). */
 static volatile LONG g_sharedScreenLost = 0;
-static struct pipe_screen *g_lostScreens[8];
+static struct {
+   struct pipe_screen *screen;
+   unsigned long refs;
+} g_lostScreens[8];
 
 void
 SunxiNoteScreenLost(void)
@@ -63,13 +67,14 @@ SunxiNoteScreenLost(void)
    InterlockedExchange(&g_sharedScreenLost, 1);
 }
 
-static bool
-IsLostScreen(struct pipe_screen *screen)
+/* The g_lostScreens slot of screen, or -1. */
+static int
+LostScreenSlot(struct pipe_screen *screen)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(g_lostScreens); i++)
-      if (g_lostScreens[i] == screen)
-         return true;
-   return false;
+      if (g_lostScreens[i].screen == screen)
+         return (int)i;
+   return -1;
 }
 
 static struct pipe_screen *
@@ -77,11 +82,11 @@ AcquireSharedScreen(void)
 {
    AcquireSRWLockExclusive(&g_screenLock);
    if (g_sharedScreen && InterlockedExchange(&g_sharedScreenLost, 0)) {
-      for (unsigned i = 0; i < ARRAY_SIZE(g_lostScreens); i++) {
-         if (!g_lostScreens[i]) {
-            g_lostScreens[i] = g_sharedScreen;
-            break;
-         }
+      /* No free slot: the screen is leaked (never destroyed). */
+      int slot = LostScreenSlot(NULL);
+      if (slot >= 0) {
+         g_lostScreens[slot].screen = g_sharedScreen;
+         g_lostScreens[slot].refs = g_sharedScreenRefs;
       }
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: adapter lost, new screen for the next adapter\n",
                          GetCurrentProcessId());
@@ -115,10 +120,21 @@ ReleaseSharedScreen(struct pipe_screen *screen)
       ReleaseSRWLockExclusive(&g_screenLock);
       return;
    }
-   const bool lost = IsLostScreen(screen);
+   /* Every screen comes from AcquireSharedScreen: one that is neither shared
+    * nor in g_lostScreens is a lost screen without a slot, left alone. */
+   const int slot = LostScreenSlot(screen);
+   bool destroy = false;
+   if (slot >= 0 && g_lostScreens[slot].refs && !--g_lostScreens[slot].refs) {
+      g_lostScreens[slot].screen = NULL;
+      destroy = true;
+   }
    ReleaseSRWLockExclusive(&g_screenLock);
-   if (!lost)
+   if (destroy) {
+      if (slot >= 0)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: destroying the screen of a lost adapter\n",
+                            GetCurrentProcessId());
       screen->destroy(screen);
+   }
 }
 #if 0
 static unsigned long memdbg_no = 0;

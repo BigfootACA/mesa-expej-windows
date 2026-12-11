@@ -35,6 +35,7 @@
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
 #include "util/sunxi_trace.h"
+#include "ShaderParse.h"
 
 #define SUPPORT_MSAA 1   /* runtime switch: SunxiMsaaEnabled() in Device.cpp */
 #define SUPPORT_D3D10_1 1
@@ -63,6 +64,7 @@ struct Shader
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
    bool output_resolved;
    unsigned *sunxi_code;   /* copy of the DXBC tokens, for the draw trace dump */
+   struct Shader_tex_slots tex_slots;   /* texture unit -> (t#, s#); count 0: identity */
 };
 
 struct Query;
@@ -102,6 +104,7 @@ struct Device
    struct pipe_stream_output_target *draw_so_target;
    Shader *bound_empty_gs;
    Shader *bound_vs;
+   Shader *stage_shader[MESA_SHADER_STAGES];   /* D3D shader bound per stage (texture slot pairing) */
 
    unsigned max_dual_source_render_targets;
 

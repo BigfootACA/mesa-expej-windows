@@ -313,8 +313,14 @@ BindSamplers(Device *pDevice, mesa_shader_stage shader_type)
    const unsigned count = pDevice->max_samplers[shader_type];
    void *bound[PIPE_MAX_SAMPLERS];
 
+   const Shader *shader = pDevice->stage_shader[shader_type];
+   const bool paired = shader && shader->tex_slots.count;
+
    for (unsigned i = 0; i < count; i++) {
-      void *sampler = pDevice->samplers[shader_type][i];
+      int slot = (int)i;
+      if (paired)
+         slot = i < shader->tex_slots.count ? shader->tex_slots.sampler[i] : -1;
+      void *sampler = slot >= 0 ? pDevice->samplers[shader_type][slot] : NULL;
       bound[i] = sampler ? sampler : pDevice->default_sampler;
    }
    if (count)
@@ -394,13 +400,51 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
       }
    }
 
-   /*
-    * XXX: Now that the semantics are actually the same in gallium, should
-    * probably think about not updating all always... It should just work.
-    */
-   if (pDevice->max_sampler_views[shader_type])
-      pipe->set_sampler_views(pipe, shader_type, 0, pDevice->max_sampler_views[shader_type],
-                              0, sampler_views);
+   BindShaderResources(pDevice, shader_type);
+}
+
+
+/*
+ * Bind the shader resources of one stage: t# n at texture unit n, or, when
+ * the stage's shader pairs textures and samplers on units of their own
+ * (Shader_tex_slots), the t# of each unit.
+ */
+void
+BindShaderResources(Device *pDevice, mesa_shader_stage shader_type)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   const unsigned count = pDevice->max_sampler_views[shader_type];
+   const Shader *shader = pDevice->stage_shader[shader_type];
+
+   if (!count)
+      return;
+   if (!shader || !shader->tex_slots.count) {
+      pipe->set_sampler_views(pipe, shader_type, 0, count, 0, pDevice->sampler_views[shader_type]);
+      return;
+   }
+   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS] = {};
+   for (unsigned k = 0; k < shader->tex_slots.count && k < count; k++)
+      views[k] = pDevice->sampler_views[shader_type][shader->tex_slots.view[k]];
+   pipe->set_sampler_views(pipe, shader_type, 0, count, 0, views);
+}
+
+
+/*
+ * A new shader in a stage: rebind its textures and samplers when the old or
+ * the new shader pairs them on units of their own.
+ */
+static void
+SetStageShader(Device *pDevice, mesa_shader_stage shader_type, Shader *pShader)
+{
+   Shader *old = pDevice->stage_shader[shader_type];
+   pDevice->stage_shader[shader_type] = pShader;
+   if (old == pShader)
+      return;
+   if ((old && old->tex_slots.count) || (pShader && pShader->tex_slots.count) ||
+       (old && pShader && memcmp(&old->tex_slots, &pShader->tex_slots, sizeof old->tex_slots))) {
+      BindShaderResources(pDevice, shader_type);
+      BindSamplers(pDevice, shader_type);
+   }
 }
 
 
@@ -446,6 +490,13 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
+
+   {
+      Device *pDevice = CastDevice(hDevice);
+      for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++)
+         if (pDevice->stage_shader[stage] == pShader)
+            pDevice->stage_shader[stage] = NULL;
+   }
 
    if (pShader->type == MESA_SHADER_FRAGMENT) {
       Device *pDevice = CastDevice(hDevice);
@@ -729,7 +780,7 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
       memcpy(pShader->sunxi_code, pCode, pCode[1] * sizeof(unsigned));
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping);
+   pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping, &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_VERTEX, &pShader->state);
 
@@ -764,6 +815,7 @@ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    }
 
    pipe->bind_vs_state(pipe, state);
+   SetStageShader(pDevice, MESA_SHADER_VERTEX, state != pDevice->empty_vs ? pShader : NULL);
 }
 
 
@@ -865,7 +917,7 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping);
+   pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping, &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
 }
@@ -901,6 +953,7 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
       pDevice->bound_empty_gs = NULL;
       pipe->bind_gs_state(pipe, state);
    }
+   SetStageShader(pDevice, MESA_SHADER_GEOMETRY, pShader && pShader->state.tokens ? pShader : NULL);
 }
 
 
@@ -1028,9 +1081,11 @@ CreateGeometryShaderWithStreamOutput(
    pShader->type = MESA_SHADER_GEOMETRY;
 
    memset(&pShader->state, 0, sizeof pShader->state);
+   memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
    if (pData->pShaderCode) {
       pShader->state.tokens = Shader_tgsi_translate(pData->pShaderCode,
-                                                    pShader->output_mapping);
+                                                    pShader->output_mapping,
+                                                    &pShader->tex_slots);
    }
    pShader->output_resolved = (pShader->state.tokens != NULL);
 
@@ -1187,7 +1242,8 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
 
    memset(&pShader->state, 0, sizeof pShader->state);
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
-                                                 pShader->output_mapping);
+                                                 pShader->output_mapping,
+                                                 &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_FRAGMENT, &pShader->state);
 
@@ -1216,6 +1272,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
 
    pDevice->sunxi_ps = state ? CastShader(hShader) : NULL;
    BindPixelShader(pDevice);
+   SetStageShader(pDevice, MESA_SHADER_FRAGMENT, pDevice->sunxi_ps);
 }
 
 
@@ -1397,6 +1454,24 @@ CalcPrivateShaderResourceViewSize1(
  * ----------------------------------------------------------------------
  */
 
+/*
+ * An A8_UNORM view of a resource the screen stores as R8_UNORM (no A8 on
+ * it, see CreateResource): sample the red channel as alpha.
+ */
+static void
+SunxiAlphaViewFormat(struct pipe_sampler_view *desc, const struct pipe_resource *resource)
+{
+   if (desc->format == PIPE_FORMAT_A8_UNORM && resource &&
+       resource->format == PIPE_FORMAT_R8_UNORM) {
+      desc->format = PIPE_FORMAT_R8_UNORM;
+      desc->swizzle_r = PIPE_SWIZZLE_0;
+      desc->swizzle_g = PIPE_SWIZZLE_0;
+      desc->swizzle_b = PIPE_SWIZZLE_0;
+      desc->swizzle_a = PIPE_SWIZZLE_X;
+   }
+}
+
+
 void APIENTRY
 CreateShaderResourceView(
    D3D10DDI_HDEVICE hDevice,                                                     // IN
@@ -1422,6 +1497,7 @@ CreateShaderResourceView(
                                    format);
    if (FormatViewOpaque(pCreateSRView->Format))
       desc.swizzle_a = PIPE_SWIZZLE_1;
+   SunxiAlphaViewFormat(&desc, resource);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -1506,6 +1582,7 @@ CreateShaderResourceView1(
                                    format);
    if (FormatViewOpaque(pCreateSRView->Format))
       desc.swizzle_a = PIPE_SWIZZLE_1;
+   SunxiAlphaViewFormat(&desc, resource);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
