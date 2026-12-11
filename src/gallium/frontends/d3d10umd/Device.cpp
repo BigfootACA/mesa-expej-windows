@@ -633,18 +633,15 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
     * count the driver supports as a render target.
     */
    *pNumQualityLevels = 0;
-   if (SampleCount == 1) {
-      *pNumQualityLevels = 1;
+   /* Answer exactly what CheckFormatSupport reports, so the runtime's
+    * cross-check of the two never finds a mismatch: 1x for every supported
+    * format, 4x where the MULTISAMPLE_RENDERTARGET cap is set. */
+   UINT caps = 0;
+   CheckFormatSupport(hDevice, Format, &caps);
+   if (caps == 0 || (caps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED))
       return;
-   }
-   struct pipe_context *pipe = CastPipeContext(hDevice);
-   struct pipe_screen *screen = pipe->screen;
-   const enum pipe_format format = FormatTranslate(Format, false);
-   if (format == PIPE_FORMAT_NONE || SampleCount > 32)
-      return;
-   const unsigned bind = util_format_is_depth_or_stencil(format) ? PIPE_BIND_DEPTH_STENCIL
-                                                                 : PIPE_BIND_RENDER_TARGET;
-   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, SampleCount, SampleCount, bind))
+   if (SampleCount == 1 ||
+       (SampleCount == 4 && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)))
       *pNumQualityLevels = 1;
 }
 
