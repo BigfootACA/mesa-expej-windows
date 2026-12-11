@@ -80,6 +80,8 @@ struct ttn_compile {
    struct ttn_reg_info *output_regs;
    struct ttn_reg_info *temp_regs;
    nir_def **imm_defs;
+   /* All immediates as an array, for indirectly addressed immediates. */
+   nir_variable *imm_array;
 
    unsigned num_samp_types;
    nir_alu_type *samp_types;
@@ -590,8 +592,31 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
       break;
 
    case TGSI_FILE_IMMEDIATE:
-      src = nir_src_for_ssa(c->imm_defs[index]);
-      assert(!indirect);
+      if (indirect) {
+         /*
+          * D3D10 immediate constant buffers (icb[r0.x]) reach us as an
+          * immediate block read with a relative index. The indirect used to
+          * be ignored, so every element read returned element 0 (a vertex
+          * shader picking positions from a const array drew nothing).
+          * Copy all immediates into a local array once, right after the
+          * last immediate (top level, dominating every use), and index it.
+          */
+         if (!c->imm_array) {
+            c->imm_array = nir_local_variable_create(
+               b->impl, glsl_array_type(glsl_uvec4_type(), c->next_imm, 0), "imm_array");
+            const nir_cursor saved = b->cursor;
+            b->cursor = nir_after_instr(c->imm_defs[c->next_imm - 1]->parent_instr);
+            for (unsigned i = 0; i < c->next_imm; i++) {
+               nir_deref_instr *elem = nir_build_deref_array_imm(
+                  b, nir_build_deref_var(b, c->imm_array), i);
+               nir_store_deref(b, elem, c->imm_defs[i], 0xf);
+            }
+            b->cursor = saved;
+         }
+         src = nir_src_for_ssa(nir_load_deref(b, ttn_array_deref(c, c->imm_array, index, indirect)));
+      } else {
+         src = nir_src_for_ssa(c->imm_defs[index]);
+      }
       assert(!dim);
       break;
 

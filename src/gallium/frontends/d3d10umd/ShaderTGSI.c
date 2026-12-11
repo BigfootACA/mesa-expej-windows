@@ -1033,8 +1033,9 @@ translate_src_operand(struct Shader_xlate *sx,
       case D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE:
          reg = sx->imms;
          reg.Index += operand->base.index[0].imm;
+         /* keep the immediate offset (icb[r0.x + 2]) */
          reg = ureg_src_indirect(
-            sx->imms,
+            reg,
             translate_relative_operand(sx, &operand->base.index[0].rel));
          break;
       default:
