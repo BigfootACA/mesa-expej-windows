@@ -405,7 +405,7 @@ int32_t SunxiWddmFenceQuery(
     return s;
 }
 
-/* Not zero once the kernel driver refused FENCE_WAIT (it is older than 1.0.0.137). */
+/* Not zero once the kernel driver refused FENCE_WAIT (it is older than 1.0.0.140). */
 static volatile long g_noFenceWait;
 
 int32_t SunxiWddmFenceWaitOnce(

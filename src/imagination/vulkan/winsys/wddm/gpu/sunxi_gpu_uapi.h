@@ -36,7 +36,7 @@ typedef enum {
     SunxiGpuEscMmuFlush           = 19,
     SunxiGpuEscBoCpuMap           = 20,
     SunxiGpuEscBoCpuUnmap         = 21,
-    SunxiGpuEscFenceWait          = 28, /* block until a fence completes (STATUS_NOT_SUPPORTED before 1.0.0.137) */
+    SunxiGpuEscFenceWait          = 28, /* block until a fence completes (STATUS_NOT_SUPPORTED before 1.0.0.140) */
 } SUNXI_GPU_ESC_OP;
 
 typedef enum {
