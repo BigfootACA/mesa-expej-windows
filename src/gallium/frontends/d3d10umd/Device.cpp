@@ -566,6 +566,11 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
                                       PIPE_BIND_RENDER_TARGET)) {
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      } else {
+         /* FL10_1 wants 4x on (almost) every render target format; the
+          * runtime refuses the device when one is missing. */
+         DebugPrintf("SUNXI_UMD[pid=%lu]: no 4x MSAA render target for DXGI %u (pipe %u)\n",
+                     GetCurrentProcessId(), (unsigned)Format, (unsigned)format);
       }
 #endif
    }
