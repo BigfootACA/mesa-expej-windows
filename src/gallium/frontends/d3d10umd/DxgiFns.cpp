@@ -151,6 +151,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    device->pipe->flush(device->pipe, NULL, 0);
    /* New frame: shared sources get refreshed again at their next draw. */
    device->present_serial++;
+   sunxi_trace_printf("SHPRESENT pid=%lu serial=%u\n", GetCurrentProcessId(), device->present_serial);
 
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
