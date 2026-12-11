@@ -324,6 +324,21 @@ SunxiLogDrawInputs(Device *pDevice)
                 (void *)pDevice->fb.zsbuf.texture);
    if (SunxiDrawDumpEnabled()) {
       SunxiDumpDrawState(pDevice, d);
+      /* The bytes the draw fetches first from VB slots 0 and 1 (D2D's glyph
+       * instances live at an offset of a shared dynamic buffer). */
+      for (unsigned s = 0; s < 2; ++s) {
+         const struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[s];
+         struct pipe_resource *res = vb->is_user_buffer ? NULL : vb->buffer.resource;
+         if (!res || vb->buffer_offset >= res->width0)
+            continue;
+         unsigned char bytes[64];
+         const unsigned n = MIN2((unsigned)sizeof(bytes), res->width0 - vb->buffer_offset);
+         pipe_buffer_read(pipe, res, vb->buffer_offset, n, bytes);
+         char hex[64 * 3 + 1];
+         for (unsigned i = 0; i < n; ++i)
+            snprintf(hex + i * 3, 4, "%02x ", bytes[i]);
+         SunxiDrawLog("vbdata d%u slot%u off=%u: %s\n", d, s, vb->buffer_offset, hex);
+      }
       for (unsigned i = 0; i < 4; ++i) {
          struct Resource *r = pDevice->srv_owner[MESA_SHADER_FRAGMENT][i];
          if (r && r->resource && !r->buffer)
