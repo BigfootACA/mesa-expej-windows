@@ -769,10 +769,26 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
     * SunxiMsaaFamily4x); 1x stays "no levels" like before so that only the
     * multisample answers change. */
    struct pipe_screen *screen = CastPipeContext(hDevice)->screen;
-   const bool family4x = SunxiMsaaFamily4x(screen, Format);
+   bool family4x = SunxiMsaaFamily4x(screen, Format);
+   /* A typed format must also carry the MULTISAMPLE_RENDERTARGET cap itself:
+    * the runtime failed on R32_FLOAT_X8X24_TYPELESS (shader view only, caps
+    * SAMPLE|MULTISAMPLE_LOAD) answering 4x, with or without that cap. Only
+    * TYPELESS family heads may answer without caps (R32G32B32A32_TYPELESS
+    * did, and passed). */
+   if (family4x && !SunxiDxgiTypeless(Format)) {
+      UINT caps = 0;
+      CheckFormatSupport(hDevice, Format, &caps);
+      if (!(caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET))
+         family4x = false;
+   }
+   if (Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+       Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+       Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+       Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+      family4x = false;
    if ((SampleCount == 4 && family4x) || (SampleCount == 2 && s_msaa2x && family4x))
       *pNumQualityLevels = 1;
-   if (SampleCount > 1 && SampleCount <= 8 && family4x)
+   if (SampleCount == 4)
       DebugPrintf("SUNXI_UMD[pid=%lu]: CMQ DXGI %u x%u -> %u\n", GetCurrentProcessId(),
                   (unsigned)Format, SampleCount, *pNumQualityLevels);
 }
