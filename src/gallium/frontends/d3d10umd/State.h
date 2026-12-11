@@ -34,6 +34,7 @@
 #include "DriverIncludes.h"
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
+#include "util/sunxi_trace.h"
 
 #define SUPPORT_MSAA 1   /* runtime switch: SunxiMsaaEnabled() in Device.cpp */
 #define SUPPORT_D3D10_1 1
@@ -199,6 +200,11 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
          SunxiReportDeviceLost(pDevice);
          return;
       }
+      /* Always traced: an app that silently drops to WARP got one of these.
+       * WASSTILLDRAWING is the normal answer to a DO_NOT_WAIT poll. */
+      if (hr != DXGI_DDI_ERR_WASSTILLDRAWING)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: SetError hr=0x%08lx from %p\n", GetCurrentProcessId(),
+                         (unsigned long)hr, __builtin_return_address(0));
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
