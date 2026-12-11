@@ -1179,7 +1179,13 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       usage = PIPE_MAP_READ | PIPE_MAP_WRITE;
       break;
    case D3D10_DDI_MAP_WRITE:
-      usage = PIPE_MAP_WRITE;
+      /* D3D MAP_WRITE keeps the contents the application does not write.
+       * zink maps tiled / non-host-visible images through a staging buffer
+       * that it fills from the image only for PIPE_MAP_READ and writes back
+       * whole on unmap: a write-only map replaced every untouched texel with
+       * garbage (D2D's partially written 258x258 glyph bitmap -> missing
+       * title, search text and icon glyphs in Task Manager). */
+      usage = PIPE_MAP_READ | PIPE_MAP_WRITE;
       break;
    case D3D10_DDI_MAP_WRITE_DISCARD:
       usage = PIPE_MAP_WRITE;
