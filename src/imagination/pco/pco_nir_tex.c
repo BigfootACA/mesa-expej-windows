@@ -729,9 +729,14 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
                                 tex->op == nir_texop_tg4 ||
                                       (tex->backend_flags & PCO_TEX_USE_LINEAR_SAMPLER));
 
-   if (native_fetch) {
+   if (native_fetch || tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) {
       /* GL texel fetch ignores sampler bias, LOD clamps and filtering.
-       * Keep the address mode and border descriptor for ordinary samples. */
+       * Keep the address mode and border descriptor for ordinary samples.
+       * This applies to every texel fetch, not only the native path: the
+       * float-coordinate path otherwise used the bound sampler as is, and
+       * a linear filter at integer coordinates blended neighbouring texels
+       * (D3D Texture2D.Load through zink returned the texel at x-1/y-1 or a
+       * mix of four). */
       const uint64_t mask = BITFIELD64_MASK(33) | BITFIELD64_RANGE(36, 5);
       const uint64_t point = 4095 | (UINT64_C(959) << 23);
       for (unsigned i = 0; i < 2; i++) {
