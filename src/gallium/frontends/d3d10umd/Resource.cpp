@@ -286,6 +286,44 @@ SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
 
    LONG64 at[4];
    at[0] = SunxiTicks();
+
+   /*
+    * A linear texture (OpenResource asks for one) is mapped as it is: let
+    * the kernel driver copy the rows straight into it. That saves the
+    * buffer, whose pages are new and fault in one by one during the copy
+    * (9 ms for 3 MB), and the second copy from the buffer into the texture.
+    */
+   if (res->bind & PIPE_BIND_LINEAR) {
+      struct pipe_box box;
+      u_box_2d(0, 0, w, h, &box);
+      struct pipe_transfer *transfer = NULL;
+      void *map = pipe->texture_map(pipe, res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &transfer);
+      if (map && transfer && transfer->stride >= rowBytes) {
+         at[1] = SunxiTicks();
+         hr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_READ, pResource, map,
+                               (uint32_t)transfer->stride, rowBytes, h, &gen);
+         at[2] = SunxiTicks();
+         pipe_texture_unmap(pipe, transfer);
+         at[3] = SunxiTicks();
+         if (SUCCEEDED(hr) && gen != 0u) {
+            static const char *const names[3] = { "map", "store-read", "unmap" };
+            static struct SunxiShareTimes s_directTimes;
+            SunxiShareTimesAdd(&s_directTimes, "consume-direct", names, (uint64_t)rowBytes * h, at);
+            sunxi_trace_printf("SHREAD pid=%lu tok=0x%llx gen=%u prev=%u serial=%u\n",
+                               GetCurrentProcessId(), (unsigned long long)pResource->share_token, gen,
+                               pResource->share_generation, pDevice->present_serial);
+            pResource->share_generation = gen;
+         } else if (InterlockedIncrement(&s_diag) <= 32) {
+            DebugPrintf("SUNXI_UMD[pid=%lu]: share read into the texture FAILED hr=0x%08lx token=0x%llx\n",
+                        GetCurrentProcessId(), (unsigned long)hr,
+                        (unsigned long long)pResource->share_token);
+         }
+         return;
+      }
+      if (transfer)
+         pipe_texture_unmap(pipe, transfer);
+   }
+
    uint8_t *buf = (uint8_t *)malloc((size_t)rowBytes * h);
    if (!buf) {
       return;
