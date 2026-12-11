@@ -567,10 +567,12 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    SunxiDrawLog("Draw mode=%u count=%u start=%u\n", (unsigned)pDevice->primitive,
                 VertexCount, StartVertexLocation);
+   const bool sunxi_red = SunxiRedPsBegin(pDevice);
    util_draw_arrays(pDevice->pipe,
                     pDevice->primitive,
                     StartVertexLocation,
                     VertexCount);
+   SunxiRedPsEnd(pDevice, sunxi_red);
 }
 
 
@@ -668,12 +670,14 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    SunxiDrawLog("DrawInstanced mode=%u\n", (unsigned)pDevice->primitive);
+   const bool sunxi_red = SunxiRedPsBegin(pDevice);
    util_draw_arrays_instanced(pDevice->pipe,
                               pDevice->primitive,
                               StartVertexLocation,
                               VertexCountPerInstance,
                               StartInstanceLocation,
                               InstanceCount);
+   SunxiRedPsEnd(pDevice, sunxi_red);
 }
 
 
