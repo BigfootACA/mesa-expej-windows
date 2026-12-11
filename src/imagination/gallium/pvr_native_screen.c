@@ -2845,7 +2845,38 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
          .dst = {.resource = dst, .level = dst_level, .box = target, .format = dst->format},
          .mask = PIPE_MASK_RGBA, .filter = PIPE_TEX_FILTER_NEAREST,
       };
+#ifdef _WIN32
+      struct native_resource *image = (struct native_resource *)src;
+      const bool cached = ((struct native_resource *)dst)->cpu_cached;
+      const bool was_pending = image->pending_clear;
+      if (cached && !image->compression_header) {
+         /* The transfer job refuses a source whose clear is still pending,
+          * and the copy on the CPU then reads the source through its
+          * write-combined mapping. Submit what is queued for the source and
+          * carry out a clear that no draw has picked up, as a map would. */
+         struct native_screen *screen = (struct native_screen *)ctx->screen;
+         mtx_lock(&screen->mutex);
+         if (!screen->lost && native_submit_draws_locked(screen))
+            native_materialize_clear(screen, image);
+         mtx_unlock(&screen->mutex);
+      }
+#endif
       int result = native_try_transfer_copy(ctx, &blit, source, false, false);
+#ifdef _WIN32
+      if (cached) {
+         /* Which way read-backs into staging images go: 0 on the GPU, 1 on
+          * the CPU (-ENOTSUP), 2 failed. */
+         static int32_t outcomes[3];
+         const unsigned outcome = !result ? 0 : result == -ENOTSUP ? 1 : 2;
+         const int32_t n = p_atomic_inc_return(&outcomes[outcome]);
+         if (n <= 4 || !(n & 1023))
+            fprintf(stderr, "PowerVR native copy into a cached staging image: %s (#%d), result %d, "
+                    "%ux%u, source bind 0x%x twiddled %u fbc %u clear pending %u -> %u\n",
+                    outcome == 0 ? "GPU" : outcome == 1 ? "CPU" : "failed", n, result,
+                    source->width, source->height, src->bind, image->twiddled,
+                    image->compression_header != 0, was_pending, image->pending_clear);
+      }
+#endif
       if (result != -ENOTSUP)
          return;
    }

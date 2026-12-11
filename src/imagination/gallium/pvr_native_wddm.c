@@ -1049,11 +1049,20 @@ void pvr_native_os_sync_map(void *addr)
    unlock();
    if (!handle || InterlockedCompareExchange(&device_removed, 0, 0))
       return;
+   LARGE_INTEGER before, after, frequency;
+   QueryPerformanceCounter(&before);
    const int32_t status = SunxiWddmBoSync(adapter, handle, 0, 0);
+   QueryPerformanceCounter(&after);
    static volatile long logged, synced;
+   static volatile LONG64 ticks;
+   const LONG64 total = InterlockedAdd64(&ticks, after.QuadPart - before.QuadPart);
    const long n = InterlockedIncrement(&synced);
-   if (n <= 4 || !(n & 4095))
-      trace("cache sync #%ld: buffer %u, NTSTATUS 0x%08x\n", n, handle, (unsigned)status);
+   if (n <= 4 || !(n & 1023)) {
+      QueryPerformanceFrequency(&frequency);
+      trace("cache sync #%ld: buffer %u, NTSTATUS 0x%08x, %lld us, mean %lld us\n", n, handle, (unsigned)status,
+            (long long)((after.QuadPart - before.QuadPart) * 1000000 / frequency.QuadPart),
+            (long long)(total * 1000000 / frequency.QuadPart / n));
+   }
    /* 0xC00000BB: a kernel driver before 1.0.0.142; the mapping is write-combined there. */
    if (status && (uint32_t)status != 0xC00000BBu && InterlockedIncrement(&logged) <= 8)
       trace("cache sync of buffer %u: NTSTATUS 0x%08x\n", handle, (unsigned)status);
