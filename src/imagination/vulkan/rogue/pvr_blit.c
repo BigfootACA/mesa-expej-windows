@@ -1431,7 +1431,12 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
          /* Only if address is 128bpp aligned */
          vk_format = VK_FORMAT_R32G32B32A32_UINT;
          texel_width = 16U;
-      } else if (remaining_size >= 4U) {
+      } else if (remaining_size >= 4U && (src_align % 4U) == 0 &&
+                 (dst_align % 4U) == 0) {
+         /* Only if both addresses are 32bpp aligned: a copy from offset 210
+          * as R32 rects lost its first 2048-texel rect (8192 bytes read as
+          * zeros), which blanked glyphs in D2D's glyph cache uploads.
+          */
          vk_format = VK_FORMAT_R32_UINT;
          texel_width = 4U;
       } else {
