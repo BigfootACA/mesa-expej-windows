@@ -96,6 +96,7 @@ struct fence {
 struct fd_slot {
    enum fd_kind kind;
    struct fence fence;
+   unsigned generation; /* adapter generation the descriptor was opened under */
 };
 
 struct sync_slot {
@@ -114,6 +115,9 @@ struct bo {
 static struct {
    SRWLOCK lock;
    SUNXI_WDDM_ADAPTER *adapter;
+   /* Bumped when a removed adapter is replaced (see pvr_native_os_open):
+    * descriptors from an older generation only get -ENODEV. */
+   unsigned generation;
    SUNXI_GPU_ESC_DEV_QUERY query;
    struct pvr_device_info info;
    struct fd_slot fds[FD_COUNT];
@@ -168,11 +172,22 @@ int pvr_native_os_fprintf(FILE *stream, const char *format, ...)
    return length;
 }
 
+/* Set once an escape reports that the current adapter is gone (driver
+ * update, PnP restart). Screens on it then report a reset, so the D3D
+ * frontend returns DEVICEREMOVED instead of out-of-memory (DWM fail-fasts on
+ * that); the runtime's next adapter open gets a new adapter generation. */
+static volatile LONG device_removed;
+
 static int nt_errno(int32_t status)
 {
    switch ((uint32_t)status) {
    case 0u:
       return 0;
+   case 0xC00002B6u: /* STATUS_DEVICE_REMOVED */
+   case 0xC01E0003u: /* STATUS_GRAPHICS_ADAPTER_WAS_RESET */
+      if (!InterlockedExchange(&device_removed, 1))
+         trace("pvr-native: adapter removed (0x%08x), reporting a device reset\n", (unsigned)status);
+      return -ENODEV;
    case 0xC000000Du: /* STATUS_INVALID_PARAMETER */
       return -EINVAL;
    case 0xC000009Au: /* STATUS_INSUFFICIENT_RESOURCES */
@@ -271,7 +286,7 @@ static int fd_alloc(enum fd_kind kind, struct fence fence)
    for (unsigned i = 0; i < FD_COUNT; i++) {
       unsigned index = (g.fd_next + i) % FD_COUNT;
       if (g.fds[index].kind == FD_FREE) {
-         g.fds[index] = (struct fd_slot){ .kind = kind, .fence = fence };
+         g.fds[index] = (struct fd_slot){ .kind = kind, .fence = fence, .generation = g.generation };
          g.fd_next = index + 1;
          return FD_BASE + (int)index;
       }
@@ -279,9 +294,28 @@ static int fd_alloc(enum fd_kind kind, struct fence fence)
    return -EMFILE;
 }
 
+bool pvr_native_os_device_removed(int fd)
+{
+   lock();
+   const bool old = fd_is_ours(fd) && g.fds[fd - FD_BASE].kind == FD_DEVICE &&
+                    g.fds[fd - FD_BASE].generation != g.generation;
+   unlock();
+   return old || InterlockedCompareExchange(&device_removed, 0, 0) != 0;
+}
+
 int pvr_native_os_open(void)
 {
    lock();
+   if (g.adapter && InterlockedCompareExchange(&device_removed, 0, 0)) {
+      /* The adapter was removed: start a new generation on a fresh one.
+       * The old handle and its tables are left alone (leaked): screens of
+       * the old generation may still hold mappings into them, and their
+       * ioctls are refused from now on. */
+      trace("pvr-native: replacing the removed adapter (generation %u)\n", g.generation + 1);
+      g.adapter = NULL;
+      g.generation++;
+      InterlockedExchange(&device_removed, 0);
+   }
    if (!g.adapter) {
       SUNXI_GPU_ESC_DEV_QUERY query;
       memset(&query, 0, sizeof(query));
@@ -1407,10 +1441,13 @@ int pvr_native_os_ioctl(int fd, unsigned long request, void *arg)
 {
    lock();
    const enum fd_kind kind = fd_is_ours(fd) ? g.fds[fd - FD_BASE].kind : FD_FREE;
+   const bool stale = kind != FD_FREE && g.fds[fd - FD_BASE].generation != g.generation;
    unlock();
 
    int ret;
-   if (kind == FD_DEVICE)
+   if (stale && kind == FD_DEVICE)
+      ret = -ENODEV; /* a screen of a removed adapter */
+   else if (kind == FD_DEVICE)
       ret = device_ioctl(request, arg);
    else if (kind == FD_SYNC_FILE)
       ret = request == SYNC_IOC_FILE_INFO ? 0 : -EINVAL;

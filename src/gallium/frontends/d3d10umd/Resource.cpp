@@ -149,16 +149,18 @@ SunxiAliasDrop(uint64_t token, struct pipe_resource *res)
    ReleaseSRWLockExclusive(&g_aliasLock);
 }
 
-/* A new reference to token's pipe_resource, or NULL. */
+/* A new reference to token's pipe_resource on this screen, or NULL. After an
+ * adapter loss the process gets a new screen (Adapter.cpp); entries made on
+ * the lost one must not be handed to devices of the new one. */
 static struct pipe_resource *
-SunxiAliasGet(uint64_t token)
+SunxiAliasGet(uint64_t token, struct pipe_screen *screen)
 {
    struct pipe_resource *res = NULL;
    if (!token)
       return NULL;
    AcquireSRWLockShared(&g_aliasLock);
    for (unsigned i = 0; i < ARRAY_SIZE(g_alias); ++i) {
-      if (g_alias[i].token == token) {
+      if (g_alias[i].token == token && g_alias[i].res && g_alias[i].res->screen == screen) {
          pipe_resource_reference(&res, g_alias[i].res);
          break;
       }
@@ -1267,7 +1269,7 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
 
    /* Created in this process: share the creator's GPU image (see
     * SunxiAliasSet) instead of a copy fed through the share store. */
-   struct pipe_resource *alias = SunxiAliasGet(priv->share_token);
+   struct pipe_resource *alias = SunxiAliasGet(priv->share_token, screen);
    if (alias && (alias->target != PIPE_TEXTURE_2D || alias->width0 != priv->width ||
                  alias->height0 != priv->height ||
                  util_format_get_blocksize(alias->format) != util_format_get_blocksize(templat.format))) {

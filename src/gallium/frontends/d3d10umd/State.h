@@ -171,6 +171,7 @@ CastDevice(D3D10DDI_HDEVICE hDevice)
  */
 bool SunxiDeviceLost(Device *pDevice);          /* true once the gallium context is lost */
 void SunxiReportDeviceLost(Device *pDevice);    /* DDI thread: pfnSetErrorCb(DEVICEREMOVED), once */
+void SunxiNoteScreenLost(void);                 /* Adapter.cpp: next OpenAdapter gets a new screen */
 
 
 static inline struct pipe_context *
@@ -196,8 +197,11 @@ CastPipeDevice(DXGI_DDI_HDEVICE hDevice)
 }
 
 
+/* SetError() records the DDI that failed (function and line) in the trace. */
+#define SetError(hDevice, hr) SunxiSetError((hDevice), (hr), __func__, __LINE__)
+
 static inline void
-SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
+SunxiSetError(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *func, int line)
 {
    if (FAILED(hr)) {
       Device *pDevice = CastDevice(hDevice);
@@ -209,8 +213,9 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
       /* Always traced: an app that silently drops to WARP got one of these.
        * WASSTILLDRAWING is the normal answer to a DO_NOT_WAIT poll. */
       if (hr != DXGI_DDI_ERR_WASSTILLDRAWING)
-         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: SetError hr=0x%08lx from %p\n", GetCurrentProcessId(),
-                         (unsigned long)hr, __builtin_return_address(0));
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: SetError hr=0x%08lx in %s:%d (caller %p)\n",
+                            GetCurrentProcessId(), (unsigned long)hr, func, line,
+                            __builtin_return_address(0));
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }

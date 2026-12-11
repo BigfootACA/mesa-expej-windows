@@ -1690,16 +1690,13 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    }
    /* The sampler switches to raw texels when either logical dimension
     * falls below one complete block. Both layouts share one allocation. */
-   /* Keep every private image uncompressed. On the A733 under Windows a
-    * render that samples a compressed image returns a few texels that are
-    * off by one bit, differently on every pass, and the firmware sometimes
-    * reports a fragment lockup; uncompressed images are exact. Until that is
-    * understood compression is opt-in there (PVR_NATIVE_NO_FBC=0). */
-#ifdef _WIN32
-   const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", true);
-#else
+   /* Frame buffer compression. On the A733 under Windows, renders that
+    * sampled a compressed image returned texels off by one bit and the
+    * firmware reported fragment lockups while the GPU ran on pll-gpu
+    * (PLL_GPU0 840 MHz / 2); with the core on PLL_PERI0 (sunxi_pep, 400 or
+    * 600 MHz) they are exact, so compression is on again.
+    * PVR_NATIVE_NO_FBC=1 keeps private images uncompressed. */
    const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", false);
-#endif
    bool compressed_mips = !no_fbc && templ->target == PIPE_TEXTURE_2D && templ->last_level &&
       templ->format == PIPE_FORMAT_R8G8B8A8_UNORM && (bind & private_color) == private_color &&
       !(bind & (external | PIPE_BIND_SHADER_IMAGE)) && samples == 1 &&
@@ -14789,6 +14786,10 @@ static enum pipe_reset_status native_get_reset_status(struct pipe_context *base)
    mtx_lock(&screen->mutex);
    bool lost = screen->lost;
    mtx_unlock(&screen->mutex);
+#ifdef _WIN32
+   /* The WDDM adapter went away (driver update, PnP restart). */
+   lost = lost || pvr_native_os_device_removed(screen->fd);
+#endif
    return lost ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
 }
 

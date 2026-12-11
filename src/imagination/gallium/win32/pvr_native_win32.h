@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,6 +68,11 @@ struct pvr_native_os_pollfd {
 
 /* Open the adapter; the result is used like the DRM render node's fd. */
 int pvr_native_os_open(void);
+
+/* True when the adapter behind this device descriptor is gone: an escape
+ * reported STATUS_DEVICE_REMOVED, or the descriptor belongs to an adapter
+ * generation that has since been replaced. */
+bool pvr_native_os_device_removed(int fd);
 
 int pvr_native_os_ioctl(int fd, unsigned long request, void *arg);
 void *pvr_native_os_mmap(void *addr, size_t length, int prot, int flags, int fd,

@@ -76,8 +76,10 @@ static void
 SunxiDeviceResetCb(void *data, enum pipe_reset_status status)
 {
    Device *pDevice = static_cast<Device *>(data);
-   if (pDevice && status != PIPE_NO_RESET)
+   if (pDevice && status != PIPE_NO_RESET) {
       InterlockedExchange(&pDevice->sunxi_device_lost, 1);
+      SunxiNoteScreenLost();
+   }
 }
 
 bool
@@ -91,6 +93,8 @@ SunxiDeviceLost(Device *pDevice)
    if (pipe->get_device_reset_status &&
        pipe->get_device_reset_status(pipe) != PIPE_NO_RESET) {
       InterlockedExchange(&pDevice->sunxi_device_lost, 1);
+      /* The runtime will open the adapter again: give it a new screen. */
+      SunxiNoteScreenLost();
       return true;
    }
    return false;
