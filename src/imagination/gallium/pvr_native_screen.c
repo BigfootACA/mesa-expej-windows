@@ -503,6 +503,10 @@ struct native_screen {
    unsigned copy_next;
    bool copy_is_tail, unpublished_writes;
    bool order_next_render_after_tail;
+   /* The images that the last read-only maps of linear images were copied
+    * into (native_take_readback): creating one costs more than the copy. */
+   struct pipe_resource *readback_cache[2];
+   unsigned readback_next;
    enum pipe_format resolve_format[2];
    mtx_t mutex;
    bool lost, mip_shader_ready[2];
@@ -579,6 +583,7 @@ struct native_transfer {
    uint32_t *linear;
    struct pipe_resource *staging;
    bool staging_dirty, tracks_texture_map, regional_fbc;
+   bool cache_staging; /* staging goes back to native_screen::readback_cache */
 };
 
 struct native_vertex_elements {
@@ -2406,6 +2411,47 @@ static struct pipe_box native_staging_tiles(const struct pipe_resource *image,
  *  - after the GPU wrote the image and before the CPU reads it, lines cached
  *    earlier are gone.
  * Call it wherever such an image enters the driver: map, copy and blit. */
+/* The image that a read-only map is copied into. A desktop process maps the
+ * same few surfaces again and again (every time it publishes one), and a
+ * new image of that size is a buffer allocation, a clear of its pages, two
+ * mappings and their removal: keep the last ones. */
+static const size_t native_readback_cache_max = 9 * 1024 * 1024;
+
+static struct pipe_resource *native_take_readback(struct pipe_screen *base, const struct pipe_resource *templ)
+{
+   struct native_screen *screen = (struct native_screen *)base;
+   struct pipe_resource *image = NULL;
+   mtx_lock(&screen->mutex);
+   for (unsigned i = 0; !image && i < ARRAY_SIZE(screen->readback_cache); i++) {
+      struct pipe_resource *cached = screen->readback_cache[i];
+      if (cached && cached->format == templ->format && cached->width0 == templ->width0 &&
+          cached->height0 == templ->height0) {
+         image = cached;
+         screen->readback_cache[i] = NULL;
+      }
+   }
+   mtx_unlock(&screen->mutex);
+   return image ? image : base->resource_create(base, templ);
+}
+
+static void native_return_readback(struct pipe_screen *base, struct pipe_resource *image)
+{
+   struct native_screen *screen = (struct native_screen *)base;
+   struct pipe_resource *evicted = image;
+   mtx_lock(&screen->mutex);
+   if (!screen->lost && ((struct native_resource *)image)->bo.size <= native_readback_cache_max) {
+      unsigned slot = 0;
+      while (slot < ARRAY_SIZE(screen->readback_cache) && screen->readback_cache[slot])
+         slot++;
+      if (slot == ARRAY_SIZE(screen->readback_cache))
+         slot = screen->readback_next++ % ARRAY_SIZE(screen->readback_cache);
+      evicted = screen->readback_cache[slot];
+      screen->readback_cache[slot] = image;
+   }
+   mtx_unlock(&screen->mutex);
+   pipe_resource_reference(&evicted, NULL);
+}
+
 static void native_sync_cpu_cached(struct pipe_screen *screen, const struct pipe_resource *resource)
 {
    if (!resource || !native_owns_resource(screen, resource))
@@ -2586,7 +2632,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
          .width0 = box->width, .height0 = box->height, .depth0 = 1, .array_size = 1,
          .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR, .usage = PIPE_USAGE_STAGING,
       };
-      mapping->staging = native_resource_create(ctx->screen, &temp);
+      mapping->staging = native_take_readback(ctx->screen, &temp);
       struct native_resource *linear = (struct native_resource *)mapping->staging;
       const bool copied = linear && linear->cpu_cached && linear->bo.map &&
                           native_copy_color_region(screen, linear, res, box);
@@ -2597,6 +2643,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
                  resource->width0, resource->height0, resource->bind);
       if (copied) {
          native_sync_cpu_cached(ctx->screen, mapping->staging);
+         mapping->cache_staging = true;
          transfer->stride = linear->stride;
          transfer->layer_stride = linear->stride * box->height;
          pipe_resource_reference(&transfer->resource, resource);
@@ -2763,7 +2810,12 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
       if ((transfer->usage & PIPE_MAP_WRITE) &&
           (!(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT) || mapping->staging_dirty))
          native_copy_color(ctx, transfer->resource, mapping->staging);
-      pipe_resource_reference(&mapping->staging, NULL);
+      if (mapping->cache_staging) {
+         native_return_readback(ctx->screen, mapping->staging);
+         mapping->staging = NULL;
+      } else {
+         pipe_resource_reference(&mapping->staging, NULL);
+      }
    } else if (mapping->linear && (transfer->usage & PIPE_MAP_WRITE) && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT)) {
       native_store_staged_texture(ctx, mapping, &transfer->box, true);
    }
@@ -15292,6 +15344,8 @@ static void native_screen_destroy(struct pipe_screen *base)
 {
    struct native_screen *screen = (struct native_screen *)base;
    native_finish_draws_locked(screen);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->readback_cache); i++)
+      pipe_resource_reference(&screen->readback_cache[i], NULL);
    native_compute_fini(screen);
    slab_destroy_parent(&screen->transfer_pool);
    free(screen->idle_buffer_transfer);
