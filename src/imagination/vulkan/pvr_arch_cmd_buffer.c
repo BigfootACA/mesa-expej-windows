@@ -10959,6 +10959,12 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          if (!render_pass && !state->render_pass_info.dr_info)
             break;
 
+         /* A barrier at the start of (dynamic) rendering comes before any
+          * graphics sub-command: there is no earlier fragment work to
+          * separate from. zink issues one from begin_rendering. */
+         if (!current_sub_cmd)
+            break;
+
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
          if (state->render_pass_info.dr_info) {
