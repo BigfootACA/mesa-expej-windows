@@ -1483,6 +1483,8 @@ CreateShaderResourceView(
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+   pSRView->sunxi_link.next = pSRView->sunxi_link.prev = NULL;
+   pSRView->sunxi_old_handle = NULL;
    struct pipe_resource *resource;
    enum pipe_format format;
 
@@ -1543,6 +1545,10 @@ CreateShaderResourceView(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
+   Device *pDevice = CastDevice(hDevice);
+   SunxiPresentViewLink(pDevice, &pSRView->sunxi_link, &pDevice->sunxi_present_srvs,
+                        pSRView->owner_resource);
 }
 
 
@@ -1568,6 +1574,8 @@ CreateShaderResourceView1(
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+   pSRView->sunxi_link.next = pSRView->sunxi_link.prev = NULL;
+   pSRView->sunxi_old_handle = NULL;
    struct pipe_resource *resource;
    enum pipe_format format;
 
@@ -1630,6 +1638,10 @@ CreateShaderResourceView1(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
+   Device *pDevice = CastDevice(hDevice);
+   SunxiPresentViewLink(pDevice, &pSRView->sunxi_link, &pDevice->sunxi_present_srvs,
+                        pSRView->owner_resource);
 }
 
 
@@ -1657,6 +1669,7 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 
+   SunxiPresentViewUnlink(&pSRView->sunxi_link);
    pipe->sampler_view_release(pipe, pSRView->handle);
    pSRView->handle = NULL;
 }

@@ -39,6 +39,7 @@
 #include "util/sunxi_trace.h"
 
 #include "Debug.h"
+#include "Shader.h"
 
 #include "util/format/u_format.h"
 #include "util/box.h"
@@ -317,6 +318,141 @@ _QueryResourceResidency( DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *QueryResourceResid
 
 
 /*
+ * Rotate swap chain buffers by handing each Resource the image of the next
+ * one, instead of copying every buffer whole (N + 1 copies for N buffers:
+ * 25-42 ms of a 1080p frame over RDP, 79 ms for DWM on the console).
+ *
+ * Whatever holds the image of a rotated Resource is pointed at the new one:
+ * its render target views (a pipe_surface is only a description here), its
+ * shader resource views (recreated from their own state), and the
+ * framebuffer and sampler views that are bound right now. The WDDM
+ * allocation rotates the same way in SunxiWddmRotateIdentities, so an image
+ * and its allocation stay together for good.
+ *
+ * false = something here is not a plain swap chain buffer; nothing was
+ * changed and the caller copies as before. The file
+ * C:\ProgramData\sunxi\rotatecopy forces that, to compare the two.
+ */
+static bool
+SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
+{
+   static volatile LONG s_forceCopy = -1;
+   if (s_forceCopy < 0) {
+      InterlockedExchange(&s_forceCopy,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\rotatecopy") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+   }
+   if (s_forceCopy == 1 || !pDevice || n < 2 || n > 32)
+      return false;
+
+   struct pipe_context *pipe = pDevice->pipe;
+   const struct pipe_resource *r0 = rs[0] ? rs[0]->resource : NULL;
+   for (UINT i = 0; i < n; ++i) {
+      const Resource *r = rs[i];
+      if (!r || !r->resource || r->buffer || !r->wddm_present || r->sunxi_alias || r->so_target)
+         return false;
+      const struct pipe_resource *p = r->resource;
+      if (p->format != r0->format || p->width0 != r0->width0 || p->height0 != r0->height0 ||
+          p->depth0 != r0->depth0 || p->array_size != r0->array_size ||
+          p->last_level != r0->last_level || p->nr_samples != r0->nr_samples ||
+          p->target != r0->target || p->bind != r0->bind ||
+          r->NumSubResources != rs[0]->NumSubResources)
+         return false;
+      for (UINT s = 0; s < r->NumSubResources; ++s) {
+         if (r->transfers && r->transfers[s])
+            return false;   /* mapped: the mapping belongs to the image */
+      }
+      for (UINT j = 0; j < i; ++j) {
+         if (rs[j] == r)
+            return false;
+      }
+   }
+
+   /* Resource i takes the image of resource i + 1, the last one that of resource 0. */
+   struct pipe_resource *firstImage = rs[0]->resource;
+   struct pipe_transfer **firstTransfers = rs[0]->transfers;
+   for (UINT i = 0; i + 1 < n; ++i) {
+      rs[i]->resource = rs[i + 1]->resource;
+      rs[i]->transfers = rs[i + 1]->transfers;
+   }
+   rs[n - 1]->resource = firstImage;
+   rs[n - 1]->transfers = firstTransfers;
+
+   auto rotated = [rs, n](const Resource *r) {
+      for (UINT i = 0; i < n; ++i) {
+         if (rs[i] == r)
+            return true;
+      }
+      return false;
+   };
+
+   unsigned numRtvs = 0, numSrvs = 0, failedSrvs = 0;
+   SunxiPresentViewLists(pDevice);
+   list_for_each_entry(RenderTargetView, v, &pDevice->sunxi_present_rtvs, sunxi_link) {
+      if (v->owner_resource && rotated(v->owner_resource)) {
+         pipe_resource_reference(&v->surface.texture, v->owner_resource->resource);
+         ++numRtvs;
+      }
+   }
+
+   bool rebind[MESA_SHADER_STAGES] = {};
+   list_for_each_entry(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
+      v->sunxi_old_handle = NULL;
+      if (!v->handle || !v->owner_resource || !rotated(v->owner_resource))
+         continue;
+      struct pipe_sampler_view templ = *v->handle;
+      struct pipe_sampler_view *fresh =
+         pipe->create_sampler_view(pipe, v->owner_resource->resource, &templ);
+      if (!fresh) {
+         ++failedSrvs;   /* keeps sampling the old image: wrong, but alive */
+         continue;
+      }
+      for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+         for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+            if (pDevice->sampler_views[s][i] == v->handle) {
+               pDevice->sampler_views[s][i] = fresh;
+               rebind[s] = true;
+            }
+         }
+      }
+      v->sunxi_old_handle = v->handle;
+      v->handle = fresh;
+      ++numSrvs;
+   }
+
+   bool fbChanged = false;
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+      Resource *r = pDevice->rt_resources[i];
+      if (r && pDevice->fb.cbufs[i].texture && rotated(r)) {
+         pipe_resource_reference(&pDevice->fb.cbufs[i].texture, r->resource);
+         fbChanged = true;
+      }
+   }
+   if (fbChanged)
+      pipe->set_framebuffer_state(pipe, &pDevice->fb);
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      if (rebind[s])
+         BindShaderResources(pDevice, (mesa_shader_stage)s);
+   }
+   /* Only now, when nothing is bound to them any more. */
+   list_for_each_entry(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
+      if (v->sunxi_old_handle) {
+         pipe->sampler_view_release(pipe, v->sunxi_old_handle);
+         v->sunxi_old_handle = NULL;
+      }
+   }
+
+   static volatile LONG s_diag;
+   const LONG d = InterlockedIncrement(&s_diag);
+   if (d <= 8 || failedSrvs) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: rotate by swap #%ld: %u buffers, %u RTVs, %u SRVs (%u failed), framebuffer %s\n",
+                  GetCurrentProcessId(), d, n, numRtvs, numSrvs, failedSrvs,
+                  fbChanged ? "rebound" : "not bound");
+   }
+   return true;
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * _RotateResourceIdentities --
@@ -344,6 +480,28 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
 
    assert(resource0);
    LOG_UNSUPPORTED(resource0->last_level);
+
+   /* The images change owners, without a copy, when these are plain swap chain buffers. */
+   {
+      Resource *rs[32];   /* > DXGI_MAX_SWAP_CHAIN_BUFFERS */
+      const UINT n = RotateResourceIdentities->Resources;
+      bool swapped = false;
+      if (n <= ARRAY_SIZE(rs)) {
+         for (UINT i = 0; i < n; ++i) {
+            rs[i] = CastResource(RotateResourceIdentities->pResources[i]);
+         }
+         swapped = SunxiRotateBySwap(CastDevice(RotateResourceIdentities->hDevice), rs, n);
+      }
+      if (swapped) {
+         SunxiWddmRotateIdentities(rs, n);
+         return S_OK;
+      }
+      static volatile LONG s_copies;
+      if (InterlockedIncrement(&s_copies) <= 4) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: rotate by copy: %u buffers %ux%u\n",
+                     GetCurrentProcessId(), n, resource0->width0, resource0->height0);
+      }
+   }
 
    /*
     * XXX: Copying is not very efficient, but it is much simpler than the

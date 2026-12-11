@@ -33,6 +33,7 @@
 
 #include "DriverIncludes.h"
 #include "util/u_hash_table.h"
+#include "util/list.h"
 #include "cso_cache/cso_context.h"
 #include "util/sunxi_trace.h"
 #include "ShaderParse.h"
@@ -120,6 +121,11 @@ struct Device
    struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
+   /* The views of swap chain buffers (Resource::wddm_present), which
+    * _RotateResourceIdentities points at other images instead of copying
+    * the pixels. Zeroed with the device: see SunxiPresentViewLists. */
+   struct list_head sunxi_present_rtvs;
+   struct list_head sunxi_present_srvs;
    /* Shared surfaces this device drew into or cleared since its last present.
     * Presentable shared surfaces (DComp atlases) are published only at a
     * present; _Present also publishes these, so that a surface the device
@@ -308,6 +314,7 @@ struct RenderTargetView
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
    Resource *owner_resource;
+   struct list_head sunxi_link;   /* in Device::sunxi_present_rtvs; next == NULL when not linked */
 };
 
 
@@ -464,6 +471,8 @@ struct ShaderResourceView
 {
    struct pipe_sampler_view *handle;
    Resource *owner_resource;
+   struct list_head sunxi_link;   /* in Device::sunxi_present_srvs; next == NULL when not linked */
+   struct pipe_sampler_view *sunxi_old_handle;   /* only inside _RotateResourceIdentities */
 };
 
 
@@ -471,6 +480,41 @@ static inline ShaderResourceView *
 CastShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
 {
    return static_cast<ShaderResourceView *>(hShaderResourceView.pDrvPrivate);
+}
+
+
+/*
+ * The lists of the views of swap chain buffers. The device is cleared with
+ * memset when it is created, which leaves the list heads zero.
+ */
+static inline void
+SunxiPresentViewLists(Device *pDevice)
+{
+   if (!pDevice->sunxi_present_rtvs.next) {
+      list_inithead(&pDevice->sunxi_present_rtvs);
+      list_inithead(&pDevice->sunxi_present_srvs);
+   }
+}
+
+/* A view that was never linked, or was unlinked, has next == NULL. */
+static inline void
+SunxiPresentViewLink(Device *pDevice, struct list_head *link, struct list_head *head,
+                     const Resource *owner)
+{
+   link->next = link->prev = NULL;
+   if (pDevice && owner && owner->wddm_present && !owner->buffer) {
+      SunxiPresentViewLists(pDevice);
+      list_addtail(link, head);
+   }
+}
+
+static inline void
+SunxiPresentViewUnlink(struct list_head *link)
+{
+   if (link->next) {
+      list_del(link);
+      link->next = link->prev = NULL;
+   }
 }
 
 

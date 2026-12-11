@@ -86,6 +86,7 @@ CreateRenderTargetView(
 
    struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+   pRTView->sunxi_link.next = pRTView->sunxi_link.prev = NULL;
 
    struct pipe_surface desc;
 
@@ -132,6 +133,10 @@ CreateRenderTargetView(
 
    pRTView->surface = desc;
    pRTView->owner_resource = CastResource(pCreateRenderTargetView->hDrvResource);
+   /* Views of swap chain buffers follow the images at _RotateResourceIdentities. */
+   Device *pDevice = CastDevice(hDevice);
+   SunxiPresentViewLink(pDevice, &pRTView->sunxi_link, &pDevice->sunxi_present_rtvs,
+                        pRTView->owner_resource);
 }
 
 
@@ -155,6 +160,7 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
 
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
 
+   SunxiPresentViewUnlink(&pRTView->sunxi_link);
    pipe_resource_reference(&pRTView->surface.texture, NULL);
 }
 

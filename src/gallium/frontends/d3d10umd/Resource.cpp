@@ -1508,6 +1508,17 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
          }
       }
    }
+   /* Nor a view that _RotateResourceIdentities would match with a later resource at this address. */
+   if (pResource->wddm_present && pDevice->sunxi_present_rtvs.next) {
+      list_for_each_entry_safe(RenderTargetView, v, &pDevice->sunxi_present_rtvs, sunxi_link) {
+         if (v->owner_resource == pResource)
+            SunxiPresentViewUnlink(&v->sunxi_link);
+      }
+      list_for_each_entry_safe(ShaderResourceView, v, &pDevice->sunxi_present_srvs, sunxi_link) {
+         if (v->owner_resource == pResource)
+            SunxiPresentViewUnlink(&v->sunxi_link);
+      }
+   }
 
    if (pResource->so_target) {
       pipe_so_target_reference(&pResource->so_target, NULL);
