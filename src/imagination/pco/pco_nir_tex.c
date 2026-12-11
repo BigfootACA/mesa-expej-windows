@@ -854,6 +854,13 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    bool use_int_coords = !tex_src_is_float(tex, nir_tex_src_coord) &&
                          hw_int_support;
 
+   /* A texel fetch through float coordinates samples on the texel's edge:
+    * point sampling then picked the texel at x-1 / y-1 for part of the
+    * pixels. Sample the texel centre. */
+   if (!use_int_coords && !tex_src_is_float(tex, nir_tex_src_coord) &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms))
+      float_coords = nir_fadd_imm(b, float_coords, 0.5);
+
    params.int_mode = use_int_coords;
    if (native_fetch && use_int_coords)
       params.lod_replace = tex_srcs[nir_tex_src_lod];
