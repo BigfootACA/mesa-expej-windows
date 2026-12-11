@@ -278,7 +278,10 @@ static void pvr_physical_device_get_supported_features(
       .geometryShader = false,
       .tessellationShader = false,
       .sampleRateShading = true,
-      .dualSrcBlend = false,
+      /* Blending is done in the fragment shader (nir_lower_blend), which
+       * takes the second colour output (dual_source_blend_index 1) as src1
+       * and removes it before the backend sees it. */
+      .dualSrcBlend = true,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
@@ -719,7 +722,7 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,
       .maxFragmentOutputAttachments = PVR_MAX_COLOR_ATTACHMENTS,
-      .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
+      .maxFragmentDualSrcAttachments = 1U,
       .maxFragmentCombinedOutputResources = 16U,
 
       /* Compute Shader Limits */
