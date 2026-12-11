@@ -555,10 +555,109 @@ SunxiMsaaEnabled(void)
 #endif
 }
 
-static bool
-SunxiMsaaFormat(enum pipe_format format)
+/*
+ * The runtime cross-checks multisample support inside each family of
+ * cast-compatible DXGI formats (the TYPELESS format and its typed members)
+ * and fails device creation with DXGI_ERROR_DRIVER_INTERNAL_ERROR at the
+ * first family whose members disagree: R32G32B32A32_TYPELESS maps to the
+ * unsupported R32G32B32A32_UNORM, so it answered 0 while _FLOAT answered 4x.
+ * Decide 4x per family instead, from the typed members that can be render
+ * targets or depth buffers, and answer the same for every member.
+ */
+static void
+SunxiDxgiFamily(DXGI_FORMAT Format, unsigned *lo, unsigned *hi)
 {
-   return SunxiMsaaEnabled() && util_format_get_blocksizebits(format) <= s_msaaMaxBits;
+   static const unsigned char ranges[][2] = {
+      {1, 4},   {5, 8},   {9, 14},  {15, 18}, {19, 22}, {23, 25}, {27, 32},
+      {33, 38}, {39, 43}, {44, 47}, {48, 52}, {53, 59}, {60, 64},
+   };
+   const unsigned f = (unsigned)Format;
+   for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
+      if (f >= ranges[i][0] && f <= ranges[i][1]) {
+         *lo = ranges[i][0];
+         *hi = ranges[i][1];
+         return;
+      }
+   }
+   *lo = *hi = f;
+}
+
+static bool
+SunxiDxgiTypeless(unsigned f)
+{
+   switch (f) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32_TYPELESS:
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32_TYPELESS:
+   case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R16G16_TYPELESS:
+   case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+   case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* 1: 4x for the whole family, 0: none. Cached per process. */
+static bool
+SunxiMsaaFamily4x(struct pipe_screen *screen, DXGI_FORMAT Format)
+{
+   static signed char cache[256];
+   static bool cache_init = false;
+   if (!SunxiMsaaEnabled() || (unsigned)Format >= ARRAY_SIZE(cache))
+      return false;
+   if (!cache_init) {
+      memset(cache, -1, sizeof cache);
+      cache_init = true;
+   }
+   if (cache[Format] >= 0)
+      return cache[Format] != 0;
+
+   unsigned lo, hi;
+   SunxiDxgiFamily(Format, &lo, &hi);
+   unsigned members[4], n = 0;
+   if (Format == DXGI_FORMAT_B8G8R8A8_UNORM || Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+       Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+      members[n++] = DXGI_FORMAT_B8G8R8A8_UNORM;
+      members[n++] = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+      members[n++] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+   } else if (Format == DXGI_FORMAT_B8G8R8X8_UNORM || Format == DXGI_FORMAT_B8G8R8X8_TYPELESS ||
+              Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+      members[n++] = DXGI_FORMAT_B8G8R8X8_UNORM;
+      members[n++] = DXGI_FORMAT_B8G8R8X8_TYPELESS;
+      members[n++] = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+   }
+
+   bool any = false, all = true;
+   for (unsigned i = 0; i < (n ? n : hi - lo + 1); ++i) {
+      const unsigned f = n ? members[i] : lo + i;
+      if (SunxiDxgiTypeless(f))
+         continue;
+      const enum pipe_format pf = FormatTranslate((DXGI_FORMAT)f, false);
+      if (pf == PIPE_FORMAT_NONE)
+         continue;
+      const unsigned bind = util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL
+                                                                : PIPE_BIND_RENDER_TARGET;
+      if (!screen->is_format_supported(screen, pf, PIPE_TEXTURE_2D, 0, 0, bind))
+         continue;   /* not a render target / depth format: no constraint */
+      any = true;
+      if (util_format_get_blocksizebits(pf) > s_msaaMaxBits ||
+          !screen->is_format_supported(screen, pf, PIPE_TEXTURE_2D, 4, 4, bind))
+         all = false;
+   }
+   const bool ok = any && all;
+   if (n) {
+      for (unsigned i = 0; i < n; ++i)
+         cache[members[i]] = ok;
+   } else {
+      for (unsigned f = lo; f <= hi; ++f)
+         cache[f] = ok;
+   }
+   return ok;
 }
 
 
@@ -604,44 +703,25 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
 
-      if (!SunxiMsaaFormat(format)) {
-         /* no multisample caps */
-      } else if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                             PIPE_BIND_RENDER_TARGET)) {
+      if (SunxiMsaaFamily4x(screen, Format))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      } else {
-         /* FL10_1 wants 4x on (almost) every render target format; the
-          * runtime refuses the device when one is missing. */
-         DebugPrintf("SUNXI_UMD[pid=%lu]: no 4x MSAA render target for DXGI %u (pipe %u)\n",
-                     GetCurrentProcessId(), (unsigned)Format, (unsigned)format);
-      }
    }
 
    if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
                                    PIPE_BIND_SAMPLER_VIEW)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
 
-      if (SunxiMsaaFormat(format) &&
-          screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                      PIPE_BIND_RENDER_TARGET)) {
+      if (SunxiMsaaFamily4x(screen, Format))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
-      }
    }
 
-   /*
-    * The D3D10 DDI has no separate depth-stencil caps: multisampled depth
-    * buffers go through the same MULTISAMPLE_RENDERTARGET bit. It must agree
-    * with CheckMultisampleQualityLevels, which reports depth formats too;
-    * the runtime refused the device (DXGI_ERROR_DRIVER_INTERNAL_ERROR) while
-    * depth formats had quality levels but no multisample cap.
-    */
-   if (SunxiMsaaFormat(format) && util_format_is_depth_or_stencil(format) &&
-       screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                   PIPE_BIND_DEPTH_STENCIL)) {
+   /* The D3D10 DDI has no separate depth-stencil caps: multisampled depth
+    * buffers go through the same MULTISAMPLE_RENDERTARGET bit. */
+   if (util_format_is_depth_or_stencil(format) &&
+       screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+                                   PIPE_BIND_DEPTH_STENCIL) &&
+       SunxiMsaaFamily4x(screen, Format))
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
-         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
-   }
 }
 
 
@@ -674,20 +754,16 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
    *pNumQualityLevels = 0;
    if (!SunxiMsaaEnabled())
       return;   /* old answer: no levels at all (see SunxiMsaaEnabled) */
-   /* Answer exactly what CheckFormatSupport reports, so the runtime's
-    * cross-check of the two never finds a mismatch: 1x for every supported
-    * format, 4x where the MULTISAMPLE_RENDERTARGET cap is set. */
-   UINT caps = 0;
-   CheckFormatSupport(hDevice, Format, &caps);
-   if (caps == 0 || (caps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED))
-      return;
-   if (SampleCount == 1 ||
-       (SampleCount == 4 && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)) ||
-       (SampleCount == 2 && s_msaa2x && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)))
+   /* The same answer for every member of a cast-compatible family (see
+    * SunxiMsaaFamily4x); 1x stays "no levels" like before so that only the
+    * multisample answers change. */
+   struct pipe_screen *screen = CastPipeContext(hDevice)->screen;
+   const bool family4x = SunxiMsaaFamily4x(screen, Format);
+   if ((SampleCount == 4 && family4x) || (SampleCount == 2 && s_msaa2x && family4x))
       *pNumQualityLevels = 1;
-   if (SampleCount > 1 && SampleCount <= 8)
-      DebugPrintf("SUNXI_UMD[pid=%lu]: CMQ DXGI %u x%u caps 0x%x -> %u\n", GetCurrentProcessId(),
-                  (unsigned)Format, SampleCount, caps, *pNumQualityLevels);
+   if (SampleCount > 1 && SampleCount <= 8 && family4x)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CMQ DXGI %u x%u -> %u\n", GetCurrentProcessId(),
+                  (unsigned)Format, SampleCount, *pNumQualityLevels);
 }
 
 
