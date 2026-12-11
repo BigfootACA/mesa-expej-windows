@@ -46,6 +46,7 @@
 
 #include "util/u_sampler.h"
 #include "util/u_framebuffer.h"
+#include "util/format/u_format.h"
 
 
 static SRWLOCK g_ctxCreateLock = SRWLOCK_INIT;
@@ -603,8 +604,26 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
 {
    //LOG_ENTRYPOINT();
 
-   /* XXX: Disable MSAA */
+   /*
+    * Feature level 10_1 requires 4x MSAA render targets for the common
+    * formats. Without it D2D / XAML lost the content they render through
+    * multisampled targets. One quality level for 1x and for every sample
+    * count the driver supports as a render target.
+    */
    *pNumQualityLevels = 0;
+   if (SampleCount == 1) {
+      *pNumQualityLevels = 1;
+      return;
+   }
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   struct pipe_screen *screen = pipe->screen;
+   const enum pipe_format format = FormatTranslate(Format, false);
+   if (format == PIPE_FORMAT_NONE || SampleCount > 32)
+      return;
+   const unsigned bind = util_format_is_depth_or_stencil(format) ? PIPE_BIND_DEPTH_STENCIL
+                                                                 : PIPE_BIND_RENDER_TARGET;
+   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, SampleCount, SampleCount, bind))
+      *pNumQualityLevels = 1;
 }
 
 

@@ -1538,7 +1538,57 @@ ResourceResolveSubResource(D3D10DDI_HDEVICE hDevice,        // IN
                            UINT SrcSubResource,             // IN
                            DXGI_FORMAT ResolveFormat)       // IN
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
+   LOG_ENTRYPOINT();
+
+   Device *pDevice = CastDevice(hDevice);
+   if (!CheckPredicate(pDevice)) {
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   Resource *pDst = CastResource(hDstResource);
+   Resource *pSrc = CastResource(hSrcResource);
+   struct pipe_resource *dst = pDst->resource;
+   struct pipe_resource *src = pSrc->resource;
+   if (!dst || !src) {
+      return;
+   }
+
+   const unsigned dstLevel = DstSubResource % (dst->last_level + 1);
+   const unsigned dstLayer = DstSubResource / (dst->last_level + 1);
+   const unsigned srcLevel = SrcSubResource % (src->last_level + 1);
+   const unsigned srcLayer = SrcSubResource / (src->last_level + 1);
+   enum pipe_format format = FormatTranslate(ResolveFormat, false);
+   if (format == PIPE_FORMAT_NONE) {
+      format = dst->format;
+   }
+
+   /* Average the samples of the multisampled source into the destination. */
+   struct pipe_blit_info info;
+   memset(&info, 0, sizeof info);
+   info.src.resource = src;
+   info.src.level = srcLevel;
+   info.src.format = format;
+   info.src.box.x = 0;
+   info.src.box.y = 0;
+   info.src.box.z = srcLayer;
+   info.src.box.width = u_minify(src->width0, srcLevel);
+   info.src.box.height = u_minify(src->height0, srcLevel);
+   info.src.box.depth = 1;
+   info.dst.resource = dst;
+   info.dst.level = dstLevel;
+   info.dst.format = format;
+   info.dst.box.x = 0;
+   info.dst.box.y = 0;
+   info.dst.box.z = dstLayer;
+   info.dst.box.width = u_minify(dst->width0, dstLevel);
+   info.dst.box.height = u_minify(dst->height0, dstLevel);
+   info.dst.box.depth = 1;
+   info.mask = util_format_is_depth_or_stencil(format) ? PIPE_MASK_ZS : PIPE_MASK_RGBA;
+   info.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &info);
+
+   SunxiWddmSyncResourceToAlloc(pDevice, pDst);
 }
 
 
