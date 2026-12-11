@@ -204,6 +204,48 @@ SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pRe
    return hr;
 }
 
+/*
+ * Where the time of the shared-surface path goes, per process: every surface
+ * a process publishes is read back from the GPU, copied into its WDDM
+ * allocation and copied into the kernel driver's share store; a consumer
+ * copies it out again and uploads it. One trace line for the first few and
+ * then every 64th: counts, megabytes, and the mean time of each stage.
+ */
+struct SunxiShareTimes {
+   volatile LONG count;
+   volatile LONG64 bytes;
+   volatile LONG64 stage[3];   /* QueryPerformanceCounter ticks */
+};
+static struct SunxiShareTimes s_pubTimes, s_readTimes;
+
+static LONG64
+SunxiTicks(void)
+{
+   LARGE_INTEGER t;
+   QueryPerformanceCounter(&t);
+   return t.QuadPart;
+}
+
+static void
+SunxiShareTimesAdd(struct SunxiShareTimes *t, const char *what, const char *const names[3],
+                   uint64_t bytes, const LONG64 at[4])
+{
+   for (unsigned i = 0; i < 3; ++i)
+      InterlockedAdd64(&t->stage[i], at[i + 1] - at[i]);
+   InterlockedAdd64(&t->bytes, (LONG64)bytes);
+   const LONG n = InterlockedIncrement(&t->count);
+   if (n > 4 && (n & 63))
+      return;
+   LARGE_INTEGER freq;
+   QueryPerformanceFrequency(&freq);
+   const double us = 1e6 / (double)freq.QuadPart / n;
+   sunxi_trace_printf("SHTIME pid=%lu %s n=%ld total=%.1fMB last=%.2fMB mean us: %s=%.0f %s=%.0f %s=%.0f\n",
+                      GetCurrentProcessId(), what, n, (double)t->bytes / 1048576.0,
+                      (double)bytes / 1048576.0,
+                      names[0], (double)t->stage[0] * us, names[1], (double)t->stage[1] * us,
+                      names[2], (double)t->stage[2] * us);
+}
+
 /* Sampled 16x16 grid: how many pixels are neither 0 nor opaque black. */
 static unsigned
 SunxiDiagColored(const void *base, size_t pitch, unsigned w, unsigned h, uint32_t *pCenter)
@@ -242,12 +284,16 @@ SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
       return;
    }
 
+   LONG64 at[4];
+   at[0] = SunxiTicks();
    uint8_t *buf = (uint8_t *)malloc((size_t)rowBytes * h);
    if (!buf) {
       return;
    }
+   at[1] = SunxiTicks();
    hr = SunxiShareEscape(pDevice, SUNXI_WDDM_SHARE_ESC_READ, pResource, buf,
                          rowBytes, rowBytes, h, &gen);
+   at[2] = SunxiTicks();
    if (SUCCEEDED(hr) && gen != 0u) {
       if (InterlockedIncrement(&s_diag) <= 32 && util_format_get_blocksize(res->format) == 4) {
          uint32_t center = 0;
@@ -260,6 +306,9 @@ SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
       u_box_2d(0, 0, w, h, &box);
       pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, buf, rowBytes,
                             (uintptr_t)rowBytes * h);
+      at[3] = SunxiTicks();
+      static const char *const names[3] = { "alloc", "store-read", "upload" };
+      SunxiShareTimesAdd(&s_readTimes, "consume", names, (uint64_t)rowBytes * h, at);
       sunxi_trace_printf("SHREAD pid=%lu tok=0x%llx gen=%u prev=%u serial=%u\n",
                          GetCurrentProcessId(), (unsigned long long)pResource->share_token, gen,
                          pResource->share_generation, pDevice->present_serial);
@@ -333,6 +382,8 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    struct pipe_box box;
    u_box_2d(0, 0, res->width0, res->height0, &box);
 
+   LONG64 at[4];
+   at[0] = SunxiTicks();
    struct pipe_transfer *transfer = NULL;
    void *srcMap = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
    if (!srcMap || !transfer) {
@@ -340,6 +391,7 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                   GetCurrentProcessId(), box.width, box.height, (unsigned)res->format);
       return;
    }
+   at[1] = SunxiTicks();
 
    /*
     * The allocation itself (scan-out primaries, same-process readers). A
@@ -365,6 +417,7 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
       unlockCb.phAllocations = &pResource->hAllocation;
       pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
    }
+   at[2] = SunxiTicks();
 
    uint32_t gen = 0;
    HRESULT shareHr = S_FALSE;
@@ -405,6 +458,12 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
                                     transfer->stride, box.width, box.height);
          }
       }
+   }
+   at[3] = SunxiTicks();
+   {
+      static const char *const names[3] = { "readback", "lock-copy", "store-write" };
+      SunxiShareTimesAdd(&s_pubTimes, "publish", names,
+                         (uint64_t)util_format_get_stride(res->format, box.width) * box.height, at);
    }
 
    /*
