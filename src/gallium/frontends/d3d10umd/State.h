@@ -137,6 +137,11 @@ struct Device
    ElementLayout *element_layout;
    BOOL velems_changed;
    BOOL vbuffers_changed;
+
+   /* Device loss (see SunxiDeviceLost): set from the gallium reset callback,
+    * possibly on a driver thread; the runtime is told once, on a DDI thread. */
+   volatile LONG sunxi_device_lost;
+   LONG sunxi_lost_reported;
 };
 
 
@@ -145,6 +150,20 @@ CastDevice(D3D10DDI_HDEVICE hDevice)
 {
    return static_cast<Device *>(hDevice.pDrvPrivate);
 }
+
+
+/*
+ * The GPU work of this driver goes to the KMD through private escapes, so
+ * the D3D runtime never sees a kernel call fail when the adapter goes away
+ * (driver update, device restart) or the Vulkan device is lost: it has to be
+ * told. Without that
+ *  - a process that only reads frames (the RDP indirect display driver)
+ *    keeps a dead device for ever: frozen picture, failed reconnects;
+ *  - resource creation on the dead device reports E_OUTOFMEMORY, and DWM
+ *    terminates itself on memory exhaustion instead of recreating its device.
+ */
+bool SunxiDeviceLost(Device *pDevice);          /* true once the gallium context is lost */
+void SunxiReportDeviceLost(Device *pDevice);    /* DDI thread: pfnSetErrorCb(DEVICEREMOVED), once */
 
 
 static inline struct pipe_context *
@@ -175,6 +194,11 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 {
    if (FAILED(hr)) {
       Device *pDevice = CastDevice(hDevice);
+      /* Whatever failed on a lost device failed because it is lost. */
+      if (SunxiDeviceLost(pDevice)) {
+         SunxiReportDeviceLost(pDevice);
+         return;
+      }
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }

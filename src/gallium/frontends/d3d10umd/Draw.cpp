@@ -382,9 +382,14 @@ SunxiLogDrawInputs(Device *pDevice)
    SunxiDrawLog("\n");
 }
 
-static void
+/* Returns false when the device is lost: the caller must not draw. */
+static bool
 ResolveState(Device *pDevice)
 {
+   if (SunxiDeviceLost(pDevice)) {
+      SunxiReportDeviceLost(pDevice);
+      return false;
+   }
    if (SunxiDrawLogEnabled())
       SunxiLogDrawInputs(pDevice);
    /* Debug: SUNXI_DRAWFLUSH=1 (test processes only) finishes all earlier GPU
@@ -443,6 +448,7 @@ ResolveState(Device *pDevice)
       cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
       pDevice->vbuffers_changed = false;
    }
+   return true;
 }
 
 
@@ -489,7 +495,8 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
 
    Device *pDevice = CastDevice(hDevice);
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice))
+      return;
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    SunxiDrawLog("Draw mode=%u count=%u start=%u\n", (unsigned)pDevice->primitive,
@@ -537,7 +544,8 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
                                   &restart_index, &index_size, &ib_offset);
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice))
+      return;
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -587,7 +595,8 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
       return;
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice))
+      return;
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    SunxiDrawLog("DrawInstanced mode=%u\n", (unsigned)pDevice->primitive);
@@ -643,7 +652,8 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
                                   &restart_index, &index_size, &ib_offset);
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice))
+      return;
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -701,7 +711,8 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice))
+      return;
 
    util_draw_init_info(&info);
    info.mode = pDevice->primitive;

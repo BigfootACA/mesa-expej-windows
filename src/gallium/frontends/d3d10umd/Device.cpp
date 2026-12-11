@@ -44,6 +44,7 @@
 
 #include "Debug.h"
 
+#include "util/sunxi_trace.h"
 #include "util/u_sampler.h"
 #include "util/u_framebuffer.h"
 #include "util/format/u_format.h"
@@ -64,6 +65,49 @@ static void APIENTRY CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,
                                           UINT SampleCount,
                                           __out UINT *pNumQualityLevels);
 static void APIENTRY SetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height);
+
+
+/*
+ * Device loss, see State.h. The gallium driver calls the reset callback when
+ * it finds its device lost (zink: a failed queue submit, possibly on its
+ * submit thread), so the callback only records the fact.
+ */
+static void
+SunxiDeviceResetCb(void *data, enum pipe_reset_status status)
+{
+   Device *pDevice = static_cast<Device *>(data);
+   if (pDevice && status != PIPE_NO_RESET)
+      InterlockedExchange(&pDevice->sunxi_device_lost, 1);
+}
+
+bool
+SunxiDeviceLost(Device *pDevice)
+{
+   if (!pDevice || !pDevice->pipe)
+      return false;
+   if (InterlockedCompareExchange(&pDevice->sunxi_device_lost, 0, 0))
+      return true;
+   struct pipe_context *pipe = pDevice->pipe;
+   if (pipe->get_device_reset_status &&
+       pipe->get_device_reset_status(pipe) != PIPE_NO_RESET) {
+      InterlockedExchange(&pDevice->sunxi_device_lost, 1);
+      return true;
+   }
+   return false;
+}
+
+void
+SunxiReportDeviceLost(Device *pDevice)
+{
+   if (!SunxiDeviceLost(pDevice))
+      return;
+   if (!InterlockedExchange(&pDevice->sunxi_lost_reported, 1)) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: device lost, reporting D3DDDIERR_DEVICEREMOVED\n",
+                         GetCurrentProcessId());
+   }
+   /* Repeating it is fine: every DDI that fails on a dead device says why. */
+   pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, D3DDDIERR_DEVICEREMOVED);
+}
 
 
 /*
@@ -150,6 +194,13 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    }
 
    pDevice->pipe = pipe;
+   if (pipe->set_device_reset_callback) {
+      /* Learn about a lost Vulkan device (see SunxiDeviceLost in State.h). */
+      struct pipe_device_reset_callback cb = {};
+      cb.reset = SunxiDeviceResetCb;
+      cb.data = pDevice;
+      pipe->set_device_reset_callback(pipe, &cb);
+   }
    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
    if (!pDevice->cso) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: cso_create_context returned NULL\n",
@@ -507,6 +558,11 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
    struct pipe_context *pipe = pDevice->pipe;
 
    pipe->flush(pipe, NULL, 0);
+
+   if (SunxiDeviceLost(pDevice)) {
+      SunxiReportDeviceLost(pDevice);
+      return;
+   }
 
    if (pDevice->has_wddm_context) {
       for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {

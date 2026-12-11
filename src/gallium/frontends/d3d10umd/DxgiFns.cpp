@@ -149,6 +149,11 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
 
    device->pipe->flush(device->pipe, NULL, 0);
+   if (SunxiDeviceLost(device)) {
+      /* The frame was never rendered; let the runtime recreate the device. */
+      SunxiReportDeviceLost(device);
+      return D3DDDIERR_DEVICEREMOVED;
+   }
    /* New frame: shared sources get refreshed again at their next draw. */
    device->present_serial++;
    sunxi_trace_printf("SHPRESENT pid=%lu serial=%u\n", GetCurrentProcessId(), device->present_serial);

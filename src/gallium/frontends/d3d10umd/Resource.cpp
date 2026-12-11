@@ -885,6 +885,13 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    memset(pResource, 0, sizeof *pResource);
 
+   /* Nothing can be created on a lost device. Say so: a creation that fails
+    * further down reports E_OUTOFMEMORY, on which DWM terminates itself. */
+   if (SunxiDeviceLost(CastDevice(hDevice))) {
+      SunxiReportDeviceLost(CastDevice(hDevice));
+      return;
+   }
+
 #if 0
    if (pCreateResource->pPrimaryDesc) {
       pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
@@ -1355,6 +1362,19 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
    Resource *pResource = CastResource(hResource);
    struct pipe_resource *resource = pResource->resource;
 
+   /* A process that only reads back (the RDP display driver) notices a lost
+    * device here: the copy before this map is what failed. */
+   if (!resource || SunxiDeviceLost(CastDevice(hDevice))) {
+      pMappedSubResource->pData = NULL;
+      pMappedSubResource->RowPitch = 0;
+      pMappedSubResource->DepthPitch = 0;
+      if (SunxiDeviceLost(CastDevice(hDevice)))
+         SunxiReportDeviceLost(CastDevice(hDevice));
+      else
+         SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+
    unsigned usage;
    switch (DDIMap) {
    case D3D10_DDI_MAP_READ:
@@ -1561,6 +1581,10 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
+   if (SunxiDeviceLost(pDevice) || !pDstResource->resource || !pSrcResource->resource) {
+      SunxiReportDeviceLost(pDevice);
+      return;
+   }
    if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
       SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
    }
@@ -1645,6 +1669,10 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
+   if (SunxiDeviceLost(pDevice) || !pDstResource->resource || !pSrcResource->resource) {
+      SunxiReportDeviceLost(pDevice);
+      return;
+   }
    if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
       SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
    }
