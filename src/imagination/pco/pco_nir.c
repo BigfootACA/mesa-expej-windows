@@ -1754,6 +1754,17 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
    if (list_is_singular(&nconst->def.uses))
       return false;
 
+   /* nir_foreach_use_safe below skips if-condition uses, and a phi source
+    * cannot get a new instruction "before" the phi. Removing the constant
+    * would leave such uses pointing at a removed instruction: later code
+    * crashed in nir_instr_insert or read a garbage condition (miscompiled
+    * D2D glyph shaders). Keep those constants as they are. */
+   nir_foreach_use_including_if (src, &nconst->def) {
+      if (nir_src_is_if(src) ||
+          nir_src_parent_instr(src)->type == nir_instr_type_phi)
+         return false;
+   }
+
    nir_foreach_use_safe (src, &nconst->def) {
       nir_instr *use_instr = nir_src_parent_instr(src);
       b->cursor = nir_before_instr(use_instr);
