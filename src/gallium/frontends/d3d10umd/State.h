@@ -110,6 +110,13 @@ struct Device
    struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
+   /* Shared surfaces this device drew into or cleared since its last present.
+    * Presentable shared surfaces (DComp atlases) are published only at a
+    * present; _Present also publishes these, so that a surface the device
+    * never presents itself (DWM's own glyph atlas with the caption buttons)
+    * still reaches the other device that opened it. */
+   struct Resource *sunxi_dirty_shared[16];
+   unsigned sunxi_num_dirty_shared;
    HANDLE hRTAdapter;   /* copied from the Adapter, for pfnEscapeCb */
    /* WDDM 2.x residency (SunxiWddmMakeResident): one paging queue per device.
     * residency_state: 0 = not tried, 1 = paging queue ready, 2 = unavailable (WDDM 1.x). */

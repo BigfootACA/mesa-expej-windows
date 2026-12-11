@@ -410,6 +410,7 @@ ResolveState(Device *pDevice)
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
       if (pDevice->rt_resources[i]) {
          pDevice->rt_resources[i]->wddm_dirty = true;
+         SunxiWddmNoteDirtyShared(pDevice, pDevice->rt_resources[i]);
       }
    }
 

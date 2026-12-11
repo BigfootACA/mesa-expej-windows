@@ -95,6 +95,10 @@ struct Resource;
 void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmRefreshBoundShared(struct Device *pDevice);
+/* Remember / publish / forget shared surfaces written by this device. */
+void SunxiWddmNoteDirtyShared(struct Device *pDevice, struct Resource *pResource);
+void SunxiWddmPublishDirtyShared(struct Device *pDevice, struct Resource *pExcept);
+void SunxiWddmForgetDirtyShared(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmMakeResident(struct Device *pDevice, D3DKMT_HANDLE hAllocation);
 void SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count);
 

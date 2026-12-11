@@ -253,6 +253,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    Resource *owner = rtv ? rtv->owner_resource : NULL;
    if (pDevice && pDevice->has_wddm_context && owner && owner->hAllocation) {
       owner->wddm_dirty = true;
+      SunxiWddmNoteDirtyShared(pDevice, owner);
       bool bound = false;
       for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
          bound = bound || pDevice->rt_resources[i] == owner;

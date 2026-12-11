@@ -552,6 +552,52 @@ SunxiWddmRefreshBoundShared(struct Device *pDevice)
    }
 }
 
+/* A draw or clear of this device wrote a shared surface (see State.h). */
+void
+SunxiWddmNoteDirtyShared(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice || !pResource || !pResource->hAllocation || !pResource->wddm_shared ||
+       pResource->wddm_opened || !pResource->share_token)
+      return;
+   for (unsigned i = 0; i < pDevice->sunxi_num_dirty_shared; ++i)
+      if (pDevice->sunxi_dirty_shared[i] == pResource)
+         return;
+   if (pDevice->sunxi_num_dirty_shared < ARRAY_SIZE(pDevice->sunxi_dirty_shared))
+      pDevice->sunxi_dirty_shared[pDevice->sunxi_num_dirty_shared++] = pResource;
+}
+
+/* At a present: publish every other shared surface written since the last
+ * one (pExcept, the presented surface, is published by the caller). */
+void
+SunxiWddmPublishDirtyShared(struct Device *pDevice, struct Resource *pExcept)
+{
+   if (!pDevice)
+      return;
+   for (unsigned i = 0; i < pDevice->sunxi_num_dirty_shared; ++i) {
+      struct Resource *r = pDevice->sunxi_dirty_shared[i];
+      if (r != pExcept && r->wddm_dirty) {
+         sunxi_trace_printf("SHDIRTYPUB pid=%lu tok=0x%llx\n", GetCurrentProcessId(),
+                            (unsigned long long)r->share_token);
+         SunxiWddmSyncResourceToAlloc(pDevice, r);
+      }
+   }
+   pDevice->sunxi_num_dirty_shared = 0;
+}
+
+void
+SunxiWddmForgetDirtyShared(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice)
+      return;
+   for (unsigned i = 0; i < pDevice->sunxi_num_dirty_shared; ++i) {
+      if (pDevice->sunxi_dirty_shared[i] == pResource) {
+         pDevice->sunxi_dirty_shared[i] =
+            pDevice->sunxi_dirty_shared[--pDevice->sunxi_num_dirty_shared];
+         return;
+      }
+   }
+}
+
 
 /*
  * ----------------------------------------------------------------------
@@ -1124,6 +1170,7 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
    Resource *pResource = CastResource(hResource);
 
    /* Never leave a dangling pointer for SunxiWddmRefreshBoundShared. */
+   SunxiWddmForgetDirtyShared(CastDevice(hDevice), pResource);
    Device *pDevice = CastDevice(hDevice);
    for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
       for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {

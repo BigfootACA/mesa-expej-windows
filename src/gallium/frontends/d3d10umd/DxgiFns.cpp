@@ -152,6 +152,10 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    /* New frame: shared sources get refreshed again at their next draw. */
    device->present_serial++;
    sunxi_trace_printf("SHPRESENT pid=%lu serial=%u\n", GetCurrentProcessId(), device->present_serial);
+   /* Other shared surfaces this device wrote this frame (e.g. DWM's own
+    * glyph atlas, which it never presents): publish them now too. */
+   if (device->has_wddm_context)
+      SunxiWddmPublishDirtyShared(device, pSrcResource);
 
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
