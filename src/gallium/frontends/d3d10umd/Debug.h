@@ -45,6 +45,9 @@ SunxiDrawDumpEnabled(void);
 bool
 SunxiShareDumpEnabled(void);
 
+unsigned
+SunxiTraceEpoch(void);
+
 void
 SunxiDrawLog(const char *format, ...);
 

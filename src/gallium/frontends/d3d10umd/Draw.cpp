@@ -182,7 +182,11 @@ static void
 SunxiDumpTextureOnce(struct pipe_context *pipe, struct pipe_resource *res, unsigned d, unsigned slot)
 {
    static struct pipe_resource *seen[128];
-   static unsigned nseen;
+   static unsigned nseen, epoch;
+   if (epoch != SunxiTraceEpoch()) {
+      epoch = SunxiTraceEpoch();
+      nseen = 0;
+   }
    for (unsigned i = 0; i < nseen; ++i)
       if (seen[i] == res)
          return;
@@ -208,7 +212,13 @@ SunxiDumpDrawState(Device *pDevice, unsigned d)
 
    struct Shader *ps = pDevice->sunxi_ps;
    static struct Shader *seen[256];
-   static unsigned nseen;
+   static unsigned nseen, epoch;
+   static unsigned rt_dumps;
+   if (epoch != SunxiTraceEpoch()) {
+      epoch = SunxiTraceEpoch();
+      nseen = 0;
+      rt_dumps = 0;
+   }
    bool known = !ps;
    for (unsigned i = 0; !known && i < nseen; ++i)
       known = seen[i] == ps;
@@ -273,7 +283,6 @@ SunxiDumpDrawState(Device *pDevice, unsigned d)
       }
    }
 
-   static unsigned rt_dumps;
    struct pipe_resource *rt = pDevice->fb.nr_cbufs ? pDevice->fb.cbufs[0].texture : NULL;
    if (rt && rt_dumps < 40) {
       ++rt_dumps;

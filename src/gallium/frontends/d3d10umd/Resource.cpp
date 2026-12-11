@@ -202,8 +202,14 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
                      const uint8_t *p, uint32_t stride, unsigned w, unsigned h)
 {
    static volatile LONG s_dumps;
-   if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiShareDumpEnabled() ||
-       InterlockedIncrement(&s_dumps) > 40)
+   static unsigned s_epoch;
+   if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiShareDumpEnabled())
+      return;
+   if (s_epoch != SunxiTraceEpoch()) {   /* limits start over per trigger activation */
+      s_epoch = SunxiTraceEpoch();
+      s_dumps = 0;
+   }
+   if (InterlockedIncrement(&s_dumps) > 40)
       return;
    CreateDirectoryA("C:\\ProgramData\\sunxi\\dwmdump", NULL);
    char path[MAX_PATH];

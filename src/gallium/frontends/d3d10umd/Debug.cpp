@@ -133,6 +133,17 @@ SunxiDrawLogFileOn(void)
    return false;
 }
 
+/* Bumped each time the trigger file starts matching this process, so the
+ * per-process dump limits (40 render targets, textures and shaders once)
+ * start over for every activation of a long-lived process such as DWM. */
+static volatile LONG s_traceEpoch;
+
+unsigned
+SunxiTraceEpoch(void)
+{
+   return (unsigned)s_traceEpoch;
+}
+
 /* The trigger file names this process (checked at most once a second). */
 static bool
 SunxiTraceFileMatched(void)
@@ -142,7 +153,10 @@ SunxiTraceFileMatched(void)
    const ULONGLONG now = GetTickCount64();
    if (now - lastCheck >= 1000) {
       lastCheck = now;
-      fileOn = SunxiDrawLogFileOn();
+      const bool on = SunxiDrawLogFileOn();
+      if (on && !fileOn)
+         InterlockedIncrement(&s_traceEpoch);
+      fileOn = on;
    }
    return fileOn;
 }
