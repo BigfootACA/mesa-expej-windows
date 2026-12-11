@@ -1598,6 +1598,26 @@ areResourcesCompatible(const struct pipe_resource *src_resource, // IN
 
 
 /*
+ * A copy of this device wrote pDst. A WDDM-backed destination (shared
+ * surface, primary) is what other processes and the scanout read, so the
+ * copy is published there too, except for the device's own swap chain
+ * buffers: those are published at Present only (see wddm_present). DWM
+ * copies a dozen dirty rectangles into its back buffer per frame, and
+ * reading the whole surface back after each one took about 38 ms at
+ * 1920x1080 (15 copies = 0.6 s for one frame over RDP).
+ */
+static void
+SunxiWddmWroteByCopy(struct Device *pDevice, struct Resource *pDst)
+{
+   if (pDst && pDst->wddm_present && !pDst->wddm_opened) {
+      pDst->wddm_dirty = true;
+      return;
+   }
+   SunxiWddmSyncResourceToAlloc(pDevice, pDst);
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * ResourceCopy --
@@ -1673,9 +1693,7 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
       }
    }
 
-   /* A WDDM-backed destination (shared surface, primary) is what other
-    * processes and the scanout read: publish the copy there too. */
-   SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
+   SunxiWddmWroteByCopy(pDevice, pDstResource);
 }
 
 
@@ -1764,7 +1782,7 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
                                 &src_box);
    }
 
-   SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
+   SunxiWddmWroteByCopy(pDevice, pDstResource);
 }
 
 
