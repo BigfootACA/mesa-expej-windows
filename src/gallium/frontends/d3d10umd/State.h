@@ -200,6 +200,11 @@ struct Resource
    bool wddm_primary;
    bool wddm_shared;
    bool wddm_opened;
+   /* Opened in the process that created it: shares the creator's
+    * pipe_resource (same GPU memory) instead of share store copies. */
+   bool sunxi_alias;
+   /* Created here and registered for same-process opens (see Resource.cpp). */
+   bool sunxi_alias_registered;
    /* Device::present_serial + 1 when last refreshed from the allocation (0 = never). */
    unsigned wddm_refresh_serial;
    /* KMD share store (see sunxi_wddm_alloc_priv.h): token, and the store

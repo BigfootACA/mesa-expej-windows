@@ -91,6 +91,82 @@ SunxiNewShareToken(void)
    return ((uint64_t)GetCurrentProcessId() << 32) | (lo ? lo : 1u);
 }
 
+/*
+ * Same-process opens of shared surfaces. All devices of a process use one
+ * pipe_screen (Adapter.cpp AcquireSharedScreen), so a surface opened in the
+ * process that created it can use the creator's pipe_resource: one GPU
+ * image, written and read by every device in GPU submission order. Through
+ * the share store, writes made via an opened object were never published
+ * (DWM draws the caption buttons into its own glyph atlas through a second
+ * device that opened it) and readers saw a stale copy.
+ */
+static SRWLOCK g_aliasLock = SRWLOCK_INIT;
+static struct {
+   uint64_t token;
+   struct pipe_resource *res;
+} g_alias[128];
+
+static void
+SunxiAliasSet(uint64_t token, struct pipe_resource *res)
+{
+   if (!token)
+      return;
+   AcquireSRWLockExclusive(&g_aliasLock);
+   int free_slot = -1;
+   for (unsigned i = 0; i < ARRAY_SIZE(g_alias); ++i) {
+      if (g_alias[i].token == token) {
+         pipe_resource_reference(&g_alias[i].res, res);
+         if (!res)
+            g_alias[i].token = 0;
+         ReleaseSRWLockExclusive(&g_aliasLock);
+         return;
+      }
+      if (free_slot < 0 && !g_alias[i].token)
+         free_slot = (int)i;
+   }
+   if (res && free_slot >= 0) {
+      g_alias[free_slot].token = token;
+      g_alias[free_slot].res = NULL;
+      pipe_resource_reference(&g_alias[free_slot].res, res);
+   }
+   ReleaseSRWLockExclusive(&g_aliasLock);
+}
+
+/* Remove token's entry if it still maps to res. */
+static void
+SunxiAliasDrop(uint64_t token, struct pipe_resource *res)
+{
+   if (!token)
+      return;
+   AcquireSRWLockExclusive(&g_aliasLock);
+   for (unsigned i = 0; i < ARRAY_SIZE(g_alias); ++i) {
+      if (g_alias[i].token == token && g_alias[i].res == res) {
+         pipe_resource_reference(&g_alias[i].res, NULL);
+         g_alias[i].token = 0;
+         break;
+      }
+   }
+   ReleaseSRWLockExclusive(&g_aliasLock);
+}
+
+/* A new reference to token's pipe_resource, or NULL. */
+static struct pipe_resource *
+SunxiAliasGet(uint64_t token)
+{
+   struct pipe_resource *res = NULL;
+   if (!token)
+      return NULL;
+   AcquireSRWLockShared(&g_aliasLock);
+   for (unsigned i = 0; i < ARRAY_SIZE(g_alias); ++i) {
+      if (g_alias[i].token == token) {
+         pipe_resource_reference(&res, g_alias[i].res);
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&g_aliasLock);
+   return res;
+}
+
 static HRESULT
 SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
                  const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
@@ -935,6 +1011,11 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          pResource->wddm_shared = isShared || isPresent;
          pResource->share_token = priv.share_token;
          pResource->wddm_present = isPresent;
+         if (priv.share_token) {
+            /* same-process opens use this pipe_resource directly */
+            SunxiAliasSet(priv.share_token, pResource->resource);
+            pResource->sunxi_alias_registered = true;
+         }
          SunxiWddmMakeResident(pDevice, allocInfo.hAllocation);
          static volatile LONG s_createLog;
          if (InterlockedIncrement(&s_createLog) <= 48) {
@@ -1122,6 +1203,38 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    pResource->MipLevels = MAX2(priv->mip_levels, 1u);
    pResource->NumSubResources = pResource->MipLevels * templat.array_size;
    pResource->buffer = false;
+
+   /* Created in this process: share the creator's GPU image (see
+    * SunxiAliasSet) instead of a copy fed through the share store. */
+   struct pipe_resource *alias = SunxiAliasGet(priv->share_token);
+   if (alias && (alias->target != PIPE_TEXTURE_2D || alias->width0 != priv->width ||
+                 alias->height0 != priv->height ||
+                 util_format_get_blocksize(alias->format) != util_format_get_blocksize(templat.format))) {
+      pipe_resource_reference(&alias, NULL);
+   }
+   if (alias) {
+      pResource->resource = alias;
+      pResource->MipLevels = alias->last_level + 1u;
+      pResource->NumSubResources = pResource->MipLevels * MAX2(alias->array_size, 1u);
+      pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
+                                                             sizeof *pResource->transfers);
+      pResource->hKMResource = pOpenResource->hKMResource.handle;
+      pResource->hAllocation = info->hAllocation;
+      pResource->wddm_pitch = priv->pitch ? priv->pitch : ((priv->width * 4u + 63u) & ~63u);
+      pResource->wddm_width = priv->width;
+      pResource->wddm_height = priv->height;
+      pResource->wddm_primary = (priv->flags & SUNXI_WDDM_ALLOC_PRIMARY) != 0;
+      pResource->wddm_shared = true;
+      pResource->wddm_opened = false;   /* no share store refresh: same image */
+      pResource->wddm_present = (priv->flags & SUNXI_WDDM_ALLOC_PRESENTABLE) != 0;
+      pResource->sunxi_alias = true;
+      pResource->share_token = priv->share_token;
+      sunxi_trace_printf("SHALIAS pid=%lu tok=0x%llx %ux%u\n", GetCurrentProcessId(),
+                         (unsigned long long)priv->share_token, priv->width, priv->height);
+      SunxiWddmMakeResident(pDevice, pResource->hAllocation);
+      return;
+   }
+
    pResource->resource = screen->resource_create(screen, &templat);
    if (!pResource->resource) {
       SetError(hDevice, E_OUTOFMEMORY);
@@ -1168,6 +1281,9 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Resource *pResource = CastResource(hResource);
+
+   if (pResource->sunxi_alias_registered && !pResource->sunxi_alias)
+      SunxiAliasDrop(pResource->share_token, pResource->resource);
 
    /* Never leave a dangling pointer for SunxiWddmRefreshBoundShared. */
    SunxiWddmForgetDirtyShared(CastDevice(hDevice), pResource);
@@ -1867,6 +1983,15 @@ SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count)
       SunxiWddmSetIdentity(resources[i], &next);
    }
    SunxiWddmSetIdentity(resources[count - 1], &first);
+
+   /* Tokens moved to other pipe_resources: keep same-process opens right. */
+   for (unsigned i = 0; i < count; ++i) {
+      struct Resource *r = resources[i];
+      if (r && r->share_token && !r->sunxi_alias) {
+         SunxiAliasSet(r->share_token, r->resource);
+         r->sunxi_alias_registered = true;
+      }
+   }
 
    static volatile LONG s_diag;
    if (InterlockedIncrement(&s_diag) <= 8) {
