@@ -334,6 +334,10 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       Device *pDevice = CastDevice(hDevice);
       if (pDevice->sunxi_ps == pShader)
          pDevice->sunxi_ps = NULL;
+   }
+   /* Only pixel and vertex shaders set sunxi_code (a DXBC copy); the
+    * runtime does not zero the shader's private memory. */
+   if (pShader->type == MESA_SHADER_FRAGMENT || pShader->type == MESA_SHADER_VERTEX) {
       free(pShader->sunxi_code);
       pShader->sunxi_code = NULL;
    }
@@ -566,6 +570,10 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
 
    pShader->type = MESA_SHADER_VERTEX;
    pShader->output_resolved = true;
+   /* pCode[1] is the length in DWORDs; kept for the draw trace dump */
+   pShader->sunxi_code = (unsigned *)malloc(pCode[1] * sizeof(unsigned));
+   if (pShader->sunxi_code)
+      memcpy(pShader->sunxi_code, pCode, pCode[1] * sizeof(unsigned));
 
    memset(&pShader->state, 0, sizeof pShader->state);
    pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping);

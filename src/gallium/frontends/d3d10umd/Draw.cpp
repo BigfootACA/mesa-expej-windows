@@ -211,7 +211,7 @@ SunxiDumpDrawState(Device *pDevice, unsigned d)
    char path[MAX_PATH];
 
    struct Shader *ps = pDevice->sunxi_ps;
-   static struct Shader *seen[256];
+   static struct Shader *seen[512];
    static unsigned nseen, epoch;
    static unsigned rt_dumps;
    if (epoch != SunxiTraceEpoch()) {
@@ -219,26 +219,32 @@ SunxiDumpDrawState(Device *pDevice, unsigned d)
       nseen = 0;
       rt_dumps = 0;
    }
-   bool known = !ps;
-   for (unsigned i = 0; !known && i < nseen; ++i)
-      known = seen[i] == ps;
-   if (!known && nseen < 256) {
-      seen[nseen++] = ps;
+   /* DXBC + TGSI of each pixel and vertex shader, once per activation */
+   struct Shader *const shaders[2] = {ps, pDevice->bound_vs};
+   static const char *const tags[2] = {"ps", "vs"};
+   for (unsigned s = 0; s < 2; ++s) {
+      struct Shader *sh = shaders[s];
+      bool known = !sh;
+      for (unsigned i = 0; !known && i < nseen; ++i)
+         known = seen[i] == sh;
+      if (known || nseen >= ARRAY_SIZE(seen))
+         continue;
+      seen[nseen++] = sh;
       CreateDirectoryA(SUNXI_DUMP_DIR, NULL);
-      if (ps->sunxi_code) {
-         snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_ps_%p.bin", pid, (void *)ps);
+      if (sh->sunxi_code) {
+         snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_%s_%p.bin", pid, tags[s], (void *)sh);
          FILE *f = fopen(path, "wb");
          if (f) {
-            fwrite(ps->sunxi_code, sizeof(unsigned), ps->sunxi_code[1], f);
+            fwrite(sh->sunxi_code, sizeof(unsigned), sh->sunxi_code[1], f);
             fclose(f);
          }
       }
-      if (ps->state.tokens) {
+      if (sh->state.tokens) {
          const size_t sz = 1u << 17;
          char *text = (char *)calloc(1, sz);
          if (text) {
-            tgsi_dump_str(ps->state.tokens, 0, text, sz);
-            snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_ps_%p.txt", pid, (void *)ps);
+            tgsi_dump_str(sh->state.tokens, 0, text, sz);
+            snprintf(path, sizeof(path), SUNXI_DUMP_DIR "\\p%lu_%s_%p.txt", pid, tags[s], (void *)sh);
             FILE *f = fopen(path, "wb");
             if (f) {
                fwrite(text, 1, strlen(text), f);
