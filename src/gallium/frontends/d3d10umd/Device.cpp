@@ -521,38 +521,44 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
 
 
 /*
- * MSAA reporting (82..85) made the runtime refuse every device with
- * DXGI_ERROR_DRIVER_INTERNAL_ERROR. Until that is understood it is off,
- * except in a process started while C:\ProgramData\sunxi\msaa exists, so
- * a single test process can debug it without touching DWM.
+ * 4x MSAA is reported by default (feature level 10_1 needs it). Per process
+ * at its first query:
+ *   C:\ProgramData\sunxi\nomsaa exists -> no multisample support at all
+ *     (the pre-MSAA behaviour, as an escape hatch);
+ *   C:\ProgramData\sunxi\msaa holds "<max block bits> <report 2x>" ->
+ *     experiment knobs (formats wider than the limit get no 4x; 2x is
+ *     reported where 4x is) and every 4x answer is logged to the trace.
  */
-/* Trigger file contents (all optional): "<max block bits> <report 2x>". */
 static unsigned s_msaaMaxBits = 128;
 static int s_msaa2x = 0;
+static bool s_msaaLog = false;
 
 static bool
 SunxiMsaaEnabled(void)
 {
-#if SUPPORT_MSAA
-   return true;
-#else
    static int enabled = -1;
    if (enabled < 0) {
+      if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nomsaa") != INVALID_FILE_ATTRIBUTES) {
+         enabled = 0;
+         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA reporting disabled by nomsaa\n",
+                     GetCurrentProcessId());
+         return false;
+      }
+      enabled = 1;
       FILE *f = fopen("C:\\ProgramData\\sunxi\\msaa", "r");
-      enabled = f != NULL;
       if (f) {
          unsigned bits = 0;
          int twox = 0;
          if (fscanf(f, "%u %d", &bits, &twox) >= 1 && bits)
             s_msaaMaxBits = bits;
          s_msaa2x = twox;
+         s_msaaLog = true;
          fclose(f);
-         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA reporting enabled by trigger file (max %u bits, 2x %d)\n",
+         DebugPrintf("SUNXI_UMD[pid=%lu]: MSAA experiment knobs (max %u bits, 2x %d)\n",
                      GetCurrentProcessId(), s_msaaMaxBits, s_msaa2x);
       }
    }
    return enabled != 0;
-#endif
 }
 
 /*
@@ -730,7 +736,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
        SunxiMsaaFamily4x(screen, Format))
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 
-   if (SunxiMsaaFamily4x(screen, Format))
+   if (s_msaaLog && SunxiMsaaFamily4x(screen, Format))
       DebugPrintf("SUNXI_UMD[pid=%lu]: CFS DXGI %u caps 0x%x\n", GetCurrentProcessId(),
                   (unsigned)Format, *pFormatCaps);
 }
@@ -764,7 +770,7 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
     */
    *pNumQualityLevels = 0;
    if (!SunxiMsaaEnabled())
-      return;   /* old answer: no levels at all (see SunxiMsaaEnabled) */
+      return;   /* nomsaa: no levels at all */
    /* The same answer for every member of a cast-compatible family (see
     * SunxiMsaaFamily4x); 1x stays "no levels" like before so that only the
     * multisample answers change. */
@@ -788,7 +794,7 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
       family4x = false;
    if ((SampleCount == 4 && family4x) || (SampleCount == 2 && s_msaa2x && family4x))
       *pNumQualityLevels = 1;
-   if (SampleCount == 4)
+   if (s_msaaLog && SampleCount == 4)
       DebugPrintf("SUNXI_UMD[pid=%lu]: CMQ DXGI %u x%u -> %u\n", GetCurrentProcessId(),
                   (unsigned)Format, SampleCount, *pNumQualityLevels);
 }
