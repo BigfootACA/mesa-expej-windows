@@ -518,6 +518,10 @@ CreateSampler(D3D10DDI_HDEVICE hDevice,                        // IN
    state.border_color.f[3] = pSamplerDesc->BorderColor[3];
 
    pSamplerState->handle = pipe->create_sampler_state(pipe, &state);
+   SunxiDrawLog("CreateSampler %p filter=0x%x wrap=%u,%u,%u lod=%.2f..%.2f bias=%.2f cmp=%u border=%.2f,%.2f,%.2f,%.2f\n",
+                pSamplerState->handle, (unsigned)pSamplerDesc->Filter, state.wrap_s, state.wrap_t, state.wrap_r,
+                state.min_lod, state.max_lod, state.lod_bias, state.compare_mode,
+                state.border_color.f[0], state.border_color.f[1], state.border_color.f[2], state.border_color.f[3]);
 }
 
 

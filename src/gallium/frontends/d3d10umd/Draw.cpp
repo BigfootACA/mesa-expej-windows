@@ -380,6 +380,21 @@ SunxiLogDrawInputs(Device *pDevice)
          SunxiDrawLog(" vsrv%u=%08x", i, SunxiHashBuffer(pipe, v->texture, i == 0 ? nm[5] : NULL));
    }
    SunxiDrawLog("\n");
+   /* The PS views and samplers the draw samples (format, levels, layers,
+    * swizzle, sampler CSO; the sampler state is logged by CreateSampler). */
+   for (unsigned i = 0; i < 2; ++i) {
+      struct pipe_sampler_view *v = pDevice->sampler_views[MESA_SHADER_FRAGMENT][i];
+      if (!v)
+         continue;
+      const struct pipe_resource *t = v->texture;
+      SunxiDrawLog("psview d%u slot%u res=%p tgt=%u fmt=%u tex=%ux%u lvls=%u view lvl=%u..%u layer=%u..%u swz=%u%u%u%u smp=%p\n",
+                   d, i, (void *)t, (unsigned)v->target, (unsigned)v->format, t ? t->width0 : 0, t ? t->height0 : 0,
+                   t ? (unsigned)t->last_level + 1 : 0,
+                   v->target == PIPE_BUFFER ? 0 : v->u.tex.first_level, v->target == PIPE_BUFFER ? 0 : v->u.tex.last_level,
+                   v->target == PIPE_BUFFER ? 0 : v->u.tex.first_layer, v->target == PIPE_BUFFER ? 0 : v->u.tex.last_layer,
+                   v->swizzle_r, v->swizzle_g, v->swizzle_b, v->swizzle_a,
+                   pDevice->samplers[MESA_SHADER_FRAGMENT][i]);
+   }
 }
 
 /* Returns false when the device is lost: the caller must not draw. */
