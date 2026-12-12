@@ -136,6 +136,9 @@ enum {
     * pieces of this many draws, when a draw first needs one of them. */
    usc_chunk_draws = 64, usc_chunk_size = usc_chunk_draws * usc_slot_size,
    usc_chunks = (render_draws + usc_chunk_draws - 1) / usc_chunk_draws,
+   /* So do the draws' command slots and PDS pages, in smaller pieces. */
+   cmd_chunk_draws = 32,
+   cmd_chunks = (render_draws + cmd_chunk_draws - 1) / cmd_chunk_draws,
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
@@ -289,9 +292,14 @@ struct native_render {
    struct native_usc_cache_entry usc_cache[usc_cache_slots];
    /* usc: the tile programs and the shader cache, from tile_program_offset
     * on. draw_usc: what lies below, see usc_chunk_draws. */
-   struct pvr_native_bo commands, border, pds, usc, large_usc, tiles;
+   struct pvr_native_bo scissors, border, usc, large_usc, tiles;
    struct pvr_native_bo draw_usc[usc_chunks];
    unsigned draw_usc_count;
+   /* The command slot and the PDS page of each draw, cmd_chunk_draws draws
+    * to a buffer: see native_draw_command_memory(). scissors: the tables
+    * that follow the command slots in the address space. */
+   struct pvr_native_bo draw_commands[cmd_chunks], draw_pds[cmd_chunks];
+   unsigned draw_command_count;
    size_t tile_stride;
    pco_shader *color_load[2][PIPE_FORMAT_COUNT];
    pco_shader *ms_color_load[2][PIPE_FORMAT_COUNT];
@@ -5141,9 +5149,12 @@ static void native_render_fini(struct native_screen *screen)
       pvr_native_bo_destroy(fd, vm, &render->tiles);
       util_vma_heap_free(&screen->general, address, size);
    }
-   pvr_native_bo_destroy(fd, vm, &render->pds);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->draw_commands); i++) {
+      pvr_native_bo_destroy(fd, vm, &render->draw_pds[i]);
+      pvr_native_bo_destroy(fd, vm, &render->draw_commands[i]);
+   }
    pvr_native_bo_destroy(fd, vm, &render->border);
-   pvr_native_bo_destroy(fd, vm, &render->commands);
+   pvr_native_bo_destroy(fd, vm, &render->scissors);
    pvr_native_render_static_destroy(fd, vm, &render->static_bo);
    util_vma_heap_free(&screen->general, render->va, render_va_size);
    *render = (struct native_render){0};
@@ -5171,14 +5182,15 @@ static bool native_render_init(struct native_screen *screen)
    const uint64_t flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
    /* One read-only zero page follows the mutable texture border table. */
    const unsigned border_size = native_border_table_bytes + page_size;
-   const unsigned pds_size = render_draws * page_size;
+   /* The command slots below the scissor tables, 13 MiB, and the draws' PDS
+    * pages, 7 MiB, get memory when a draw first uses them. */
    const unsigned commands_size = scissor_offset + render_slots * page_size;
    int fd = screen->fd;
    uint32_t vm = screen->vm;
    if (pvr_native_render_static_create(fd, vm, screen->heaps, &render->static_bo) ||
-       pvr_native_bo_create(fd, vm, render->va, commands_size, flags, &render->commands) ||
+       pvr_native_bo_create(fd, vm, render->va + scissor_offset, render_slots * page_size, flags,
+                            &render->scissors) ||
        pvr_native_bo_create(fd, vm, render->va + commands_size, border_size, flags, &render->border) ||
-       pvr_native_bo_create(fd, vm, pds + render_pds, pds_size, flags, &render->pds) ||
        /* Not the 53 MiB of shader slots of the draws below it: a draw only
         * uses its own when the cache has no room, see native_draw_usc(). */
        pvr_native_bo_create(fd, vm, usc + render_usc + tile_program_offset,
@@ -7813,6 +7825,57 @@ static uint8_t *native_draw_usc(struct native_screen *screen, unsigned draw_offs
                  usc_chunk_size / 1024);
    }
    return (uint8_t *)bo->map + draw_offset % usc_chunk_size;
+}
+
+/* Gives a draw's command slot and PDS page memory. The arenas have one of
+ * each for all 1712 draws, 20 MiB, and a process that draws a few things a
+ * frame uses a handful: the first draws of each fence slot, at the end, and
+ * the start of the shared ring, which native_draw() rewinds whenever
+ * nothing is rendering. So the memory is made cmd_chunk_draws draws at a
+ * time, when one is first used, and stays. false: no memory.
+ */
+static bool native_draw_command_memory(struct native_screen *screen, unsigned slot)
+{
+   struct native_render *render = &screen->render;
+   const unsigned chunk = slot / cmd_chunk_draws;
+   assert(slot < render_draws);
+   struct pvr_native_bo *commands = &render->draw_commands[chunk];
+   struct pvr_native_bo *pds = &render->draw_pds[chunk];
+   if (commands->map && pds->map)
+      return true;
+   const unsigned first = chunk * cmd_chunk_draws;
+   const unsigned draws = MIN2(cmd_chunk_draws, render_draws - first);
+   const uint64_t pds_base = screen->heaps[DRM_PVR_HEAP_PDS_CODE_DATA].base + render_pds;
+   const uint64_t flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
+   if (!commands->map &&
+       (commands->handle ||
+        pvr_native_bo_create(screen->fd, screen->vm, render->va + (uint64_t)first * render_command_stride,
+                             draws * render_command_stride, flags, commands) || !commands->map))
+      return false;
+   if (!pds->map &&
+       (pds->handle ||
+        pvr_native_bo_create(screen->fd, screen->vm, pds_base + (uint64_t)first * page_size,
+                             draws * page_size, flags, pds) || !pds->map))
+      return false;
+   render->draw_command_count++;
+   if (render->draw_command_count <= 4 || render->draw_command_count % 16 == 0 ||
+       render->draw_command_count == ARRAY_SIZE(render->draw_commands))
+      fprintf(stderr, "PowerVR native: command slots of draws %u.. get memory (%u of %u pieces, %u KiB each)\n",
+              first, render->draw_command_count, (unsigned)ARRAY_SIZE(render->draw_commands),
+              cmd_chunk_draws * (render_command_stride + page_size) / 1024);
+   return true;
+}
+
+/* Where they are, once native_draw_command_memory() has succeeded for the slot. */
+static inline uint8_t *native_draw_commands(const struct native_render *render, unsigned slot)
+{
+   return (uint8_t *)render->draw_commands[slot / cmd_chunk_draws].map +
+          slot % cmd_chunk_draws * render_command_stride;
+}
+
+static inline uint8_t *native_draw_pds(const struct native_render *render, unsigned slot)
+{
+   return (uint8_t *)render->draw_pds[slot / cmd_chunk_draws].map + slot % cmd_chunk_draws * page_size;
 }
 
 /* 0: no memory for the draw's own slot. */
@@ -10930,19 +10993,27 @@ native_extend_geometry_replay(uint8_t *mem, uint8_t *pds,
    return extra + 1;
 }
 
-/* The command slot of the batch's next draw, waiting for an older render
- * that still owns it in the shared ring. UINT_MAX on a wait failure. */
+/* The command slot of the batch's next draw, with memory, waiting for an
+ * older render that still owns it in the shared ring. UINT_MAX on a wait
+ * failure or without memory. */
 static unsigned native_batch_command_slot(struct native_screen *screen, unsigned ordinal)
 {
    struct native_render *render = &screen->render;
-   if (ordinal < local_draws_per_slot)
-      return shared_command_draws + render->next_slot * local_draws_per_slot + ordinal;
-   unsigned slot = (render->command_cursor + ordinal - local_draws_per_slot) % shared_command_draws;
-   struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
-   if (owner->busy &&
-       (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
-       !native_wait_render_slot(screen, owner))
+   unsigned slot;
+   if (ordinal < local_draws_per_slot) {
+      slot = shared_command_draws + render->next_slot * local_draws_per_slot + ordinal;
+   } else {
+      slot = (render->command_cursor + ordinal - local_draws_per_slot) % shared_command_draws;
+      struct native_render_slot *owner = &render->slots[render->command_owner[slot]];
+      if (owner->busy &&
+          (slot + shared_command_draws - owner->first_command) % shared_command_draws < owner->command_count &&
+          !native_wait_render_slot(screen, owner))
+         return UINT_MAX;
+   }
+   if (!native_draw_command_memory(screen, slot)) {
+      native_draw_failure("command slot memory");
       return UINT_MAX;
+   }
    return slot;
 }
 
@@ -10950,9 +11021,8 @@ static unsigned native_batch_command_slot(struct native_screen *screen, unsigned
 static void native_link_index_lists(struct native_render_batch *batch, struct native_render *render,
                                     unsigned slot)
 {
-   struct pvr_native_draw_memory *memory =
-      (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
-   const uint64_t link = render->commands.address + slot * render_command_stride +
+   struct pvr_native_draw_memory *memory = (void *)native_draw_commands(render, slot);
+   const uint64_t link = render->va + (uint64_t)slot * render_command_stride +
                          offsetof(struct pvr_native_draw_memory, index_lists);
    batch->tail[0] = 0x80000000 | (uint32_t)(link >> 32); /* VDM STREAM_LINK */
    batch->tail[1] = (uint32_t)link;
@@ -11109,11 +11179,12 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             if (slot == UINT_MAX)
                return false;
          }
-         const uint64_t state = render->commands.address + slot * render_command_stride;
-         const uint32_t pds_offset = render_pds + slot * page_size;
-         struct pvr_native_draw_memory *memory =
-            (void *)((uint8_t *)render->commands.map + slot * render_command_stride);
-         struct pvr_native_draw_pds *pds = (void *)((uint8_t *)render->pds.map + slot * page_size);
+         /* Without a slot (neither constants nor a fetch program) none of these is used. */
+         const bool has_slot = slot != UINT_MAX;
+         const uint64_t state = has_slot ? render->va + (uint64_t)slot * render_command_stride : 0;
+         const uint32_t pds_offset = has_slot ? render_pds + slot * page_size : 0;
+         struct pvr_native_draw_memory *memory = has_slot ? (void *)native_draw_commands(render, slot) : NULL;
+         struct pvr_native_draw_pds *pds = has_slot ? (void *)native_draw_pds(render, slot) : NULL;
          if (constant_delta) {
             const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
             uint8_t *constants = (uint8_t *)memory + const_offset;
@@ -11793,8 +11864,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       native_prepare_packed_cull(screen, ctx, draw->count, indices) : NULL;
    if (!native_wait_render_slot(screen, &render->slots[render->next_slot]))
       return false;
-   if (!batch->count)
+   if (!batch->count) {
       render->slots[render->next_slot].large_usc_used = 0;
+      /* Nothing renders: the records of the shared ring are all free, so
+       * start it again at its beginning instead of walking on through
+       * memory that no draw has touched yet. (Were a render still running
+       * after all, its records make the draws that reach them wait.) */
+      if (render->command_cursor && native_gpu_idle(screen))
+         render->command_cursor = 0;
+   }
    const uint64_t packed_indices = indices;
    unsigned submitted_vertices = cull ?
       native_upload_packed_cull(screen, cull, draw->count, &indices, &split) : draw->count;
@@ -11818,13 +11896,15 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
           !native_wait_render_slot(screen, owner))
          return false;
    }
-   uint64_t state = render->commands.address + slot * render_command_stride;
+   if (!native_draw_command_memory(screen, slot))
+      return native_draw_failure("command slot memory");
+   uint64_t state = render->va + (uint64_t)slot * render_command_stride;
    /* A render batch shares the first draw's background and end-of-tile
     * programs. Its slot is reusable only after its fragment fence. */
    unsigned tile_offset = tile_program_offset + render->next_slot * tile_program_stride;
    uint8_t *tile_code = native_usc_tail(render, tile_offset);
-   uint8_t *mem = (uint8_t *)render->commands.map + slot * render_command_stride;
-   uint8_t *pds = (uint8_t *)render->pds.map + slot * page_size;
+   uint8_t *mem = native_draw_commands(render, slot);
+   uint8_t *pds = native_draw_pds(render, slot);
    unsigned pds_offset = render_pds + slot * page_size;
    struct pvr_native_xfb_packets xfb_packets;
    if (capture) {
@@ -12223,7 +12303,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       .packed_zs = packed_zs && zs_test,
       .stencil_state = stencil_test ? stencil : NULL,
       .depth_bias = depth_bias_enabled ? &depth_bias : NULL,
-      .scissor_table = render->commands.address + table_offset,
+      .scissor_table = render->va + table_offset,
       .scissor_index = scissor_index,
       /* A first draw can initialize an attachment with undefined contents. */
       .load_depth = depth_slice && depth_slice->valid && !depth_slice->pending_clear,
@@ -12514,7 +12594,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (zs_test)
       batch->color_writeback.maxx = 0;
    if (new_scissor) {
-      uint8_t *table = (uint8_t *)render->commands.map + table_offset;
+      uint8_t *table = (uint8_t *)render->scissors.map + (table_offset - scissor_offset);
       memcpy(table + scissor_index * sizeof(scissor), scissor, sizeof(scissor));
       memcpy(batch->scissor, scissor, sizeof(scissor));
       batch->scissor_index = scissor_index;
