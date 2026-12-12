@@ -50,21 +50,20 @@
 #include "util/format/u_format.h"
 
 
+#include "Device.h"
+#include "D3D11Device.h"
+
+
 static SRWLOCK g_ctxCreateLock = SRWLOCK_INIT;
 
-static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
+/* DestroyDevice, Flush, CheckFormatSupport, CheckMultisampleQualityLevels
+ * and SetTextFilterSize are also entries of the D3D11 tables
+ * (D3D11Device.cpp): declared in Device.h. */
 static void APIENTRY RelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
                                 __in struct D3D10DDI_DEVICEFUNCS *pDeviceFunctions);
 static void APIENTRY RelocateDeviceFuncs1(D3D10DDI_HDEVICE hDevice,
                                 __in struct D3D10_1DDI_DEVICEFUNCS *pDeviceFunctions);
-static void APIENTRY Flush(D3D10DDI_HDEVICE hDevice);
-static void APIENTRY CheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
-                               __out UINT *pFormatCaps);
-static void APIENTRY CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,
-                                          DXGI_FORMAT Format,
-                                          UINT SampleCount,
-                                          __out UINT *pNumQualityLevels);
-static void APIENTRY SetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height);
+static void FillD3D10Funcs(D3D10DDIARG_CREATEDEVICE *pCreateData);
 
 
 /*
@@ -170,6 +169,22 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    case D3D10_1_7_DDI_INTERFACE_VERSION:
 #endif
       break;
+#if SUPPORT_D3D11
+   case D3D11_0_DDI_INTERFACE_VERSION:
+   case D3D11_1_DDI_INTERFACE_VERSION: {
+      /* Only offered without the kill switch (GetSupportedVersions), and
+       * only for 3D pipeline levels 10_0 / 10_1 (GetCaps). */
+      const D3D11DDI_3DPIPELINELEVEL level =
+         D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags);
+      if (SunxiD3D10DdiOnly() ||
+          (level != D3D11DDI_3DPIPELINELEVEL_10_0 && level != D3D11DDI_3DPIPELINELEVEL_10_1)) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice: interface 0x%08x pipeline level %u refused\n",
+                     GetCurrentProcessId(), pCreateData->Interface, (unsigned)level);
+         return E_FAIL;
+      }
+      break;
+   }
+#endif
    default:
       DebugPrintf("%s: unsupported interface version 0x%08x\n",
                   __func__, pCreateData->Interface);
@@ -288,6 +303,45 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    st_debug_parse();
 
+#if SUPPORT_D3D11
+   if (SunxiIsD3D11Interface(pCreateData->Interface)) {
+      D3D11FillDeviceFuncs(pCreateData);
+      D3D11FillDxgiFuncs(pCreateData);
+   } else
+#endif
+   {
+      FillD3D10Funcs(pCreateData);
+   }
+
+   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateDevice took %llu ms: context %llu, the rest %llu\n",
+                      GetCurrentProcessId(), (unsigned long long)(GetTickCount64() - createStart),
+                      (unsigned long long)(contextDone - createStart),
+                      (unsigned long long)(GetTickCount64() - contextDone));
+
+   static LONG s_devLog = 0;
+   if (InterlockedIncrement(&s_devLog) <= 16) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice iface=0x%08x ver=0x%08x wddm=%d screen=%s\n",
+                  GetCurrentProcessId(), pCreateData->Interface, pCreateData->Version,
+                  pDevice->has_wddm_context ? 1 : 0,
+                  screen && screen->get_name ? screen->get_name(screen) : "(null)");
+   }
+
+   if (pDevice->has_wddm_context) {
+      return S_OK;
+   } else {
+      // Software-mode fallback (D3D_DRIVER_TYPE_SOFTWARE) without WDDM KMD
+      return DXGI_STATUS_NO_REDIRECTION;
+   }
+}
+
+
+/*
+ * The D3D10.0 / D3D10.1 device function table and the DXGI 1.0 / 1.1
+ * functions (moved out of CreateDevice unchanged).
+ */
+static void
+FillD3D10Funcs(D3D10DDIARG_CREATEDEVICE *pCreateData)
+{
    /*
     * Fill in the D3D10 DDI functions
     */
@@ -427,26 +481,6 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
        pCreateData->Interface == D3D10_1_7_DDI_INTERFACE_VERSION) {
       pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource =
          _ResolveSharedResource;
-   }
-
-   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateDevice took %llu ms: context %llu, the rest %llu\n",
-                      GetCurrentProcessId(), (unsigned long long)(GetTickCount64() - createStart),
-                      (unsigned long long)(contextDone - createStart),
-                      (unsigned long long)(GetTickCount64() - contextDone));
-
-   static LONG s_devLog = 0;
-   if (InterlockedIncrement(&s_devLog) <= 16) {
-      DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice iface=0x%08x ver=0x%08x wddm=%d screen=%s\n",
-                  GetCurrentProcessId(), pCreateData->Interface, pCreateData->Version,
-                  pDevice->has_wddm_context ? 1 : 0,
-                  screen && screen->get_name ? screen->get_name(screen) : "(null)");
-   }
-
-   if (pDevice->has_wddm_context) {
-      return S_OK;
-   } else {
-      // Software-mode fallback (D3D_DRIVER_TYPE_SOFTWARE) without WDDM KMD
-      return DXGI_STATUS_NO_REDIRECTION;
    }
 }
 

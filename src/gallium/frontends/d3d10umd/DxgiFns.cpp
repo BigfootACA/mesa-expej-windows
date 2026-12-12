@@ -33,6 +33,7 @@
 #include <stdio.h>
 
 #include "DxgiFns.h"
+#include "D3D11Device.h"
 #include "Format.h"
 #include "Resource.h"
 #include "State.h"
@@ -600,10 +601,13 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
  * ----------------------------------------------------------------------
  */
 
-HRESULT APIENTRY
-_Blt(DXGI_DDI_ARG_BLT *Blt)
+/*
+ * pSrcRect: the source rectangle of pfnBlt1 (DXGI 1.2), NULL for pfnBlt
+ * (the whole source subresource).
+ */
+static HRESULT
+SunxiBlt(DXGI_DDI_ARG_BLT *Blt, const RECT *pSrcRect)
 {
-   LOG_ENTRYPOINT();
    SunxiFrameTimer frameTimer(SUNXI_FT_COPY);
 
    if (!Blt || !Blt->hDevice || !Blt->hDstResource || !Blt->hSrcResource) {
@@ -641,6 +645,18 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    info.src.box.width = u_minify(src->width0, srcLevel);
    info.src.box.height = u_minify(src->height0, srcLevel);
    info.src.box.depth = 1;
+   if (pSrcRect && pSrcRect->right > pSrcRect->left && pSrcRect->bottom > pSrcRect->top) {
+      const LONG srcRight = MIN2(pSrcRect->right, (LONG)info.src.box.width);
+      const LONG srcBottom = MIN2(pSrcRect->bottom, (LONG)info.src.box.height);
+      const LONG srcLeft = MAX2(pSrcRect->left, 0L);
+      const LONG srcTop = MAX2(pSrcRect->top, 0L);
+      if (srcRight <= srcLeft || srcBottom <= srcTop)
+         return E_INVALIDARG;
+      info.src.box.x = srcLeft;
+      info.src.box.y = srcTop;
+      info.src.box.width = srcRight - srcLeft;
+      info.src.box.height = srcBottom - srcTop;
+   }
 
    UINT left = Blt->DstLeft, top = Blt->DstTop, right = Blt->DstRight, bottom = Blt->DstBottom;
    if (right <= left || bottom <= top) {
@@ -673,6 +689,77 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    SunxiWddmSyncResourceToAlloc(device, pDst);
    return S_OK;
 }
+
+
+HRESULT APIENTRY
+_Blt(DXGI_DDI_ARG_BLT *Blt)
+{
+   LOG_ENTRYPOINT();
+   return SunxiBlt(Blt, NULL);
+}
+
+
+#if SUPPORT_D3D11
+/*
+ * DXGI 1.2 (D3D11.1 DDI) functions, see D3D11Device.cpp.
+ *
+ * pfnBlt1: pfnBlt with a source rectangle.
+ */
+HRESULT APIENTRY
+_Blt1(DXGI_DDI_ARG_BLT1 *Blt1)
+{
+   LOG_ENTRYPOINT();
+   if (!Blt1)
+      return E_INVALIDARG;
+   DXGI_DDI_ARG_BLT blt;
+   memset(&blt, 0, sizeof blt);
+   blt.hDevice = Blt1->hDevice;
+   blt.hDstResource = Blt1->hDstResource;
+   blt.DstSubresource = Blt1->DstSubresource;
+   blt.DstLeft = Blt1->DstLeft;
+   blt.DstTop = Blt1->DstTop;
+   blt.DstRight = Blt1->DstRight;
+   blt.DstBottom = Blt1->DstBottom;
+   blt.hSrcResource = Blt1->hSrcResource;
+   blt.SrcSubresource = Blt1->SrcSubresource;
+   blt.Flags = Blt1->Flags;
+   blt.Rotate = Blt1->Rotate;
+   RECT src;
+   src.left = (LONG)Blt1->SrcLeft;
+   src.top = (LONG)Blt1->SrcTop;
+   src.right = (LONG)Blt1->SrcRight;
+   src.bottom = (LONG)Blt1->SrcBottom;
+   return SunxiBlt(&blt, &src);
+}
+
+
+/*
+ * pfnOfferResources / pfnReclaimResources: the application says it does not
+ * need the contents of these resources for a while. Nothing is given back to
+ * the system (the memory stays allocated), so on reclaim nothing was
+ * discarded and the contents are intact.
+ */
+HRESULT APIENTRY
+_OfferResources(DXGI_DDI_ARG_OFFERRESOURCES *pOffer)
+{
+   LOG_ENTRYPOINT();
+   return pOffer ? S_OK : E_INVALIDARG;
+}
+
+
+HRESULT APIENTRY
+_ReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *pReclaim)
+{
+   LOG_ENTRYPOINT();
+   if (!pReclaim)
+      return E_INVALIDARG;
+   if (pReclaim->pDiscarded) {
+      for (UINT i = 0; i < pReclaim->Resources; ++i)
+         pReclaim->pDiscarded[i] = FALSE;
+   }
+   return S_OK;
+}
+#endif
 
 
 HRESULT APIENTRY

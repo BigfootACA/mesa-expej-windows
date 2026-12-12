@@ -32,6 +32,7 @@
 
 
 #include "OutputMerger.h"
+#include "D3D11Device.h"
 #include "Resource.h"
 #include "State.h"
 
@@ -198,30 +199,20 @@ SunxiClearView(Device *pDevice, struct pipe_surface *surface, unsigned buffers,
 }
 
 
-void APIENTRY
-ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
-                      D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
-                      FLOAT pColorRGBA[4])                           // IN
+/*
+ * DX10 always uses float clear color but gallium does not.
+ * Conversion should just be ordinary conversion. Actual clamping will
+ * be done later but need to make sure values exceeding int/uint range
+ * are handled correctly.
+ */
+static void
+SunxiClearColor(enum pipe_format format, const FLOAT pColorRGBA[4],
+                union pipe_color_union *pClearColor)
 {
-   LOG_ENTRYPOINT();
-   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
+   union pipe_color_union &clear_color = *pClearColor;
 
-   struct pipe_context *pipe = CastPipeContext(hDevice);
-   SunxiRtvFollowResource(CastRenderTargetView(hRenderTargetView));
-   struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
-   union pipe_color_union clear_color;
-   SunxiDrawLog("ClearRTV res=%p fmt=%u color=%.3f,%.3f,%.3f,%.3f\n",
-                surface ? (void *)surface->texture : NULL, surface ? (unsigned)surface->format : 0u,
-                pColorRGBA[0], pColorRGBA[1], pColorRGBA[2], pColorRGBA[3]);
-
-   /*
-    * DX10 always uses float clear color but gallium does not.
-    * Conversion should just be ordinary conversion. Actual clamping will
-    * be done later but need to make sure values exceeding int/uint range
-    * are handled correctly.
-    */
-   if (util_format_is_pure_integer(surface->format)) {
-      if (util_format_is_pure_sint(surface->format)) {
+   if (util_format_is_pure_integer(format)) {
+      if (util_format_is_pure_sint(format)) {
          unsigned i;
          /* If only MIN_INT/UINT32 in c++ code would work... */
          int min_int32 = 0x80000000;
@@ -241,7 +232,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
          }
       }
       else {
-         assert(util_format_is_pure_uint(surface->format));
+         assert(util_format_is_pure_uint(format));
          unsigned i;
          unsigned max_uint32 = 0xffffffffU;
          for (i = 0; i < 4; i++) {
@@ -264,23 +255,18 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
       clear_color.f[2] = pColorRGBA[2];
       clear_color.f[3] = pColorRGBA[3];
    }
+}
 
-   if (pipe->clear_render_target)
-      pipe->clear_render_target(pipe,
-                                surface,
-                                &clear_color,
-                                0, 0,
-                                pipe_surface_width(surface),
-                                pipe_surface_height(surface),
-                                true);
-   else
-      SunxiClearView(CastDevice(hDevice), surface, PIPE_CLEAR_COLOR0, &clear_color, 0.0, 0);
 
-   /*
-    * A cleared shared surface has new content. While bound as a render
-    * target it is published when unbound or flushed; a clear of an unbound
-    * one (D2D/DComp) would otherwise never reach other processes.
-    */
+/*
+ * A cleared shared surface has new content. While bound as a render
+ * target it is published when unbound or flushed; a clear of an unbound
+ * one (D2D/DComp) would otherwise never reach other processes.
+ */
+static void
+SunxiRtvCleared(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)
+{
+   struct pipe_context *pipe = CastPipeContext(hDevice);
    Device *pDevice = CastDevice(hDevice);
    RenderTargetView *rtv = CastRenderTargetView(hRenderTargetView);
    Resource *owner = rtv ? rtv->owner_resource : NULL;
@@ -297,6 +283,152 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
       }
    }
 }
+
+
+void APIENTRY
+ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+                      D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
+                      FLOAT pColorRGBA[4])                           // IN
+{
+   LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
+
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   SunxiRtvFollowResource(CastRenderTargetView(hRenderTargetView));
+   struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
+   union pipe_color_union clear_color;
+   SunxiDrawLog("ClearRTV res=%p fmt=%u color=%.3f,%.3f,%.3f,%.3f\n",
+                surface ? (void *)surface->texture : NULL, surface ? (unsigned)surface->format : 0u,
+                pColorRGBA[0], pColorRGBA[1], pColorRGBA[2], pColorRGBA[3]);
+
+   SunxiClearColor(surface->format, pColorRGBA, &clear_color);
+
+   if (pipe->clear_render_target)
+      pipe->clear_render_target(pipe,
+                                surface,
+                                &clear_color,
+                                0, 0,
+                                pipe_surface_width(surface),
+                                pipe_surface_height(surface),
+                                true);
+   else
+      SunxiClearView(CastDevice(hDevice), surface, PIPE_CLEAR_COLOR0, &clear_color, 0.0, 0);
+
+   SunxiRtvCleared(hDevice, hRenderTargetView);
+}
+
+
+#if SUPPORT_D3D11
+/*
+ * ClearView of the D3D11.1 DDI on a render target view: the given
+ * rectangles (view coordinates, clipped to the view) of every layer of the
+ * view, or the whole view when there are none.
+ *
+ * A driver with clear_render_target clears each rectangle with it. The
+ * PowerVR Gallium driver has none, and its pipe->clear loses the device
+ * when given a scissor for a colour clear (native_clear), so a rectangle
+ * that is not the whole view is cleared in a temporary image of the
+ * rectangle's size (a whole-view clear, which it does), then copied into
+ * place with resource_copy_region, one copy per layer.
+ */
+void
+ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
+                           D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
+                           const FLOAT Color[4],
+                           const D3D10_DDI_RECT *pRects,
+                           UINT NumRects)
+{
+   FLOAT color[4] = { Color[0], Color[1], Color[2], Color[3] };
+   RenderTargetView *rtv = CastRenderTargetView(hRenderTargetView);
+   if (!rtv || !rtv->surface.texture)
+      return;
+   if (!NumRects || !pRects) {
+      ClearRenderTargetView(hDevice, hRenderTargetView, color);
+      return;
+   }
+
+   SunxiRtvFollowResource(rtv);
+   struct pipe_surface *surface = &rtv->surface;
+   const int viewWidth = (int)pipe_surface_width(surface);
+   const int viewHeight = (int)pipe_surface_height(surface);
+
+   /* A rectangle that covers the view makes the others irrelevant. */
+   for (UINT r = 0; r < NumRects; ++r) {
+      if (pRects[r].left <= 0 && pRects[r].top <= 0 &&
+          pRects[r].right >= viewWidth && pRects[r].bottom >= viewHeight) {
+         ClearRenderTargetView(hDevice, hRenderTargetView, color);
+         return;
+      }
+   }
+
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_screen *screen = pipe->screen;
+   union pipe_color_union clear_color;
+   SunxiClearColor(surface->format, color, &clear_color);
+
+   bool cleared = false;
+   for (UINT r = 0; r < NumRects; ++r) {
+      const int x0 = MAX2((int)pRects[r].left, 0);
+      const int y0 = MAX2((int)pRects[r].top, 0);
+      const int x1 = MIN2((int)pRects[r].right, viewWidth);
+      const int y1 = MIN2((int)pRects[r].bottom, viewHeight);
+      if (x1 <= x0 || y1 <= y0)
+         continue;
+      SunxiDrawLog("ClearView res=%p fmt=%u rect=%d,%d-%d,%d\n", (void *)surface->texture,
+                   (unsigned)surface->format, x0, y0, x1, y1);
+
+      if (pipe->clear_render_target) {
+         pipe->clear_render_target(pipe, surface, &clear_color, x0, y0, x1 - x0, y1 - y0, true);
+         cleared = true;
+         continue;
+      }
+
+      struct pipe_resource *dst = surface->texture;
+      struct pipe_resource templat;
+      memset(&templat, 0, sizeof templat);
+      templat.target = PIPE_TEXTURE_2D;
+      templat.format = surface->format;
+      templat.width0 = x1 - x0;
+      templat.height0 = y1 - y0;
+      templat.depth0 = 1;
+      templat.array_size = 1;
+      templat.nr_samples = dst->nr_samples;
+      templat.nr_storage_samples = dst->nr_storage_samples;
+      templat.usage = PIPE_USAGE_DEFAULT;
+      templat.bind = PIPE_BIND_RENDER_TARGET;
+      struct pipe_resource *tmp = NULL;
+      if (util_format_get_blocksize(surface->format) == util_format_get_blocksize(dst->format) &&
+          screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
+                                      templat.nr_storage_samples, templat.bind))
+         tmp = screen->resource_create(screen, &templat);
+      if (!tmp) {
+         static volatile LONG s_log;
+         if (InterlockedIncrement(&s_log) <= 8)
+            DebugPrintf("SUNXI_UMD[pid=%lu]: ClearView: no temporary image for %s %dx%d, rectangle not cleared\n",
+                        GetCurrentProcessId(), util_format_name(surface->format), x1 - x0, y1 - y0);
+         continue;
+      }
+      struct pipe_surface tmpSurface;
+      memset(&tmpSurface, 0, sizeof tmpSurface);
+      pipe_resource_reference(&tmpSurface.texture, tmp);
+      tmpSurface.format = tmp->format;
+      SunxiClearView(pDevice, &tmpSurface, PIPE_CLEAR_COLOR0, &clear_color, 0.0, 0);
+      pipe_resource_reference(&tmpSurface.texture, NULL);
+
+      struct pipe_box box;
+      u_box_3d(0, 0, 0, x1 - x0, y1 - y0, 1, &box);
+      for (unsigned layer = surface->first_layer; layer <= surface->last_layer; ++layer)
+         pipe->resource_copy_region(pipe, dst, surface->level, x0, y0, layer, tmp, 0, &box);
+      pipe_resource_reference(&tmp, NULL);
+      cleared = true;
+   }
+
+   if (cleared)
+      SunxiRtvCleared(hDevice, hRenderTargetView);
+}
+#endif
 
 
 /*

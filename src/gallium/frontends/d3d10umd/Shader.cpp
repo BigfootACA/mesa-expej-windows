@@ -32,6 +32,7 @@
 
 
 #include "Shader.h"
+#include "D3D11Device.h"
 #include "ShaderParse.h"
 #include "Resource.h"
 #include "State.h"
@@ -245,7 +246,9 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
                    D3D10DDI_HDEVICE hDevice,             // IN
                    UINT StartBuffer,                     // IN
                    UINT NumBuffers,                      // IN
-                   const D3D10DDI_HRESOURCE *phBuffers) // IN
+                   const D3D10DDI_HRESOURCE *phBuffers, // IN
+                   const UINT *pFirstConstant = NULL,    // IN (D3D11.1, optional)
+                   const UINT *pNumConstants = NULL)     // IN (D3D11.1, optional)
 {
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
@@ -256,6 +259,22 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
       cb.buffer = CastPipeResource(phBuffers[i]);
       cb.buffer_offset = 0;
       cb.buffer_size = cb.buffer ? cb.buffer->width0 : 0;
+      /* D3D11.1 binds a window of the buffer, counted in 16-byte constants
+       * (VSSetConstantBuffers1 and friends). Reads past the end of the
+       * buffer return 0 in D3D, so the window is clipped to the buffer; a
+       * window that starts past the end binds nothing. The D3D10 entry
+       * points pass no arrays and bind the whole buffer as before. */
+      if (cb.buffer && pFirstConstant && pNumConstants) {
+         const uint64_t offset = (uint64_t)pFirstConstant[i] * 16u;
+         const uint64_t size = (uint64_t)pNumConstants[i] * 16u;
+         if (offset >= cb.buffer->width0) {
+            cb.buffer_offset = 0;
+            cb.buffer_size = 0;
+         } else {
+            cb.buffer_offset = (unsigned)offset;
+            cb.buffer_size = (unsigned)MIN2(size, (uint64_t)cb.buffer->width0 - offset);
+         }
+      }
       if (shader_type == MESA_SHADER_VERTEX && StartBuffer + i < 4)
          pDevice->sunxi_vs_cb[StartBuffer + i] = cb.buffer;
       if (shader_type == MESA_SHADER_FRAGMENT && StartBuffer + i < 4)
@@ -268,6 +287,28 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
                                 &cb);
    }
 }
+
+
+#if SUPPORT_D3D11
+/*
+ * The D3D11.1 constant buffer setters (D3D11Device.cpp): the same binding
+ * with an optional window per buffer (pFirstConstant / pNumConstants, both
+ * NULL or both present).
+ */
+void
+SetConstantBuffers11_1(mesa_shader_stage shader_type,
+                       D3D10DDI_HDEVICE hDevice,
+                       UINT StartBuffer,
+                       UINT NumBuffers,
+                       const D3D10DDI_HRESOURCE *phBuffers,
+                       const UINT *pFirstConstant,
+                       const UINT *pNumConstants)
+{
+   SetConstantBuffers(shader_type, hDevice, StartBuffer, NumBuffers, phBuffers,
+                      pFirstConstant && pNumConstants ? pFirstConstant : NULL,
+                      pFirstConstant && pNumConstants ? pNumConstants : NULL);
+}
+#endif
 
 
 /*
@@ -1108,16 +1149,23 @@ CalcPrivateGeometryShaderWithStreamOutput(
  * ----------------------------------------------------------------------
  */
 
-void APIENTRY
-CreateGeometryShaderWithStreamOutput(
-   D3D10DDI_HDEVICE hDevice,                                                                             // IN
-   __in const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pData,   // IN
-   D3D10DDI_HSHADER hShader,                                                                             // IN
-   D3D10DDI_HRTSHADER hRTShader,                                                                         // IN
-   __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)                                              // IN
+/*
+ * The body of CreateGeometryShaderWithStreamOutput. pBufferStrides is NULL
+ * for the D3D10 entry point (one stride for a single buffer, packed strides
+ * otherwise, as before); the D3D11 entry point passes the stride of each
+ * buffer (D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT::BufferStridesInBytes).
+ */
+static void
+CreateGeometryShaderWithStreamOutputCommon(
+   D3D10DDI_HDEVICE hDevice,
+   const UINT *pShaderCode,
+   const D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *pDecl,
+   UINT NumEntries,
+   UINT StreamOutputStrideInBytes,
+   const UINT *pBufferStrides,
+   UINT NumStrides,
+   D3D10DDI_HSHADER hShader)
 {
-   LOG_ENTRYPOINT();
-
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
    int total_components[PIPE_MAX_SO_BUFFERS] = {0};
@@ -1128,16 +1176,16 @@ CreateGeometryShaderWithStreamOutput(
 
    memset(&pShader->state, 0, sizeof pShader->state);
    memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
-   if (pData->pShaderCode) {
-      pShader->state.tokens = Shader_tgsi_translate(pData->pShaderCode,
+   if (pShaderCode) {
+      pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                     pShader->output_mapping,
                                                     &pShader->tex_slots);
    }
    pShader->output_resolved = (pShader->state.tokens != NULL);
 
-   for (unsigned i = 0; i < pData->NumEntries; ++i) {
+   for (unsigned i = 0; i < NumEntries; ++i) {
       CONST D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY* pOutputStreamDecl =
-            &pData->pOutputStreamDecl[i];
+            &pDecl[i];
       BYTE RegisterMask = pOutputStreamDecl->RegisterMask;
       unsigned start_component = 0;
       unsigned num_components = 0;
@@ -1175,12 +1223,14 @@ CreateGeometryShaderWithStreamOutput(
       }
       total_components[pOutputStreamDecl->OutputSlot] += num_components;
    }
-   pShader->state.stream_output.num_outputs = pData->NumEntries - num_holes;
+   pShader->state.stream_output.num_outputs = NumEntries - num_holes;
    for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
       /* stream_output.stride[i] is in dwords */
-      if (all_slot_zero) {
+      if (pBufferStrides && i < NumStrides) {
+         pShader->state.stream_output.stride[i] = pBufferStrides[i] / sizeof(float);
+      } else if (all_slot_zero) {
          pShader->state.stream_output.stride[i] =
-            pData->StreamOutputStrideInBytes / sizeof(float);
+            StreamOutputStrideInBytes / sizeof(float);
       } else {
          pShader->state.stream_output.stride[i] = total_components[i];
       }
@@ -1188,6 +1238,76 @@ CreateGeometryShaderWithStreamOutput(
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
 }
+
+
+void APIENTRY
+CreateGeometryShaderWithStreamOutput(
+   D3D10DDI_HDEVICE hDevice,                                                                             // IN
+   __in const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pData,   // IN
+   D3D10DDI_HSHADER hShader,                                                                             // IN
+   D3D10DDI_HRTSHADER hRTShader,                                                                         // IN
+   __in const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)                                              // IN
+{
+   LOG_ENTRYPOINT();
+
+   CreateGeometryShaderWithStreamOutputCommon(hDevice, pData->pShaderCode, pData->pOutputStreamDecl,
+                                              pData->NumEntries, pData->StreamOutputStrideInBytes,
+                                              NULL, 0, hShader);
+}
+
+
+#if SUPPORT_D3D11
+/*
+ * The D3D11 form (D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT): each
+ * declaration entry names a stream and every buffer has its own stride.
+ * Feature levels 10_0 / 10_1 have stream 0 only and rasterize it; anything
+ * else is refused (E_INVALIDARG), the shader left empty. The stage
+ * signatures are not used, as in the D3D10 form.
+ */
+void APIENTRY
+CreateGeometryShaderWithStreamOutput11(
+   D3D10DDI_HDEVICE hDevice,
+   const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pData,
+   D3D10DDI_HSHADER hShader,
+   D3D10DDI_HRTSHADER hRTShader)
+{
+   LOG_ENTRYPOINT();
+
+   Shader *pShader = CastShader(hShader);
+   bool ok = pData->RasterizedStream == 0 && pData->NumStrides <= PIPE_MAX_SO_BUFFERS &&
+             pData->NumEntries <= PIPE_MAX_SO_OUTPUTS;
+   for (UINT i = 0; ok && i < pData->NumEntries; ++i) {
+      ok = pData->pOutputStreamDecl[i].Stream == 0 &&
+           pData->pOutputStreamDecl[i].OutputSlot < PIPE_MAX_SO_BUFFERS;
+   }
+   if (!ok) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: GS stream output refused: rasterized stream %u, %u entries, %u strides\n",
+                         GetCurrentProcessId(), pData->RasterizedStream, pData->NumEntries, pData->NumStrides);
+      memset(pShader, 0, sizeof *pShader);
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+   D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *decl = NULL;
+   if (pData->NumEntries) {
+      decl = (D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *)
+         calloc(pData->NumEntries, sizeof *decl);
+      if (!decl) {
+         memset(pShader, 0, sizeof *pShader);
+         SetError(hDevice, E_OUTOFMEMORY);
+         return;
+      }
+   }
+   for (UINT i = 0; i < pData->NumEntries; ++i) {
+      decl[i].OutputSlot = pData->pOutputStreamDecl[i].OutputSlot;
+      decl[i].RegisterIndex = pData->pOutputStreamDecl[i].RegisterIndex;
+      decl[i].RegisterMask = pData->pOutputStreamDecl[i].RegisterMask;
+   }
+   CreateGeometryShaderWithStreamOutputCommon(hDevice, pData->pShaderCode, decl, pData->NumEntries,
+                                              pData->NumStrides ? pData->BufferStridesInBytes[0] : 0,
+                                              pData->BufferStridesInBytes, pData->NumStrides, hShader);
+   free(decl);
+}
+#endif
 
 
 /*

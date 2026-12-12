@@ -41,4 +41,15 @@ SIZE_T APIENTRY CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
 HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER hAdapter,
                      __in D3D10DDIARG_CREATEDEVICE *pCreateData);
 
+/* Device entries shared by the D3D10 and D3D11 tables (D3D11Device.cpp). */
+void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
+void APIENTRY Flush(D3D10DDI_HDEVICE hDevice);
+void APIENTRY CheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
+                                 __out UINT *pFormatCaps);
+void APIENTRY CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,
+                                            DXGI_FORMAT Format,
+                                            UINT SampleCount,
+                                            __out UINT *pNumQualityLevels);
+void APIENTRY SetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height);
+
 #endif   /* DEVICE_H */

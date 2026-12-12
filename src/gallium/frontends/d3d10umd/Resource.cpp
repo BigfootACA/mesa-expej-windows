@@ -32,6 +32,7 @@
 
 
 #include "Resource.h"
+#include "D3D11Device.h"
 #include "Format.h"
 #include "State.h"
 #include "util/sunxi_trace.h"
@@ -2201,6 +2202,147 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
 
    SunxiWddmWroteByCopy(pDevice, pDstResource);
 }
+
+
+#if SUPPORT_D3D11
+/*
+ * ResourceCopyRegion of the D3D11.1 DDI (pfnResourceCopyRegion and
+ * pfnResourceConvertRegion). CopyFlags (D3D11_1DDI_COPY_NO_OVERWRITE /
+ * _DISCARD) only promise what the destination may lose or that it is not
+ * in use: a full copy honours both. The D3D11.1 DDI also allows source and
+ * destination to be the same subresource with overlapping boxes
+ * (CopySubresourceRegion1); pipe_context::resource_copy_region does not, so
+ * such a copy goes through a temporary resource.
+ */
+void APIENTRY
+ResourceCopyRegion11_1(D3D10DDI_HDEVICE hDevice,
+                       D3D10DDI_HRESOURCE hDstResource,
+                       UINT DstSubResource,
+                       UINT DstX,
+                       UINT DstY,
+                       UINT DstZ,
+                       D3D10DDI_HRESOURCE hSrcResource,
+                       UINT SrcSubResource,
+                       const D3D10_DDI_BOX *pSrcBox,
+                       UINT CopyFlags)
+{
+   LOG_ENTRYPOINT();
+
+   Resource *pDstResource = CastResource(hDstResource);
+   Resource *pSrcResource = CastResource(hSrcResource);
+   if (pDstResource != pSrcResource || DstSubResource != SrcSubResource ||
+       !pDstResource || !pDstResource->resource) {
+      ResourceCopyRegion(hDevice, hDstResource, DstSubResource, DstX, DstY, DstZ,
+                         hSrcResource, SrcSubResource, pSrcBox);
+      return;
+   }
+
+   struct pipe_resource *res = pDstResource->resource;
+   const unsigned level = SrcSubResource % (res->last_level + 1);
+   const unsigned layer = SrcSubResource / (res->last_level + 1);
+   struct pipe_box src_box;
+   if (pSrcBox) {
+      src_box.x = pSrcBox->left;
+      src_box.y = pSrcBox->top;
+      src_box.z = pSrcBox->front + layer;
+      src_box.width  = pSrcBox->right  - pSrcBox->left;
+      src_box.height = pSrcBox->bottom - pSrcBox->top;
+      src_box.depth  = pSrcBox->back   - pSrcBox->front;
+   } else {
+      src_box.x = 0;
+      src_box.y = 0;
+      src_box.z = layer;
+      src_box.width  = u_minify(res->width0,  level);
+      src_box.height = u_minify(res->height0, level);
+      src_box.depth  = u_minify(res->depth0,  level);
+   }
+   struct pipe_box dst_box;
+   u_box_3d(DstX, DstY, DstZ + layer, src_box.width, src_box.height, src_box.depth, &dst_box);
+   if (src_box.width <= 0 || src_box.height <= 0 || src_box.depth <= 0 ||
+       !u_box_test_intersection_3d(&src_box, &dst_box)) {
+      ResourceCopyRegion(hDevice, hDstResource, DstSubResource, DstX, DstY, DstZ,
+                         hSrcResource, SrcSubResource, pSrcBox);
+      return;
+   }
+
+   SunxiFrameTimer frameTimer(SUNXI_FT_COPY);
+   Device *pDevice = CastDevice(hDevice);
+   if (!CheckPredicate(pDevice)) {
+      return;
+   }
+   if (SunxiDeviceLost(pDevice)) {
+      SunxiReportDeviceLost(pDevice);
+      return;
+   }
+   /* As in ResourceCopyRegion: a surface opened from another process is
+    * read at its latest contents. */
+   if (pDevice->has_wddm_context && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
+      SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
+      res = pSrcResource->resource;
+      if (!res) {
+         return;
+      }
+   }
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_screen *screen = pipe->screen;
+
+   /* The temporary holds one layer (or the box's slices of a 3D texture). */
+   struct pipe_resource templat;
+   memset(&templat, 0, sizeof templat);
+   switch (res->target) {
+   case PIPE_BUFFER:
+      templat.target = PIPE_BUFFER;
+      break;
+   case PIPE_TEXTURE_1D:
+   case PIPE_TEXTURE_1D_ARRAY:
+      templat.target = PIPE_TEXTURE_1D;
+      break;
+   case PIPE_TEXTURE_3D:
+      templat.target = PIPE_TEXTURE_3D;
+      break;
+   default:
+      templat.target = PIPE_TEXTURE_2D;
+      break;
+   }
+   templat.format = res->format;
+   templat.width0 = src_box.width;
+   templat.height0 = templat.target == PIPE_TEXTURE_1D || templat.target == PIPE_BUFFER ? 1 : src_box.height;
+   templat.depth0 = templat.target == PIPE_TEXTURE_3D ? src_box.depth : 1;
+   templat.array_size = 1;
+   templat.nr_samples = res->nr_samples;
+   templat.nr_storage_samples = res->nr_storage_samples;
+   templat.usage = PIPE_USAGE_DEFAULT;
+   if (templat.target != PIPE_BUFFER) {
+      /* A GPU copy into the temporary needs an image it can render to
+       * (see CreateResource). */
+      const unsigned bind = util_format_is_depth_or_stencil(res->format) ? PIPE_BIND_DEPTH_STENCIL
+                                                                          : PIPE_BIND_RENDER_TARGET;
+      if (screen->is_format_supported(screen, templat.format, templat.target, templat.nr_samples,
+                                      templat.nr_storage_samples, bind))
+         templat.bind = bind;
+   }
+   struct pipe_resource *tmp = screen->resource_create(screen, &templat);
+   if (!tmp) {
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+
+   SunxiDrawLog("CopyRegion1 overlap res=%p sub=%u (%u,%u,%u) box=%d,%d,%d %dx%dx%d flags=0x%x\n",
+                (void *)res, SrcSubResource, DstX, DstY, DstZ, src_box.x, src_box.y, src_box.z,
+                src_box.width, src_box.height, src_box.depth, CopyFlags);
+   pipe->resource_copy_region(pipe, tmp, 0, 0, 0, 0, res, level, &src_box);
+   struct pipe_box tmp_box;
+   u_box_3d(0, 0, 0, src_box.width, src_box.height, src_box.depth, &tmp_box);
+   if (templat.target != PIPE_TEXTURE_3D)
+      tmp_box.depth = 1;
+   if (templat.target == PIPE_BUFFER || templat.target == PIPE_TEXTURE_1D)
+      tmp_box.height = 1;
+   pipe->resource_copy_region(pipe, res, level, DstX, DstY, DstZ + layer, tmp, 0, &tmp_box);
+   pipe_resource_reference(&tmp, NULL);
+
+   SunxiWddmWroteByCopy(pDevice, pDstResource);
+}
+#endif
 
 
 /*

@@ -78,6 +78,17 @@ TranslateQueryType(D3D10DDI_QUERY query)
       return PIPE_QUERY_SO_STATISTICS;
    case D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE:
       return PIPE_QUERY_SO_OVERFLOW_PREDICATE;
+#if SUPPORT_D3D11
+   /* The D3D11 DDI names its own pipeline statistics (with the HS/DS/CS
+    * counters) and per-stream queries; stream 0 is the only one at feature
+    * levels 10_0 / 10_1. The D3D10 runtime never passes these. */
+   case D3D11DDI_QUERY_PIPELINESTATS:
+      return PIPE_QUERY_PIPELINE_STATISTICS;
+   case D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM0:
+      return PIPE_QUERY_SO_STATISTICS;
+   case D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0:
+      return PIPE_QUERY_SO_OVERFLOW_PREDICATE;
+#endif
    default:
       LOG_UNSUPPORTED(true);
       return PIPE_QUERY_TYPES;
@@ -321,6 +332,37 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
             pResult->PrimitivesStorageNeeded = result.so_statistics.primitives_storage_needed;
          }
          break;
+#if SUPPORT_D3D11
+      case D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0:
+         *(BOOL *)pData = result.b;
+         break;
+      case D3D11DDI_QUERY_PIPELINESTATS:
+         {
+            D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS *pResult =
+              (D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS *)pData;
+            pResult->IAVertices = result.pipeline_statistics.ia_vertices;
+            pResult->IAPrimitives = result.pipeline_statistics.ia_primitives;
+            pResult->VSInvocations = result.pipeline_statistics.vs_invocations;
+            pResult->GSInvocations = result.pipeline_statistics.gs_invocations;
+            pResult->GSPrimitives = result.pipeline_statistics.gs_primitives;
+            pResult->CInvocations = result.pipeline_statistics.c_invocations;
+            pResult->CPrimitives = result.pipeline_statistics.c_primitives;
+            pResult->PSInvocations = result.pipeline_statistics.ps_invocations;
+            /* No hull, domain or compute shaders at 10_0 / 10_1. */
+            pResult->HSInvocations = 0;
+            pResult->DSInvocations = 0;
+            pResult->CSInvocations = 0;
+         }
+         break;
+      case D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM0:
+         {
+            D3D10_DDI_QUERY_DATA_SO_STATISTICS *pResult =
+              (D3D10_DDI_QUERY_DATA_SO_STATISTICS *)pData;
+            pResult->NumPrimitivesWritten = result.so_statistics.num_primitives_written;
+            pResult->PrimitivesStorageNeeded = result.so_statistics.primitives_storage_needed;
+         }
+         break;
+#endif
       default:
          assert(0);
          break;
@@ -390,8 +432,14 @@ CheckPredicate(Device *pDevice)
       return true;
    }
 
+#if SUPPORT_D3D11
+   assert(pQuery->Type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ||
+          pQuery->Type == D3D11DDI_QUERY_STREAMOVERFLOWPREDICATE_STREAM0 ||
+          pQuery->Type == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE);
+#else
    assert(pQuery->Type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ||
           pQuery->Type == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE);
+#endif
 
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_query *query = pQuery->handle;

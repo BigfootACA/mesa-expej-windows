@@ -33,6 +33,7 @@
 
 #include "DriverIncludes.h"
 #include "Device.h"
+#include "D3D11Device.h"
 #include "State.h"
 
 #include "Debug.h"
@@ -222,7 +223,7 @@ OpenAdapter10(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
 #endif
 #if SUPPORT_D3D11
    case D3D11_0_DDI_INTERFACE_VERSION:
-   case D3D11_0_7_DDI_INTERFACE_VERSION:
+   case D3D11_1_DDI_INTERFACE_VERSION:
 #endif
       break;
    default:
@@ -237,6 +238,10 @@ OpenAdapter10(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
 }
 
 
+/*
+ * The 10.x versions first: with the kill switch only they are reported,
+ * exactly as before the D3D11 DDI existed here.
+ */
 static const UINT64
 SupportedDDIInterfaceVersions[] = {
    D3D10_0_DDI_SUPPORTED,
@@ -248,10 +253,52 @@ SupportedDDIInterfaceVersions[] = {
    D3D10_1_7_DDI_SUPPORTED,
 #endif
 #if SUPPORT_D3D11
+#define SUNXI_NUM_D3D11_VERSIONS 2
    D3D11_0_DDI_SUPPORTED,
-   D3D11_0_7_DDI_SUPPORTED,
+   D3D11_1_DDI_SUPPORTED,
+#else
+#define SUNXI_NUM_D3D11_VERSIONS 0
 #endif
 };
+
+
+#if SUPPORT_D3D11
+/*
+ * Which DDI the adapter offers, looked at once per process. For now the
+ * D3D11 DDI has to be asked for, so that it can be tried in one process
+ * while the desktop stays on the D3D10.x DDI it has always used (the
+ * D3D11 runtime drives that one too):
+ *   environment SUNXI_D3D_DDI=11             this process gets the D3D11 DDI
+ *   C:\ProgramData\sunxi\d3d11ddi present    every process started from then on
+ *   C:\ProgramData\sunxi\d3d10ddi present    D3D10.x only, whatever else is set
+ * TODO: offer it by default once it has run on the machine; d3d10ddi then
+ * remains as the way to back it out without reinstalling.
+ */
+bool
+SunxiD3D10DdiOnly(void)
+{
+   static volatile LONG s_only = -1;
+   LONG only = InterlockedCompareExchange(&s_only, -1, -1);
+   if (only < 0) {
+      char env[8];
+      const DWORD len = GetEnvironmentVariableA("SUNXI_D3D_DDI", env, sizeof(env));
+      const char *why = "not asked for, offering D3D10.x only";
+      only = 1;
+      if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d10ddi") != INVALID_FILE_ATTRIBUTES) {
+         why = "disabled by d3d10ddi, offering D3D10.x only";
+      } else if (len == 2 && env[0] == '1' && env[1] == '1') {
+         only = 0;
+         why = "offered (SUNXI_D3D_DDI=11)";
+      } else if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d11ddi") != INVALID_FILE_ATTRIBUTES) {
+         only = 0;
+         why = "offered (d3d11ddi)";
+      }
+      if (InterlockedCompareExchange(&s_only, only, -1) == -1)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: D3D11 DDI %s\n", GetCurrentProcessId(), why);
+   }
+   return only != 0;
+}
+#endif
 
 
 /*
@@ -261,6 +308,9 @@ SupportedDDIInterfaceVersions[] = {
  *
  *    Return a list of interface versions supported by the graphics
  *    adapter.
+ *
+ *    Two calls: the first with pSupportedDDIInterfaceVersions NULL asks
+ *    for the count, the second passes an array of *puEntries elements.
  *
  * ----------------------------------------------------------------------
  */
@@ -272,17 +322,27 @@ GetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
 {
    LOG_ENTRYPOINT();
 
+   UINT32 count = ARRAYSIZE(SupportedDDIInterfaceVersions);
+#if SUPPORT_D3D11
+   if (SunxiD3D10DdiOnly())
+      count -= SUNXI_NUM_D3D11_VERSIONS;
+#endif
+
+   if (!puEntries) {
+      return E_INVALIDARG;
+   }
+
    if (pSupportedDDIInterfaceVersions &&
-       *puEntries < ARRAYSIZE(SupportedDDIInterfaceVersions)) {
+       *puEntries < count) {
       return E_OUTOFMEMORY;
    }
 
-   *puEntries = ARRAYSIZE(SupportedDDIInterfaceVersions);
+   *puEntries = count;
 
    if (pSupportedDDIInterfaceVersions) {
       memcpy(pSupportedDDIInterfaceVersions,
              SupportedDDIInterfaceVersions,
-             sizeof SupportedDDIInterfaceVersions);
+             count * sizeof SupportedDDIInterfaceVersions[0]);
    }
 
    return S_OK;
@@ -296,6 +356,10 @@ GetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
  *
  *    Return the capabilities of the graphics adapter.
  *
+ *    Every answer starts zeroed ("not supported"); the D3D11 caps that
+ *    need another answer are filled in below. With the kill switch the
+ *    answers stay all zero, as before the D3D11 DDI.
+ *
  * ----------------------------------------------------------------------
  */
 
@@ -305,6 +369,50 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
 {
    LOG_ENTRYPOINT();
    memset(pData->pData, 0, pData->DataSize);
+
+#if SUPPORT_D3D11
+   if (!pData->pData || SunxiD3D10DdiOnly())
+      return S_OK;
+
+   switch (pData->Type) {
+   case D3D11DDICAPS_THREADING:
+      /* No free-threaded creates and no driver command lists: the runtime
+       * serializes the DDI and emulates deferred contexts. 0 (zeroed). */
+      break;
+   case D3D11DDICAPS_SHADER:
+      /* No doubles, no compute / raw / structured buffers on shader model
+       * 4.x, not debuggable. 0 (zeroed). */
+      break;
+   case D3D11DDICAPS_3DPIPELINESUPPORT:
+      /* Feature levels 10_0 and 10_1 only (8192 textures, 256 layers, no
+       * BC6H/BC7, 128 threads per group are below 11_0). The mask has to be
+       * contiguous from 10_0 up. */
+      if (pData->DataSize >= sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) {
+         D3D11DDI_3DPIPELINESUPPORT_CAPS *caps = (D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData;
+         caps->Caps = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
+                      D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
+      }
+      break;
+   case D3D11_1DDICAPS_D3D11_OPTIONS:
+      /* OutputMergerLogicOp FALSE: logic ops are not implemented (it is
+       * required of feature level 11_1 devices only); no debug binaries.
+       * Both FALSE (zeroed). */
+      break;
+   case D3D11_1DDICAPS_ARCHITECTURE_INFO:
+      /* TileBasedDeferredRenderer FALSE, although the PowerVR GPU is one:
+       * TRUE moves D2D, DWM and XAML onto tile-deferred rendering
+       * strategies; another D3D11 driver (Triton, tritonDDI.c) found that
+       * this cost text labels and title bars in Explorer and the Start
+       * menu. Not validated here either. FALSE (zeroed). */
+      break;
+   case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:
+      /* No 10- or 16-bit minimum precision: the runtime runs min16float
+       * and friends at 32 bits. 0 / 0 (zeroed). */
+      break;
+   default:
+      break;
+   }
+#endif
    return S_OK;
 }
 

@@ -39,7 +39,8 @@
 
 #define SUPPORT_MSAA 1   /* runtime switch: SunxiMsaaEnabled() in Device.cpp */
 #define SUPPORT_D3D10_1 1
-#define SUPPORT_D3D11 0
+#define SUPPORT_D3D11 1   /* D3D11.0 / D3D11.1 DDI at levels 10_0 / 10_1 (D3D11Device.cpp);
+                           * runtime switch: SunxiD3D10DdiOnly() in Adapter.cpp */
 
 
 struct Adapter

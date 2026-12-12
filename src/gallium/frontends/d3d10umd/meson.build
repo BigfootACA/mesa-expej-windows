@@ -9,6 +9,7 @@ libd3d10umd = static_library(
   'd3d10umd',
   files(
     'Adapter.cpp',
+    'D3D11Device.cpp',
     'Debug.cpp',
     'Device.cpp',
     'Draw.cpp',
