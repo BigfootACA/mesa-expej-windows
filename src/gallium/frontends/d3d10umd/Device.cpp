@@ -129,6 +129,9 @@ SIZE_T APIENTRY
 CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,                          // IN
                       __in const D3D10DDIARG_CALCPRIVATEDEVICESIZE *pData) // IN
 {
+   DebugPrintf("SUNXI_UMD[pid=%lu]: CalcPrivateDeviceSize iface=0x%08x ver=0x%08x flags=0x%08x\n",
+               GetCurrentProcessId(), (unsigned)pData->Interface, (unsigned)pData->Version,
+               (unsigned)pData->Flags);
    return sizeof(Device);
 }
 
@@ -173,11 +176,15 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    case D3D11_0_DDI_INTERFACE_VERSION:
    case D3D11_1_DDI_INTERFACE_VERSION: {
       /* Only offered without the kill switch (GetSupportedVersions), and
-       * only for 3D pipeline levels 10_0 / 10_1 (GetCaps). */
+       * only for 3D pipeline levels 10_0 / 10_1, plus 11_0 when GetCaps
+       * advertised it (SunxiLevel11Supported). */
       const D3D11DDI_3DPIPELINELEVEL level =
          D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags);
+      const Adapter *pLevelAdapter = CastAdapter(hAdapter);
+      const bool level11 = level == D3D11DDI_3DPIPELINELEVEL_11_0 && pLevelAdapter &&
+                           SunxiLevel11Supported(pLevelAdapter->screen);
       if (SunxiD3D10DdiOnly() ||
-          (level != D3D11DDI_3DPIPELINELEVEL_10_0 && level != D3D11DDI_3DPIPELINELEVEL_10_1)) {
+          (level != D3D11DDI_3DPIPELINELEVEL_10_0 && level != D3D11DDI_3DPIPELINELEVEL_10_1 && !level11)) {
          DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice: interface 0x%08x pipeline level %u refused\n",
                      GetCurrentProcessId(), pCreateData->Interface, (unsigned)level);
          return E_FAIL;

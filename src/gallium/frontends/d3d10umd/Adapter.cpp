@@ -338,6 +338,9 @@ GetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
    }
 
    *puEntries = count;
+   if (pSupportedDDIInterfaceVersions)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: GetSupportedVersions: %u versions\n", GetCurrentProcessId(),
+                  (unsigned)count);
 
    if (pSupportedDDIInterfaceVersions) {
       memcpy(pSupportedDDIInterfaceVersions,
@@ -369,6 +372,8 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
 {
    LOG_ENTRYPOINT();
    memset(pData->pData, 0, pData->DataSize);
+   DebugPrintf("SUNXI_UMD[pid=%lu]: GetCaps type %u size %u\n", GetCurrentProcessId(),
+               (unsigned)pData->Type, (unsigned)pData->DataSize);
 
 #if SUPPORT_D3D11
    if (!pData->pData || SunxiD3D10DdiOnly())
@@ -380,8 +385,21 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
        * serializes the DDI and emulates deferred contexts. 0 (zeroed). */
       break;
    case D3D11DDICAPS_SHADER:
-      /* No doubles, no compute / raw / structured buffers on shader model
-       * 4.x, not debuggable. 0 (zeroed). */
+      /* No doubles. Compute plus raw / structured buffers on shader model
+       * 4.x only together with feature level 11_0 (SunxiLevel11Supported):
+       * with 11_0 advertised and this cap 0 the runtime gave up after this
+       * query (D3D11CreateDevice DXGI_ERROR_DRIVER_INTERNAL_ERROR, no
+       * CalcPrivateDeviceSize). SUNXI_SHADER_CAPS=<hex> overrides it (tests). */
+      if (pData->DataSize >= sizeof(D3D11DDI_SHADER_CAPS)) {
+         D3D11DDI_SHADER_CAPS *caps = (D3D11DDI_SHADER_CAPS *)pData->pData;
+         Adapter *pAdapter = CastAdapter(hAdapter);
+         if (pAdapter && SunxiLevel11Supported(pAdapter->screen))
+            caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+         char env[16];
+         if (GetEnvironmentVariableA("SUNXI_SHADER_CAPS", env, sizeof(env)) > 0)
+            caps->Caps = (UINT)strtoul(env, NULL, 16);
+         DebugPrintf("SUNXI_UMD[pid=%lu]: shader caps 0x%x\n", GetCurrentProcessId(), caps->Caps);
+      }
       break;
    case D3D11DDICAPS_3DPIPELINESUPPORT:
       /* Feature levels 10_0 and 10_1 (8192 textures, 256 layers, no
