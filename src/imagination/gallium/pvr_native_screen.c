@@ -542,6 +542,12 @@ struct native_depth_slice {
    uint64_t stored_clear, stored_revision;
    struct pipe_scissor_state stored_draw;
    bool valid, pending_clear, shadow_dirty;
+   /* Packed depth/stencil: every texel's stencil is stencil_value (after any
+    * pending clear). Lets a clear of the depth alone, which most
+    * applications issue every frame, be a clear of both on the GPU instead
+    * of a pass over the pixels here. Dropped by whatever may write stencil. */
+   bool stencil_known;
+   uint8_t stencil_value;
 };
 
 struct native_resource {
@@ -1162,12 +1168,28 @@ static struct native_depth_slice *native_depth_slice(struct native_resource *res
    return res->depth_slices ? &res->depth_slices[layer * (res->base.last_level + 1) + level] : &res->depth_zero;
 }
 
+/* See native_depth_slice::stencil_known. */
+static void native_set_stencil_known(struct native_resource *res, bool known)
+{
+   res->depth_zero.stencil_known = known;
+   res->depth_zero.stencil_value = 0;
+   if (!res->depth_slices)
+      return;
+   const unsigned slices = (res->base.last_level + 1) * res->base.array_size;
+   for (unsigned i = 0; i < slices; i++) {
+      res->depth_slices[i].stencil_known = known;
+      res->depth_slices[i].stencil_value = 0;
+   }
+}
+
 /* TPU mips have compact extents; the ISP requires at least two depth tiles. */
 static void native_copy_depth_shadow(struct native_resource *res, unsigned level, unsigned layer, bool to_shadow)
 {
    struct native_depth_slice *slice = native_depth_slice(res, level, layer);
-   if (to_shadow)
+   if (to_shadow) {
       slice->stored_revision = 0;
+      slice->stencil_known = false;   /* pixels were written here */
+   }
    if (!slice->shadow_offset)
       return;
 
@@ -1195,6 +1217,8 @@ static bool native_resolve_depth_slice(struct native_screen *screen, struct nati
                                        unsigned level, unsigned layer)
 {
    struct native_depth_slice *slice = native_depth_slice(res, level, layer);
+   /* Asked for by whoever reads or writes the pixels next. */
+   slice->stencil_known = false;
    if (!slice->pending_clear && !slice->shadow_dirty)
       return true;
    if (!native_finish_draws_locked(screen))
@@ -1802,6 +1826,12 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
          }
       }
    }
+   /* Nothing has written the stencil of a new private surface, and its
+    * content is undefined: call it 0, which the first clear of the depth
+    * then makes true. */
+   if (!buffer && (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & external) &&
+       pvr_native_zs_packed(templ->format))
+      native_set_stencil_known(res, true);
 #ifdef HAVE_POWERVR
    /* Keep strided GL textures directly mappable. Reserve the 16x4 header
     * for large private images; a full GPU clear can then start compressed
@@ -8598,6 +8628,7 @@ native_make_export_linear_locked(struct native_screen *screen, struct native_res
 static bool
 native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res)
 {
+   native_set_stencil_known(res, false);   /* as in native_resolve_depth_slice */
    if (!res->depth_compressed)
       return true;
    if (!native_finish_draws_locked(screen))
@@ -10983,6 +11014,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    bool depth_test = !discard && depth && !stencil_only && ctx->dsa && ctx->dsa->depth_enabled;
    bool stencil_test = !discard && (stencil_only || packed_zs) && ctx->dsa && ctx->dsa->stencil[0].enabled;
    bool zs_test = depth_test || stencil_test;
+   if (stencil_test)
+      native_set_stencil_known(depth, false);   /* this draw may write stencil */
    const struct pipe_blend_state *blend = ctx->blend;
    struct native_render *render = &screen->render;
    struct native_render_batch *batch = &render->batch;
@@ -15122,12 +15155,30 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
          struct native_depth_slice *depth_slice = native_depth_slice(zs, depth_level, depth_layer);
          bool clipped = width != u_minify(zs->base.width0, depth_level) ||
                         height != u_minify(zs->base.height0, depth_level);
-         if (clipped || scissor || (packed_zs && ((buffers & zs_bits) != zs_bits || stencil_mask != 0xff))) {
+         /* The depth alone, of a surface whose stencil is one known value:
+          * the same as a clear of both. */
+         const bool depth_with_known_stencil =
+            packed_zs && !clipped && !scissor && (buffers & zs_bits) == PIPE_CLEAR_DEPTH &&
+            depth_slice->stencil_known;
+         if (depth_with_known_stencil) {
+            unsigned shift = pvr_native_zs_float(zs->base.format) ? 32 : 24;
+            depth_slice->clear_value = native_depth_clear_bits(zs->base.format, depth) |
+                                       ((uint64_t)depth_slice->stencil_value << shift);
+            depth_slice->pending_clear = true;
+         } else if (clipped || scissor || (packed_zs && ((buffers & zs_bits) != zs_bits || stencil_mask != 0xff))) {
             if (native_finish_draws_locked(screen) && native_make_depth_plain_locked(screen, zs) &&
-                (!depth_slice->pending_clear || native_resolve_depth_slice(screen, zs, depth_level, depth_layer)))
+                (!depth_slice->pending_clear || native_resolve_depth_slice(screen, zs, depth_level, depth_layer))) {
                native_clear_zs_region(zs, depth_level, depth_layer, width, height, buffers, stencil_mask,
                                       scissor, depth, stencil);
+               /* The whole stencil was just set to one value. */
+               if (packed_zs && !clipped && !scissor && (buffers & PIPE_CLEAR_STENCIL) && stencil_mask == 0xff) {
+                  depth_slice->stencil_known = true;
+                  depth_slice->stencil_value = stencil & 0xff;
+               }
+            }
          } else if (packed_zs) {
+            depth_slice->stencil_known = true;
+            depth_slice->stencil_value = stencil & 0xff;
             /* The next Z/S job can clear both aspects without loading the
              * surface. A CPU map or partial clear resolves the value first.
              */

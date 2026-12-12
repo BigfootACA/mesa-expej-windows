@@ -423,6 +423,7 @@ ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,                      // IN
                       UINT8 Stencil)                                 // IN
 {
    LOG_ENTRYPOINT();
+   SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_surface *surface = CastPipeDepthStencilView(hDepthStencilView);
