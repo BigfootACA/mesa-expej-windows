@@ -93,6 +93,16 @@ IaSetTopology(D3D10DDI_HDEVICE hDevice,                        // IN
       primitive = MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
       break;
    default:
+      /* Feature level 11_0: 1..32 control point patch lists. */
+      if (pDevice->level11 &&
+          PrimitiveTopology >= (D3D10_DDI_PRIMITIVE_TOPOLOGY)D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+          PrimitiveTopology <= (D3D10_DDI_PRIMITIVE_TOPOLOGY)D3D11_DDI_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST &&
+          pDevice->pipe->set_patch_vertices) {
+         primitive = MESA_PRIM_PATCHES;
+         pDevice->pipe->set_patch_vertices(pDevice->pipe,
+            (uint8_t)(PrimitiveTopology - D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1));
+         break;
+      }
       assert(0);
       primitive = MESA_PRIM_COUNT;
       break;

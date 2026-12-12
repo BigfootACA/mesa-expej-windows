@@ -5,31 +5,126 @@ if cc.get_argument_syntax() == 'gcc'
   _c_args_d3d10umd += '-Wno-unknown-pragmas'
 endif
 
-libd3d10umd = static_library(
-  'd3d10umd',
-  files(
-    'Adapter.cpp',
-    'D3D11Device.cpp',
-    'Debug.cpp',
-    'Device.cpp',
-    'Draw.cpp',
-    'DxgiFns.cpp',
-    'Format.cpp',
-    'InputAssembly.cpp',
-    'OutputMerger.cpp',
-    'Query.cpp',
-    'Rasterizer.cpp',
-    'Resource.cpp',
-    'Shader.cpp',
-    'ShaderDump.cpp',
-    'ShaderParse.c',
-    'ShaderTGSI.c',
-    'D3DKMT.cpp',
-  ),
-  c_args : _c_args_d3d10umd,
-  cpp_args : _c_args_d3d10umd,
-  include_directories : [
-    inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
-  ],
-  dependencies: [idep_mesautilformat, idep_nir_headers],
+# dxbc-spirv (MIT, https://github.com/doitsujin/dxbc-spirv): the DXBC ->
+# SPIR-V half of the DxbcNir.cpp path (SUNXI_DXBC=spirv), built from an
+# outside checkout (-Dd3d10umd-dxbc-spirv=<dir>, default ../dxbc-spirv next to
+# the Mesa source tree, which is external/dxbc-spirv in windows-sunxi). The
+# shader model 4/5 front end, the IR with its passes and the SPIR-V back end;
+# not the shader model 3 front end, the C API wrapper, the IR serializer or
+# the IR disassembler. Upstream builds it as C++17.
+_dxbc_spv_root = get_option('d3d10umd-dxbc-spirv')
+if _dxbc_spv_root == ''
+  _dxbc_spv_root = meson.project_source_root() / '..' / 'dxbc-spirv'
+endif
+if not fs.is_file(_dxbc_spv_root / 'dxbc' / 'dxbc_converter.cpp')
+  error('d3d10umd: no dxbc-spirv checkout at ' + _dxbc_spv_root +
+        '; set -Dd3d10umd-dxbc-spirv=<windows-sunxi>/external/dxbc-spirv')
+endif
+inc_dxbc_spv = include_directories(_dxbc_spv_root)
+
+_dxbc_spv_files = files(
+  _dxbc_spv_root / 'dxbc/dxbc_container.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_converter.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_disasm.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_interface.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_io_map.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_parser.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_registers.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_resources.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_signature.cpp',
+  _dxbc_spv_root / 'dxbc/dxbc_types.cpp',
+
+  _dxbc_spv_root / 'ir/ir.cpp',
+  _dxbc_spv_root / 'ir/ir_builder.cpp',
+  _dxbc_spv_root / 'ir/ir_divergence.cpp',
+  _dxbc_spv_root / 'ir/ir_dominance.cpp',
+  _dxbc_spv_root / 'ir/ir_legalize.cpp',
+  _dxbc_spv_root / 'ir/ir_utils.cpp',
+
+  _dxbc_spv_root / 'ir/passes/ir_pass_arithmetic.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_buffer_kind.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_cfg_cleanup.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_cfg_convert.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_cse.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_derivative.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_descriptor_indexing.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_function.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_lower_consume.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_lower_io.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_lower_min16.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_propagate_resource_types.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_propagate_types.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_remove_unused.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_scalarize.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_scratch.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_ssa.cpp',
+  _dxbc_spv_root / 'ir/passes/ir_pass_sync.cpp',
+
+  _dxbc_spv_root / 'spirv/spirv_builder.cpp',
+  _dxbc_spv_root / 'spirv/spirv_mapping.cpp',
+
+  _dxbc_spv_root / 'util/util_float16.cpp',
+  _dxbc_spv_root / 'util/util_log.cpp',
+  _dxbc_spv_root / 'util/util_md5.cpp',
+  _dxbc_spv_root / 'util/util_swizzle.cpp',
 )
+
+# Third-party code: Mesa's -Werror=... flags stay, its other warnings are
+# left to upstream.
+libdxbc_spv = static_library(
+  'dxbc_spv',
+  _dxbc_spv_files,
+  override_options : ['cpp_std=c++17', 'warning_level=0'],
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
+# DXBC -> SPIR-V -> NIR. No Windows headers, so that it builds on the host
+# for the test in tests/ as well.
+libd3d10umd_dxbc_nir = static_library(
+  'd3d10umd_dxbc_nir',
+  files('DxbcNir.cpp'),
+  cpp_args : _c_args_d3d10umd + cpp.get_supported_arguments('-Wno-unused-private-field'),
+  override_options : ['cpp_std=c++17'],
+  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_dxbc_spv],
+  link_with : libdxbc_spv,
+  dependencies : [idep_nir, idep_vtn],
+  build_by_default : false,
+)
+
+if host_machine.system() == 'windows'
+  libd3d10umd = static_library(
+    'd3d10umd',
+    files(
+      'Adapter.cpp',
+      'D3D11Device.cpp',
+      'Debug.cpp',
+      'Device.cpp',
+      'Draw.cpp',
+      'DxgiFns.cpp',
+      'Format.cpp',
+      'InputAssembly.cpp',
+      'OutputMerger.cpp',
+      'Query.cpp',
+      'Rasterizer.cpp',
+      'Resource.cpp',
+      'Shader.cpp',
+      'ShaderDump.cpp',
+      'ShaderParse.c',
+      'ShaderTGSI.c',
+      'D3DKMT.cpp',
+    ),
+    c_args : _c_args_d3d10umd,
+    cpp_args : _c_args_d3d10umd,
+    include_directories : [
+      inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
+    ],
+    link_with : [libd3d10umd_dxbc_nir, libdxbc_spv],
+    dependencies: [idep_mesautilformat, idep_nir_headers],
+  )
+endif
+
+# Host (non-Windows) test of the two shader translation paths.
+if with_tests and host_machine.system() != 'windows'
+  subdir('tests')
+endif

@@ -36,6 +36,7 @@
 #include "cso_cache/cso_context.h"
 #include "util/sunxi_trace.h"
 #include "ShaderParse.h"
+#include "DxbcNir.h"
 
 #define SUPPORT_MSAA 1   /* runtime switch: SunxiMsaaEnabled() in Device.cpp */
 #define SUPPORT_D3D10_1 1
@@ -66,10 +67,27 @@ struct Shader
    bool output_resolved;
    unsigned *sunxi_code;   /* copy of the DXBC tokens, for the draw trace dump */
    struct Shader_tex_slots tex_slots;   /* texture unit -> (t#, s#); count 0: identity */
+   struct nir_shader *dxbc_nir;   /* SUNXI_DXBC=spirv: NIR of the DXBC -> SPIR-V path (DxbcNir.h),
+                                   * cloned for each shader state; NULL: the TGSI path */
+   /* Feature level 11_0 (D3D11Device.cpp, Device::level11): the shader
+    * images and shader buffers the shader reads (bindings.images /
+    * num_ssbos 0: none). */
+   struct dxbc_nir_bindings bindings;
+   /* Domain shaders: the driver state per hull shader tessellator state
+    * (dxbc_nir_merge_tess_info), made when a pair is first bound; key 0:
+    * free. handle stays NULL for a domain shader. */
+   struct {
+      uint32_t key;
+      void *handle;
+   } tes_variants[4];
 };
 
 struct Query;
 struct ElementLayout;
+struct UnorderedAccessView;
+
+/* D3D11_PS_CS_UAV_REGISTER_COUNT of feature level 11_0. */
+#define SUNXI_MAX_UAVS 8
 
 struct Device
 {
@@ -169,6 +187,16 @@ struct Device
     * possibly on a driver thread; the runtime is told once, on a DDI thread. */
    volatile LONG sunxi_device_lost;
    LONG sunxi_lost_reported;
+
+   /* Feature level 11_0 (D3D11Device.cpp): the device was created at
+    * pipeline level 11_0, which GetCaps offers only with both opt-ins
+    * (SUNXI_D3D_DDI=11 and SUNXI_DXBC=spirv). Everything below is used only
+    * then. */
+   bool level11;
+   Shader *bound_hs, *bound_ds, *bound_cs;
+   void *bound_tes;                                    /* the domain shader variant bound */
+   UnorderedAccessView *cs_uavs[SUNXI_MAX_UAVS];       /* CsSetUnorderedAccessViews */
+   UnorderedAccessView *ps_uavs[SUNXI_MAX_UAVS];       /* OMSetRenderTargetsAndUnorderedAccessViews */
 };
 
 
@@ -289,6 +317,8 @@ struct Resource
     * render target texture into storage the CPU writes directly
     * (Resource.cpp, SunxiUploadTarget). */
    unsigned char sunxi_big_uploads;
+   /* D3D11 structured buffers: the structure size (StructureByteStride). */
+   UINT byte_stride;
 };
 
 
@@ -494,6 +524,11 @@ struct ShaderResourceView
 {
    struct pipe_sampler_view *handle;
    Resource *owner_resource;
+   /* Feature level 11_0: a raw or structured buffer view (handle NULL),
+    * read as a shader buffer: the range of owner_resource it shows. */
+   bool shader_buffer;
+   unsigned buffer_offset;
+   unsigned buffer_size;
 };
 
 
@@ -527,6 +562,27 @@ CastPipeShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
 {
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
    return pSRView ? pSRView->handle : NULL;
+}
+
+
+/*
+ * A D3D11 unordered access view (feature level 11_0): a typed view is a
+ * shader image, a raw or structured buffer view a shader buffer; a typed
+ * buffer view can be either, the shader that reads it decides
+ * (Shader::bindings). Counters (append / consume) are refused.
+ */
+struct UnorderedAccessView
+{
+   Resource *owner_resource;
+   struct pipe_image_view image;     /* image.resource NULL: no typed view */
+   struct pipe_shader_buffer buffer; /* buffer.buffer NULL: not a buffer view */
+};
+
+
+static inline UnorderedAccessView *
+CastUnorderedAccessView(D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
+{
+   return static_cast<UnorderedAccessView *>(hUAV.pDrvPrivate);
 }
 
 

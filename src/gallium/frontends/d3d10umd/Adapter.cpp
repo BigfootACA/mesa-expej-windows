@@ -384,13 +384,19 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
        * 4.x, not debuggable. 0 (zeroed). */
       break;
    case D3D11DDICAPS_3DPIPELINESUPPORT:
-      /* Feature levels 10_0 and 10_1 only (8192 textures, 256 layers, no
-       * BC6H/BC7, 128 threads per group are below 11_0). The mask has to be
-       * contiguous from 10_0 up. */
+      /* Feature levels 10_0 and 10_1 (8192 textures, 256 layers, no
+       * BC6H/BC7, 128 threads per group are below 11_0). 11_0 only with
+       * the DXBC -> SPIR-V path asked for as well (SunxiLevel11Supported):
+       * hull, domain and compute shaders and UAVs exist only there, and the
+       * limits above stay (larger thread groups are refused at shader
+       * creation). The mask has to be contiguous from 10_0 up. */
       if (pData->DataSize >= sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) {
          D3D11DDI_3DPIPELINESUPPORT_CAPS *caps = (D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData;
          caps->Caps = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
                       D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
+         Adapter *pAdapter = CastAdapter(hAdapter);
+         if (pAdapter && SunxiLevel11Supported(pAdapter->screen))
+            caps->Caps |= D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
       }
       break;
    case D3D11_1DDICAPS_D3D11_OPTIONS:

@@ -37,12 +37,58 @@
 
 struct Device;
 struct Shader;
+struct nir_shader;
 
+/*
+ * dxbc_nir: the NIR of the DXBC -> SPIR-V path (Shader::dxbc_nir), used
+ * instead of state's TGSI by a screen that takes NIR; NULL: the TGSI path.
+ */
 void *
 CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
                   const struct pipe_shader_state *state,
-                  bool dual_source = false);
+                  bool dual_source = false,
+                  const struct nir_shader *dxbc_nir = NULL);
+
+/*
+ * The stage signatures of a shader creation, for the DXBC -> SPIR-V path:
+ * arrays of D3D10DDIARG_SIGNATURE_ENTRY or of D3D11_1DDIARG_SIGNATURE_ENTRY[2]
+ * (whose first three members are the same), stride the size of an entry.
+ * stride 0: none given.
+ */
+struct ShaderSignatures {
+   const void *inputs;
+   UINT num_inputs;
+   const void *outputs;
+   UINT num_outputs;
+   size_t stride;
+   /* Hull and domain shaders: the patch constant signature. */
+   const void *patches;
+   UINT num_patches;
+};
+
+static inline ShaderSignatures
+ShaderSignaturesD3D10(const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)
+{
+   ShaderSignatures sigs = {};
+   if (pSignatures) {
+      sigs.inputs = pSignatures->pInputSignature;
+      sigs.num_inputs = pSignatures->NumInputSignatureEntries;
+      sigs.outputs = pSignatures->pOutputSignature;
+      sigs.num_outputs = pSignatures->NumOutputSignatureEntries;
+      sigs.stride = sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
+   }
+   return sigs;
+}
+
+/* The bodies of CreateVertexShader, CreateGeometryShader and
+ * CreatePixelShader, for the D3D10 and the D3D11.1 forms. */
+void CreateVertexShaderSig(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
+                           D3D10DDI_HSHADER hShader, const ShaderSignatures *pSigs);
+void CreateGeometryShaderSig(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
+                             D3D10DDI_HSHADER hShader, const ShaderSignatures *pSigs);
+void CreatePixelShaderSig(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
+                          D3D10DDI_HSHADER hShader, const ShaderSignatures *pSigs);
 
 void
 BindPixelShader(Device *pDevice);

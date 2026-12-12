@@ -6,13 +6,27 @@
  *    D3D11_1DDI_DEVICEFUNCS) and the DXGI 1.2 functions, on top of the
  *    D3D10.x frontend.
  *
- * The device stays what it was: 3D pipeline levels 10_0 and 10_1 only
- * (Adapter.cpp GetCaps), so the D3D11 runtime never asks for hull, domain
- * or compute shaders, unordered access views, indirect draws or dispatches.
- * Those entries are stubs that refuse creation and ignore the (NULL)
- * bindings the runtime makes when it resets state. Deferred contexts and
- * command lists are emulated by the runtime (no D3D11DDICAPS_COMMANDLISTS),
- * so their entries are NULL.
+ * By default the device stays what it was: 3D pipeline levels 10_0 and
+ * 10_1 only (Adapter.cpp GetCaps), so the D3D11 runtime never asks for
+ * hull, domain or compute shaders, unordered access views, indirect draws
+ * or dispatches. Those entries then refuse creation and ignore the (NULL)
+ * bindings the runtime makes when it resets state.
+ *
+ * Feature level 11_0 (SunxiLevel11Supported): offered only when both
+ * opt-ins are set -- the D3D11 DDI (SUNXI_D3D_DDI=11 or
+ * C:\ProgramData\sunxi\d3d11ddi) and the DXBC -> SPIR-V path
+ * (SUNXI_DXBC=spirv or C:\ProgramData\sunxi\dxbcspirv) -- and the Gallium
+ * driver has tessellation and compute stages that take NIR. A device
+ * created at pipeline level 11_0 (Device::level11) then has hull, domain
+ * and compute shaders (Shader.cpp CreateShaderSm5, DXBC -> SPIR-V only),
+ * unordered access views in the compute and pixel stages, raw and
+ * structured buffers, Dispatch / DispatchIndirect and the indirect draws.
+ * What the driver cannot do is still refused at creation: UAV counters
+ * (append / consume buffers), thread groups larger than the driver runs
+ * (compute_caps.max_threads_per_block), UAVs in other stages.
+ *
+ * Deferred contexts and command lists are emulated by the runtime (no
+ * D3D11DDICAPS_COMMANDLISTS), so their entries are NULL.
  *
  * Every other entry is either the D3D10 function itself, where the PFN type
  * of the D3D11 table is the D3D10 one (the compiler checks that: nothing
@@ -44,7 +58,14 @@
 
 #include "Debug.h"
 
+#include "DxbcNir.h"
+
+#include "compiler/nir/nir.h"
+#include "util/box.h"
 #include "util/format/u_format.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/u_surface.h"
 
 #include <stddef.h>
 
@@ -108,6 +129,58 @@ SunxiIsD3D11Interface(UINT Interface)
 {
    return Interface == D3D11_0_DDI_INTERFACE_VERSION ||
           Interface == D3D11_1_DDI_INTERFACE_VERSION;
+}
+
+
+/*
+ * Whether feature level 11_0 is offered: both opt-ins set, and the screen
+ * has hull / domain / compute stages that take NIR, compute, shader images
+ * and buffers in the compute stage and indirect draws.
+ */
+bool
+SunxiLevel11Supported(struct pipe_screen *screen)
+{
+   if (!screen || SunxiD3D10DdiOnly() || !dxbc_nir_enabled())
+      return false;
+   static const mesa_shader_stage stages[] = {
+      MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      if (!(screen->shader_caps[stages[i]].supported_irs & (1 << PIPE_SHADER_IR_NIR)) ||
+          !screen->nir_options[stages[i]])
+         return false;
+   }
+   return screen->caps.compute && screen->caps.draw_indirect &&
+          screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_images > 0 &&
+          screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers > 0 &&
+          screen->compute_caps.max_threads_per_block > 0;
+}
+
+
+/*
+ * A device at pipeline level 11_0: the samplers and views of the hull,
+ * domain and compute stages, which the 10_x device leaves alone.
+ */
+static void
+SunxiInitLevel11(Device *pDevice, const D3D10DDIARG_CREATEDEVICE *pCreateData)
+{
+   struct pipe_screen *screen = pDevice->pipe->screen;
+   pDevice->level11 =
+      D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags) >= D3D11DDI_3DPIPELINELEVEL_11_0 &&
+      SunxiLevel11Supported(screen);
+   if (!pDevice->level11)
+      return;
+   static const mesa_shader_stage stages[] = {
+      MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      const struct pipe_shader_caps *caps = &screen->shader_caps[stages[i]];
+      pDevice->max_samplers[stages[i]] = MIN2(caps->max_texture_samplers, PIPE_MAX_SAMPLERS);
+      pDevice->max_sampler_views[stages[i]] = MIN2(caps->max_sampler_views, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+      BindSamplers(pDevice, stages[i]);
+   }
+   DebugPrintf("SUNXI_UMD[pid=%lu]: D3D11 device at feature level 11_0 (DXBC via SPIR-V)\n",
+               GetCurrentProcessId());
 }
 
 
@@ -224,11 +297,23 @@ static void APIENTRY
 CheckFormatSupport11_1(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pFormatCaps)
 {
    CheckFormatSupport11(hDevice, Format, pFormatCaps);
-   if ((*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED) || !SunxiDxgiBufferFormat(Format))
+   if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED)
       return;
 
    Device *pDevice = CastDevice(hDevice);
    struct pipe_screen *screen = pDevice->pipe->screen;
+   /* Feature level 11_0: typed UAV writes where the driver has the format
+    * as a shader image (of a 2D texture or of a buffer). */
+   if (pDevice->level11 && Format != DXGI_FORMAT_UNKNOWN) {
+      const enum pipe_format image = FormatTranslate(Format, false);
+      if (image != PIPE_FORMAT_NONE &&
+          (screen->is_format_supported(screen, image, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_SHADER_IMAGE) ||
+           screen->is_format_supported(screen, image, PIPE_BUFFER, 0, 0, PIPE_BIND_SHADER_IMAGE)))
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+   }
+   if (!SunxiDxgiBufferFormat(Format))
+      return;
+
    const enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE || util_format_is_compressed(format) ||
        util_format_is_depth_or_stencil(format) || util_format_is_srgb(format))
@@ -276,10 +361,35 @@ CalcPrivateResourceSize11(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESO
 }
 
 
+/* Feature level 11_0: the Gallium bind flags of unordered access, raw and
+ * structured buffers and indirect arguments. */
+static unsigned
+SunxiResource11Bind(const D3D11DDIARG_CREATERESOURCE *pCreateResource)
+{
+   const bool buffer = pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
+   unsigned bind = 0;
+   if (pCreateResource->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS)
+      bind |= buffer ? PIPE_BIND_SHADER_BUFFER | PIPE_BIND_SHADER_IMAGE : PIPE_BIND_SHADER_IMAGE;
+   if (pCreateResource->MiscFlags & (D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS |
+                                     D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED))
+      bind |= PIPE_BIND_SHADER_BUFFER;
+   if (pCreateResource->MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)
+      bind |= PIPE_BIND_COMMAND_ARGS_BUFFER;
+   return bind;
+}
+
+
 static void APIENTRY
 CreateResource11(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *pCreateResource,
                  D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource)
 {
+   if (CastDevice(hDevice)->level11) {
+      CreateResourceBind(hDevice, reinterpret_cast<const D3D10DDIARG_CREATERESOURCE *>(pCreateResource),
+                         hResource, hRTResource, SunxiResource11Bind(pCreateResource));
+      CastResource(hResource)->byte_stride =
+         (pCreateResource->MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED) ? pCreateResource->ByteStride : 0;
+      return;
+   }
    if (!SunxiResource11Supported(pCreateResource)) {
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateResource11 refused: bind 0x%x misc 0x%x\n",
                          GetCurrentProcessId(), pCreateResource->BindFlags, pCreateResource->MiscFlags);
@@ -345,12 +455,61 @@ CalcPrivateShaderResourceViewSize11(D3D10DDI_HDEVICE hDevice,
 }
 
 
+/*
+ * Feature level 11_0: a raw (BufferEx RAW) or structured (format UNKNOWN)
+ * buffer view is a shader buffer, the range of the buffer it shows (see
+ * BindStorage); it has no sampler view. False: not such a view.
+ */
+static bool
+SunxiSrvShaderBuffer(Device *pDevice, const D3D11DDIARG_CREATESHADERRESOURCEVIEW *p,
+                     ShaderResourceView *v)
+{
+   unsigned first, count, stride;
+   Resource *res = CastResource(p->hDrvResource);
+   if (p->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX && (p->BufferEx.Flags & D3D11_DDI_BUFFEREX_SRV_FLAG_RAW)) {
+      first = p->BufferEx.FirstElement;
+      count = p->BufferEx.NumElements;
+      stride = 4;
+   } else if ((p->ResourceDimension == D3D11DDIRESOURCE_BUFFEREX ||
+               p->ResourceDimension == D3D10DDIRESOURCE_BUFFER) && p->Format == DXGI_FORMAT_UNKNOWN) {
+      first = p->ResourceDimension == D3D10DDIRESOURCE_BUFFER ? p->Buffer.FirstElement : p->BufferEx.FirstElement;
+      count = p->ResourceDimension == D3D10DDIRESOURCE_BUFFER ? p->Buffer.NumElements : p->BufferEx.NumElements;
+      stride = res ? res->byte_stride : 0;
+   } else {
+      return false;
+   }
+   memset(v, 0, sizeof *v);
+   v->owner_resource = res;
+   v->shader_buffer = true;
+   const uint64_t offset = (uint64_t)first * stride, size = (uint64_t)count * stride;
+   if (res && res->resource && stride && offset < res->resource->width0) {
+      v->buffer_offset = (unsigned)offset;
+      v->buffer_size = (unsigned)MIN2(size, (uint64_t)res->resource->width0 - offset);
+   }
+   return true;
+}
+
+
 static void APIENTRY
 CreateShaderResourceView11(D3D10DDI_HDEVICE hDevice,
                            const D3D11DDIARG_CREATESHADERRESOURCEVIEW *pCreateSRView,
                            D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView,
                            D3D10DDI_HRTSHADERRESOURCEVIEW hRTShaderResourceView)
 {
+   if (CastDevice(hDevice)->level11) {
+      ShaderResourceView *v = CastShaderResourceView(hShaderResourceView);
+      if (SunxiSrvShaderBuffer(CastDevice(hDevice), pCreateSRView, v)) {
+         if (!v->buffer_size) {
+            sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateShaderResourceView11 refused: empty raw / structured view\n",
+                               GetCurrentProcessId());
+            SetError(hDevice, E_INVALIDARG);
+         }
+         return;
+      }
+      v->shader_buffer = false;
+      v->buffer_offset = 0;
+      v->buffer_size = 0;
+   }
    D3D10_1DDIARG_CREATESHADERRESOURCEVIEW desc;
    if (!SunxiSrv11To10_1(pCreateSRView, &desc)) {
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateShaderResourceView11 refused: dimension %u\n",
@@ -425,7 +584,9 @@ CreateDepthStencilView11(D3D10DDI_HDEVICE hDevice,
 /*
  * SetRenderTargets of the D3D11 DDIs: the D3D10 one plus unordered access
  * views for pixel shaders, which feature levels 10_x do not have (the
- * runtime only ever unbinds them).
+ * runtime only ever unbinds them). At 11_0: the UAV slots
+ * [UAVRangeStart, UAVRangeStart + UAVRangeSize) are unbound, then
+ * [UAVStartSlot, UAVStartSlot + NumUAVs) set; no counters.
  */
 static void APIENTRY
 SetRenderTargets11(D3D10DDI_HDEVICE hDevice,
@@ -440,8 +601,22 @@ SetRenderTargets11(D3D10DDI_HDEVICE hDevice,
                    UINT UAVRangeStart,
                    UINT UAVRangeSize)
 {
-   if (NumUAVs && SunxiAnyHandle((const void *const *)phUnorderedAccessView, NumUAVs))
+   Device *pDevice = CastDevice(hDevice);
+   if (pDevice->level11) {
+      for (UINT i = 0; i < UAVRangeSize && UAVRangeStart + i < SUNXI_MAX_UAVS; i++)
+         pDevice->ps_uavs[UAVRangeStart + i] = NULL;
+      for (UINT i = 0; i < NumUAVs; i++) {
+         UnorderedAccessView *v = phUnorderedAccessView ? CastUnorderedAccessView(phUnorderedAccessView[i]) : NULL;
+         if (UAVStartSlot + i < SUNXI_MAX_UAVS)
+            pDevice->ps_uavs[UAVStartSlot + i] = v;
+         else if (v)
+            SUNXI_UNEXPECTED();
+      }
+      if (NumUAVs || UAVRangeSize)
+         BindStorage(pDevice, MESA_SHADER_FRAGMENT);
+   } else if (NumUAVs && SunxiAnyHandle((const void *const *)phUnorderedAccessView, NumUAVs)) {
       SUNXI_UNEXPECTED();
+   }
    SetRenderTargets(hDevice, phRenderTargetView, NumRTVs, ClearSlots, hDepthStencilView);
 }
 
@@ -610,11 +785,27 @@ CreateRasterizerState11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_RASTERIZER
  * ----------------------------------------------------------------------
  * Shaders.
  *
- * The frontend never reads the stage signatures (it translates the DXBC
- * declarations), so the D3D11.1 signature structs, whose entries have
- * another size than the D3D10 ones, are not passed on: NULL instead.
+ * The TGSI path never reads the stage signatures (it translates the DXBC
+ * declarations); the DXBC -> SPIR-V path (SUNXI_DXBC=spirv) does. The
+ * entries of the D3D11.1 signature structs have another size than the D3D10
+ * ones, the same first three members (system value, register, mask).
  * ----------------------------------------------------------------------
  */
+
+static ShaderSignatures
+ShaderSignaturesD3D11_1(const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
+{
+   ShaderSignatures sigs = {};
+   if (pSignatures) {
+      sigs.inputs = pSignatures->pInputSignature;
+      sigs.num_inputs = pSignatures->NumInputSignatureEntries;
+      sigs.outputs = pSignatures->pOutputSignature;
+      sigs.num_outputs = pSignatures->NumOutputSignatureEntries;
+      sigs.stride = sizeof(D3D11_1DDIARG_SIGNATURE_ENTRY2);
+   }
+   return sigs;
+}
+
 
 static SIZE_T APIENTRY
 CalcPrivateShaderSize11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode,
@@ -628,7 +819,8 @@ static void APIENTRY
 CreateVertexShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                        D3D10DDI_HRTSHADER hRTShader, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   CreateVertexShader(hDevice, pShaderCode, hShader, hRTShader, NULL);
+   const ShaderSignatures sigs = ShaderSignaturesD3D11_1(pSignatures);
+   CreateVertexShaderSig(hDevice, pShaderCode, hShader, &sigs);
 }
 
 
@@ -636,7 +828,8 @@ static void APIENTRY
 CreateGeometryShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                          D3D10DDI_HRTSHADER hRTShader, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   CreateGeometryShader(hDevice, pShaderCode, hShader, hRTShader, NULL);
+   const ShaderSignatures sigs = ShaderSignaturesD3D11_1(pSignatures);
+   CreateGeometryShaderSig(hDevice, pShaderCode, hShader, &sigs);
 }
 
 
@@ -644,7 +837,8 @@ static void APIENTRY
 CreatePixelShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                       D3D10DDI_HRTSHADER hRTShader, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   CreatePixelShader(hDevice, pShaderCode, hShader, hRTShader, NULL);
+   const ShaderSignatures sigs = ShaderSignaturesD3D11_1(pSignatures);
+   CreatePixelShaderSig(hDevice, pShaderCode, hShader, &sigs);
 }
 
 
@@ -663,7 +857,8 @@ CreateGeometryShaderWithStreamOutput11_0(
    D3D10DDI_HSHADER hShader, D3D10DDI_HRTSHADER hRTShader,
    const D3D10DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   CreateGeometryShaderWithStreamOutput11(hDevice, pData, hShader, hRTShader);
+   const ShaderSignatures sigs = ShaderSignaturesD3D10(pSignatures);
+   CreateGeometryShaderWithStreamOutput11(hDevice, pData, hShader, hRTShader, &sigs);
 }
 
 
@@ -682,13 +877,14 @@ CreateGeometryShaderWithStreamOutput11_1(
    D3D10DDI_HSHADER hShader, D3D10DDI_HRTSHADER hRTShader,
    const D3D11_1DDIARG_STAGE_IO_SIGNATURES *pSignatures)
 {
-   CreateGeometryShaderWithStreamOutput11(hDevice, pData, hShader, hRTShader);
+   const ShaderSignatures sigs = ShaderSignaturesD3D11_1(pSignatures);
+   CreateGeometryShaderWithStreamOutput11(hDevice, pData, hShader, hRTShader, &sigs);
 }
 
 
-/* A shader stage that feature levels 10_x do not have: the runtime never
- * creates one there. Refused, the private storage left zeroed (an empty
- * Shader that DestroyShader can take). */
+/* A shader stage that the device does not have (feature levels 10_x): the
+ * runtime never creates one there. Refused, the private storage left
+ * zeroed (an empty Shader that DestroyShader can take). */
 static void
 SunxiRefuseShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, const char *what)
 {
@@ -715,11 +911,51 @@ CalcPrivateTessellationShaderSize11_1(D3D10DDI_HDEVICE hDevice, const UINT *pSha
 }
 
 
+/* The tessellation stage signatures: input, output and patch constants. */
+static ShaderSignatures
+ShaderSignaturesTess11(const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *p)
+{
+   ShaderSignatures sigs = {};
+   if (p) {
+      sigs.inputs = p->pInputSignature;
+      sigs.num_inputs = p->NumInputSignatureEntries;
+      sigs.outputs = p->pOutputSignature;
+      sigs.num_outputs = p->NumOutputSignatureEntries;
+      sigs.patches = p->pPatchConstantSignature;
+      sigs.num_patches = p->NumPatchConstantSignatureEntries;
+      sigs.stride = sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
+   }
+   return sigs;
+}
+
+
+static ShaderSignatures
+ShaderSignaturesTess11_1(const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *p)
+{
+   ShaderSignatures sigs = {};
+   if (p) {
+      sigs.inputs = p->pInputSignature;
+      sigs.num_inputs = p->NumInputSignatureEntries;
+      sigs.outputs = p->pOutputSignature;
+      sigs.num_outputs = p->NumOutputSignatureEntries;
+      sigs.patches = p->pPatchConstantSignature;
+      sigs.num_patches = p->NumPatchConstantSignatureEntries;
+      sigs.stride = sizeof(D3D11_1DDIARG_SIGNATURE_ENTRY2);
+   }
+   return sigs;
+}
+
+
 static void APIENTRY
 CreateHullShader11(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                    D3D10DDI_HRTSHADER hRTShader, const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
 {
-   SunxiRefuseShader(hDevice, hShader, "CreateHullShader");
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseShader(hDevice, hShader, "CreateHullShader");
+      return;
+   }
+   const ShaderSignatures sigs = ShaderSignaturesTess11(pSignatures);
+   CreateShaderSm5(hDevice, pShaderCode, hShader, MESA_SHADER_TESS_CTRL, &sigs);
 }
 
 
@@ -728,7 +964,12 @@ CreateHullShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI
                      D3D10DDI_HRTSHADER hRTShader,
                      const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
 {
-   SunxiRefuseShader(hDevice, hShader, "CreateHullShader");
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseShader(hDevice, hShader, "CreateHullShader");
+      return;
+   }
+   const ShaderSignatures sigs = ShaderSignaturesTess11_1(pSignatures);
+   CreateShaderSm5(hDevice, pShaderCode, hShader, MESA_SHADER_TESS_CTRL, &sigs);
 }
 
 
@@ -736,7 +977,12 @@ static void APIENTRY
 CreateDomainShader11(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                      D3D10DDI_HRTSHADER hRTShader, const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
 {
-   SunxiRefuseShader(hDevice, hShader, "CreateDomainShader");
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseShader(hDevice, hShader, "CreateDomainShader");
+      return;
+   }
+   const ShaderSignatures sigs = ShaderSignaturesTess11(pSignatures);
+   CreateShaderSm5(hDevice, pShaderCode, hShader, MESA_SHADER_TESS_EVAL, &sigs);
 }
 
 
@@ -745,7 +991,12 @@ CreateDomainShader11_1(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10D
                        D3D10DDI_HRTSHADER hRTShader,
                        const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures)
 {
-   SunxiRefuseShader(hDevice, hShader, "CreateDomainShader");
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseShader(hDevice, hShader, "CreateDomainShader");
+      return;
+   }
+   const ShaderSignatures sigs = ShaderSignaturesTess11_1(pSignatures);
+   CreateShaderSm5(hDevice, pShaderCode, hShader, MESA_SHADER_TESS_EVAL, &sigs);
 }
 
 
@@ -753,54 +1004,180 @@ static void APIENTRY
 CreateComputeShader11(D3D10DDI_HDEVICE hDevice, const UINT *pShaderCode, D3D10DDI_HSHADER hShader,
                       D3D10DDI_HRTSHADER hRTShader)
 {
-   SunxiRefuseShader(hDevice, hShader, "CreateComputeShader");
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseShader(hDevice, hShader, "CreateComputeShader");
+      return;
+   }
+   CreateShaderSm5(hDevice, pShaderCode, hShader, MESA_SHADER_COMPUTE, NULL);
 }
 
 
-/* Hull, domain and compute stage bindings: the runtime binds NULL there
- * when it resets state; nothing can be bound at 10_x. */
-static void APIENTRY
-SetShaderNoStage(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+/*
+ * Hull, domain and compute stage bindings. At 10_x the runtime binds NULL
+ * there when it resets state and nothing can be bound; at 11_0 they are
+ * the stages of Shader.cpp (SetShaderSm5 and the per-stage setters).
+ */
+static void
+SetShaderStage(D3D10DDI_HDEVICE hDevice, mesa_shader_stage stage, D3D10DDI_HSHADER hShader)
 {
-   if (hShader.pDrvPrivate)
+   if (CastDevice(hDevice)->level11)
+      SetShaderSm5(hDevice, stage, hShader);
+   else if (hShader.pDrvPrivate)
       SUNXI_UNEXPECTED();
 }
 
 
 static void APIENTRY
-SetShaderResourcesNoStage(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+HsSetShader11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   SetShaderStage(hDevice, MESA_SHADER_TESS_CTRL, hShader);
+}
+
+
+static void APIENTRY
+DsSetShader11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   SetShaderStage(hDevice, MESA_SHADER_TESS_EVAL, hShader);
+}
+
+
+static void APIENTRY
+CsSetShader11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+{
+   SetShaderStage(hDevice, MESA_SHADER_COMPUTE, hShader);
+}
+
+
+static void
+SetShaderResourcesStage11(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
                           const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
 {
-   if (SunxiAnyHandle((const void *const *)phShaderResourceViews, NumViews))
+   if (CastDevice(hDevice)->level11)
+      SetShaderResourcesStage(stage, hDevice, Offset, NumViews, phShaderResourceViews);
+   else if (SunxiAnyHandle((const void *const *)phShaderResourceViews, NumViews))
       SUNXI_UNEXPECTED();
 }
 
 
 static void APIENTRY
-SetSamplersNoStage(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
+HsSetShaderResources11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                       const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResourcesStage11(MESA_SHADER_TESS_CTRL, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+static void APIENTRY
+DsSetShaderResources11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                       const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResourcesStage11(MESA_SHADER_TESS_EVAL, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+static void APIENTRY
+CsSetShaderResources11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+                       const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResourcesStage11(MESA_SHADER_COMPUTE, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+static void
+SetSamplersStage11(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers,
                    const D3D10DDI_HSAMPLER *phSamplers)
 {
-   if (SunxiAnyHandle((const void *const *)phSamplers, NumSamplers))
+   if (CastDevice(hDevice)->level11)
+      SetSamplersStage(stage, hDevice, Offset, NumSamplers, phSamplers);
+   else if (SunxiAnyHandle((const void *const *)phSamplers, NumSamplers))
       SUNXI_UNEXPECTED();
 }
 
 
 static void APIENTRY
-SetConstantBuffersNoStage(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
-                          const D3D10DDI_HRESOURCE *phBuffers)
+HsSetSamplers11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers, const D3D10DDI_HSAMPLER *phSamplers)
 {
-   if (SunxiAnyHandle((const void *const *)phBuffers, NumBuffers))
+   SetSamplersStage11(MESA_SHADER_TESS_CTRL, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+static void APIENTRY
+DsSetSamplers11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers, const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplersStage11(MESA_SHADER_TESS_EVAL, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+static void APIENTRY
+CsSetSamplers11(D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumSamplers, const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplersStage11(MESA_SHADER_COMPUTE, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+static void
+SetConstantBuffersStage11(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevice, UINT StartBuffer,
+                          UINT NumBuffers, const D3D10DDI_HRESOURCE *phBuffers,
+                          const UINT *pFirstConstant, const UINT *pNumConstants)
+{
+   if (CastDevice(hDevice)->level11)
+      SetConstantBuffers11_1(stage, hDevice, StartBuffer, NumBuffers, phBuffers, pFirstConstant, pNumConstants);
+   else if (SunxiAnyHandle((const void *const *)phBuffers, NumBuffers))
       SUNXI_UNEXPECTED();
 }
 
 
 static void APIENTRY
-SetConstantBuffersNoStage11_1(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
-                              const D3D10DDI_HRESOURCE *phBuffers, const UINT *pFirstConstant,
-                              const UINT *pNumConstants)
+HsSetConstantBuffers11(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                       const D3D10DDI_HRESOURCE *phBuffers)
 {
-   if (SunxiAnyHandle((const void *const *)phBuffers, NumBuffers))
-      SUNXI_UNEXPECTED();
+   SetConstantBuffersStage11(MESA_SHADER_TESS_CTRL, hDevice, StartBuffer, NumBuffers, phBuffers, NULL, NULL);
+}
+
+
+static void APIENTRY
+DsSetConstantBuffers11(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                       const D3D10DDI_HRESOURCE *phBuffers)
+{
+   SetConstantBuffersStage11(MESA_SHADER_TESS_EVAL, hDevice, StartBuffer, NumBuffers, phBuffers, NULL, NULL);
+}
+
+
+static void APIENTRY
+CsSetConstantBuffers11(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                       const D3D10DDI_HRESOURCE *phBuffers)
+{
+   SetConstantBuffersStage11(MESA_SHADER_COMPUTE, hDevice, StartBuffer, NumBuffers, phBuffers, NULL, NULL);
+}
+
+
+static void APIENTRY
+HsSetConstantBuffers11_1(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                         const D3D10DDI_HRESOURCE *phBuffers, const UINT *pFirstConstant,
+                         const UINT *pNumConstants)
+{
+   SetConstantBuffersStage11(MESA_SHADER_TESS_CTRL, hDevice, StartBuffer, NumBuffers, phBuffers,
+                             pFirstConstant, pNumConstants);
+}
+
+
+static void APIENTRY
+DsSetConstantBuffers11_1(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                         const D3D10DDI_HRESOURCE *phBuffers, const UINT *pFirstConstant,
+                         const UINT *pNumConstants)
+{
+   SetConstantBuffersStage11(MESA_SHADER_TESS_EVAL, hDevice, StartBuffer, NumBuffers, phBuffers,
+                             pFirstConstant, pNumConstants);
+}
+
+
+static void APIENTRY
+CsSetConstantBuffers11_1(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuffers,
+                         const D3D10DDI_HRESOURCE *phBuffers, const UINT *pFirstConstant,
+                         const UINT *pNumConstants)
+{
+   SetConstantBuffersStage11(MESA_SHADER_COMPUTE, hDevice, StartBuffer, NumBuffers, phBuffers,
+                             pFirstConstant, pNumConstants);
 }
 
 
@@ -836,9 +1213,9 @@ PsSetConstantBuffers11_1(D3D10DDI_HDEVICE hDevice, UINT StartBuffer, UINT NumBuf
 
 
 /*
- * Set*ShaderWithIfaces: shader model 5 class linkage. Shader model 4.x
- * shaders have no interfaces, so a call without class instances is the
- * plain setter.
+ * Set*ShaderWithIfaces: shader model 5 class linkage. Shaders without
+ * interfaces are the plain setter; class instances (interfaces) are not
+ * implemented (dxbc-spirv refuses such shaders anyway).
  */
 static void APIENTRY
 VsSetShaderWithIfaces11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT NumClassInstances,
@@ -871,11 +1248,32 @@ PsSetShaderWithIfaces11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT
 
 
 static void APIENTRY
-SetShaderWithIfacesNoStage(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT NumClassInstances,
-                           const UINT *pPointerData, const D3D11DDIARG_POINTERDATA *pIfaces)
+HsSetShaderWithIfaces11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT NumClassInstances,
+                        const UINT *pPointerData, const D3D11DDIARG_POINTERDATA *pIfaces)
 {
-   if (hShader.pDrvPrivate || NumClassInstances)
+   if (NumClassInstances)
       SUNXI_UNEXPECTED();
+   SetShaderStage(hDevice, MESA_SHADER_TESS_CTRL, hShader);
+}
+
+
+static void APIENTRY
+DsSetShaderWithIfaces11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT NumClassInstances,
+                        const UINT *pPointerData, const D3D11DDIARG_POINTERDATA *pIfaces)
+{
+   if (NumClassInstances)
+      SUNXI_UNEXPECTED();
+   SetShaderStage(hDevice, MESA_SHADER_TESS_EVAL, hShader);
+}
+
+
+static void APIENTRY
+CsSetShaderWithIfaces11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT NumClassInstances,
+                        const UINT *pPointerData, const D3D11DDIARG_POINTERDATA *pIfaces)
+{
+   if (NumClassInstances)
+      SUNXI_UNEXPECTED();
+   SetShaderStage(hDevice, MESA_SHADER_COMPUTE, hShader);
 }
 
 
@@ -889,7 +1287,8 @@ AssignDebugBinary11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader, UINT u
 
 /*
  * ----------------------------------------------------------------------
- * Unordered access views, compute, indirect draws: none at 10_x.
+ * Unordered access views, compute, indirect draws: feature level 11_0
+ * only (refused / ignored at 10_x).
  * ----------------------------------------------------------------------
  */
 
@@ -897,26 +1296,235 @@ static SIZE_T APIENTRY
 CalcPrivateUnorderedAccessViewSize11(D3D10DDI_HDEVICE hDevice,
                                      const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUAV)
 {
-   return sizeof(void *);
+   return sizeof(UnorderedAccessView);
 }
 
 
+static void
+SunxiRefuseUav(D3D10DDI_HDEVICE hDevice, UnorderedAccessView *v, const char *why)
+{
+   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateUnorderedAccessView refused: %s\n",
+                      GetCurrentProcessId(), why);
+   memset(v, 0, sizeof *v);
+   SetError(hDevice, E_INVALIDARG);
+}
+
+
+/*
+ * A UAV of a buffer: raw (32-bit words), structured (the resource's
+ * structure size) or typed (a shader image of the format); of a texture: a
+ * shader image of one mip level and a range of layers / depth slices.
+ */
 static void APIENTRY
 CreateUnorderedAccessView11(D3D10DDI_HDEVICE hDevice,
                             const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *pCreateUAV,
                             D3D11DDI_HUNORDEREDACCESSVIEW hUAV, D3D11DDI_HRTUNORDEREDACCESSVIEW hRTUAV)
 {
-   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateUnorderedAccessView refused at feature level 10_x\n",
-                      GetCurrentProcessId());
-   if (hUAV.pDrvPrivate)
-      memset(hUAV.pDrvPrivate, 0, sizeof(void *));
-   SetError(hDevice, E_INVALIDARG);
+   UnorderedAccessView *v = CastUnorderedAccessView(hUAV);
+   if (!CastDevice(hDevice)->level11) {
+      SunxiRefuseUav(hDevice, v, "feature level 10_x");
+      return;
+   }
+   memset(v, 0, sizeof *v);
+   Resource *res = CastResource(pCreateUAV->hDrvResource);
+   struct pipe_resource *resource = res ? res->resource : NULL;
+   if (!resource) {
+      SunxiRefuseUav(hDevice, v, "no resource");
+      return;
+   }
+   const enum pipe_format format = pCreateUAV->Format == DXGI_FORMAT_UNKNOWN ? PIPE_FORMAT_NONE :
+                                   FormatTranslate(pCreateUAV->Format, false);
+   v->owner_resource = res;
+
+   switch (pCreateUAV->ResourceDimension) {
+   case D3D10DDIRESOURCE_BUFFER:
+   case D3D11DDIRESOURCE_BUFFEREX: {
+      const D3D11DDIARG_BUFFER_UNORDEREDACCESSVIEW *b = &pCreateUAV->Buffer;
+      if (b->Flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND | D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) {
+         SunxiRefuseUav(hDevice, v, "append / counter buffer");
+         return;
+      }
+      unsigned stride;
+      if (b->Flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW)
+         stride = 4;
+      else if (format == PIPE_FORMAT_NONE)
+         stride = res->byte_stride;
+      else
+         stride = util_format_get_blocksize(format);
+      const uint64_t offset = (uint64_t)b->FirstElement * stride, size = (uint64_t)b->NumElements * stride;
+      if (!stride || !size || offset >= resource->width0) {
+         SunxiRefuseUav(hDevice, v, "empty buffer range");
+         return;
+      }
+      const unsigned range = (unsigned)MIN2(size, (uint64_t)resource->width0 - offset);
+      if (!(b->Flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW) && format != PIPE_FORMAT_NONE) {
+         v->image.format = format;
+         v->image.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         v->image.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         v->image.u.buf.offset = (unsigned)offset;
+         v->image.u.buf.size = range;
+         pipe_resource_reference(&v->image.resource, resource);
+      } else {
+         v->buffer.buffer_offset = (unsigned)offset;
+         v->buffer.buffer_size = range;
+         pipe_resource_reference(&v->buffer.buffer, resource);
+      }
+      return;
+   }
+   case D3D10DDIRESOURCE_TEXTURE1D:
+   case D3D10DDIRESOURCE_TEXTURE2D:
+   case D3D10DDIRESOURCE_TEXTURE3D: {
+      unsigned level, first, count;
+      if (pCreateUAV->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
+         level = pCreateUAV->Tex1D.MipSlice;
+         first = pCreateUAV->Tex1D.FirstArraySlice;
+         count = pCreateUAV->Tex1D.ArraySize;
+      } else if (pCreateUAV->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) {
+         level = pCreateUAV->Tex2D.MipSlice;
+         first = pCreateUAV->Tex2D.FirstArraySlice;
+         count = pCreateUAV->Tex2D.ArraySize;
+      } else {
+         level = pCreateUAV->Tex3D.MipSlice;
+         first = pCreateUAV->Tex3D.FirstW;
+         count = pCreateUAV->Tex3D.WSize;
+      }
+      const unsigned layers = resource->target == PIPE_TEXTURE_3D ?
+         u_minify(resource->depth0, MIN2(level, resource->last_level)) : resource->array_size;
+      if (format == PIPE_FORMAT_NONE || level > resource->last_level || first >= layers ||
+          resource->nr_samples > 1) {
+         SunxiRefuseUav(hDevice, v, "texture view out of range");
+         return;
+      }
+      if (count > layers - first)
+         count = layers - first;   /* also WSize -1: all slices */
+      struct pipe_screen *screen = CastDevice(hDevice)->pipe->screen;
+      if (!screen->is_format_supported(screen, format, resource->target, 0, 0, PIPE_BIND_SHADER_IMAGE)) {
+         SunxiRefuseUav(hDevice, v, "format not writable by shaders");
+         return;
+      }
+      v->image.format = format;
+      v->image.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+      v->image.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+      v->image.u.tex.level = level;
+      v->image.u.tex.first_layer = first;
+      v->image.u.tex.last_layer = first + count - 1;
+      pipe_resource_reference(&v->image.resource, resource);
+      return;
+   }
+   default:
+      SunxiRefuseUav(hDevice, v, "resource dimension");
+      return;
+   }
 }
 
 
 static void APIENTRY
 DestroyUnorderedAccessView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
 {
+   Device *pDevice = CastDevice(hDevice);
+   UnorderedAccessView *v = CastUnorderedAccessView(hUAV);
+   if (!pDevice->level11 || !v)
+      return;
+   bool cs = false, ps = false;
+   for (unsigned i = 0; i < SUNXI_MAX_UAVS; i++) {
+      if (pDevice->cs_uavs[i] == v) {
+         pDevice->cs_uavs[i] = NULL;
+         cs = true;
+      }
+      if (pDevice->ps_uavs[i] == v) {
+         pDevice->ps_uavs[i] = NULL;
+         ps = true;
+      }
+   }
+   if (cs)
+      BindStorage(pDevice, MESA_SHADER_COMPUTE);
+   if (ps)
+      BindStorage(pDevice, MESA_SHADER_FRAGMENT);
+   pipe_resource_reference(&v->image.resource, NULL);
+   pipe_resource_reference(&v->buffer.buffer, NULL);
+   memset(v, 0, sizeof *v);
+}
+
+
+/*
+ * ClearUnorderedAccessView{Uint,Float}: written by the CPU (the driver has
+ * no clear of buffers or storage images). A raw / structured view takes
+ * Values[0] as every 32-bit word; a typed view the value packed in its
+ * format (Uint: the integers of an integer format, the bits of a 32-bit
+ * float one; other formats are not cleared from integers).
+ */
+static void
+SunxiClearUav(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV, const void *values, bool uint)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   UnorderedAccessView *v = CastUnorderedAccessView(hUAV);
+   if (!pDevice->level11 || !v) {
+      SUNXI_UNEXPECTED();
+      return;
+   }
+   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+   if (v->buffer.buffer) {
+      struct pipe_transfer *transfer;
+      uint32_t *words = (uint32_t *)pipe_buffer_map_range(pipe, v->buffer.buffer, v->buffer.buffer_offset,
+                                                          v->buffer.buffer_size, PIPE_MAP_WRITE, &transfer);
+      if (!words)
+         return;
+      uint32_t word;
+      memcpy(&word, values, sizeof word);
+      for (unsigned i = 0; i < v->buffer.buffer_size / 4; i++)
+         words[i] = word;
+      pipe_buffer_unmap(pipe, transfer);
+      return;
+   }
+   if (!v->image.resource)
+      return;
+   const enum pipe_format format = v->image.format;
+   uint8_t packed[16] = {0};
+   if (uint && !util_format_is_pure_integer(format)) {
+      const struct util_format_description *desc = util_format_description(format);
+      if (!desc || desc->block.bits != 32u * desc->nr_channels || desc->channel[0].size != 32) {
+         static volatile LONG s_count;
+         if (InterlockedIncrement(&s_count) <= 4)
+            sunxi_trace_printf("SUNXI_UMD[pid=%lu]: ClearUnorderedAccessViewUint on %s not done\n",
+                               GetCurrentProcessId(), util_format_name(format));
+         return;
+      }
+      memcpy(packed, values, desc->block.bits / 8);
+   } else {
+      util_format_pack_rgba(format, packed, values, 1);
+   }
+   struct pipe_resource *res = v->image.resource;
+   if (res->target == PIPE_BUFFER) {
+      const unsigned size = util_format_get_blocksize(format);
+      struct pipe_transfer *transfer;
+      uint8_t *data = (uint8_t *)pipe_buffer_map_range(pipe, res, v->image.u.buf.offset, v->image.u.buf.size,
+                                                       PIPE_MAP_WRITE, &transfer);
+      if (!data || !size)
+         return;
+      for (unsigned i = 0; i + size <= v->image.u.buf.size; i += size)
+         memcpy(data + i, packed, size);
+      pipe_buffer_unmap(pipe, transfer);
+      return;
+   }
+   /* The view's format and the resource's have the same block size; the
+    * bits are written as they are. */
+   if (util_format_get_blocksize(res->format) != util_format_get_blocksize(format))
+      return;
+   const unsigned level = v->image.u.tex.level;
+   struct pipe_box box;
+   const unsigned layers = v->image.u.tex.last_layer - v->image.u.tex.first_layer + 1;
+   if (res->target == PIPE_TEXTURE_3D)
+      u_box_3d(0, 0, v->image.u.tex.first_layer, u_minify(res->width0, level), u_minify(res->height0, level),
+               layers, &box);
+   else if (res->target == PIPE_TEXTURE_1D || res->target == PIPE_TEXTURE_1D_ARRAY)
+      u_box_3d(0, v->image.u.tex.first_layer, 0, u_minify(res->width0, level), layers, 1, &box);
+   else
+      u_box_3d(0, 0, v->image.u.tex.first_layer, u_minify(res->width0, level), u_minify(res->height0, level),
+               layers, &box);
+   uint8_t data[16] = {0};
+   memcpy(data, packed, util_format_get_blocksize(format));
+   util_clear_texture_sw(pipe, res, level, &box, data);
 }
 
 
@@ -924,7 +1532,7 @@ static void APIENTRY
 ClearUnorderedAccessViewUint11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV,
                                const UINT Values[4])
 {
-   SUNXI_UNEXPECTED();
+   SunxiClearUav(hDevice, hUAV, Values, true);
 }
 
 
@@ -932,7 +1540,28 @@ static void APIENTRY
 ClearUnorderedAccessViewFloat11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV,
                                 const FLOAT Values[4])
 {
-   SUNXI_UNEXPECTED();
+   UnorderedAccessView *v = CastUnorderedAccessView(hUAV);
+   if (v && v->buffer.buffer) {
+      /* Raw / structured views take integer clears only (D3D11): a no-op. */
+      return;
+   }
+   SunxiClearUav(hDevice, hUAV, Values, false);
+}
+
+
+/* The UAVs of a stage: slots [start, start + count) from phUAVs. */
+static void
+SunxiSetUavs(Device *pDevice, UnorderedAccessView **slots, UINT StartSlot, UINT NumViews,
+             const D3D11DDI_HUNORDEREDACCESSVIEW *phUAVs)
+{
+   for (UINT i = 0; i < NumViews; i++) {
+      const UINT slot = StartSlot + i;
+      UnorderedAccessView *v = phUAVs ? CastUnorderedAccessView(phUAVs[i]) : NULL;
+      if (slot < SUNXI_MAX_UAVS)
+         slots[slot] = v;
+      else if (v)
+         SUNXI_UNEXPECTED();
+   }
 }
 
 
@@ -940,39 +1569,132 @@ static void APIENTRY
 CsSetUnorderedAccessViews11(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumViews,
                             const D3D11DDI_HUNORDEREDACCESSVIEW *phUAVs, const UINT *pInitialCounts)
 {
-   if (SunxiAnyHandle((const void *const *)phUAVs, NumViews))
-      SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   if (!pDevice->level11) {
+      if (SunxiAnyHandle((const void *const *)phUAVs, NumViews))
+         SUNXI_UNEXPECTED();
+      return;
+   }
+   /* No counters (refused at creation): pInitialCounts has nothing to set. */
+   SunxiSetUavs(pDevice, pDevice->cs_uavs, StartSlot, NumViews, phUAVs);
+   BindStorage(pDevice, MESA_SHADER_COMPUTE);
+}
+
+
+/*
+ * Dispatch: the bound compute shader over X x Y x Z groups of its own size.
+ * Its UAV writes are made visible to what comes after (memory barrier).
+ */
+static bool
+SunxiComputeReady(Device *pDevice)
+{
+   if (SunxiDeviceLost(pDevice)) {
+      SunxiReportDeviceLost(pDevice);
+      return false;
+   }
+   return pDevice->level11 && pDevice->bound_cs && pDevice->bound_cs->handle &&
+          pDevice->bound_cs->dxbc_nir && pDevice->pipe->launch_grid;
+}
+
+
+static void
+SunxiLaunch(Device *pDevice, UINT X, UINT Y, UINT Z, struct pipe_resource *indirect, unsigned offset)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   const struct nir_shader *nir = pDevice->bound_cs->dxbc_nir;
+   struct pipe_grid_info info;
+   memset(&info, 0, sizeof info);
+   info.work_dim = 3;
+   for (unsigned i = 0; i < 3; i++) {
+      info.block[i] = nir->info.workgroup_size[i];
+      info.last_block[i] = 0;
+   }
+   info.grid[0] = X;
+   info.grid[1] = Y;
+   info.grid[2] = Z;
+   info.indirect = indirect;
+   info.indirect_offset = offset;
+   pipe->launch_grid(pipe, &info);
+   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
 }
 
 
 static void APIENTRY
 Dispatch11(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
 {
-   SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   if (!pDevice->level11) {
+      SUNXI_UNEXPECTED();
+      return;
+   }
+   if (!X || !Y || !Z || !SunxiComputeReady(pDevice))
+      return;
+   SunxiLaunch(pDevice, X, Y, Z, NULL, 0);
 }
 
 
 static void APIENTRY
 DispatchIndirect11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer, UINT Offset)
 {
-   SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   if (!pDevice->level11) {
+      SUNXI_UNEXPECTED();
+      return;
+   }
+   struct pipe_resource *buffer = CastPipeResource(hBuffer);
+   if (!buffer || !SunxiComputeReady(pDevice) || (Offset & 3) || Offset > buffer->width0 ||
+       buffer->width0 - Offset < 12)
+      return;
+   SunxiLaunch(pDevice, 0, 0, 0, buffer, Offset);
+}
+
+
+/*
+ * The indirect draws: the arguments are read back (the GPU work that wrote
+ * them is waited for) and drawn as the direct draw. The argument layouts
+ * are D3D11_DRAW_INSTANCED_INDIRECT_ARGS and
+ * D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS.
+ */
+static bool
+SunxiReadArgs(Device *pDevice, D3D10DDI_HRESOURCE hBuffer, UINT Offset, uint32_t *args, unsigned count)
+{
+   struct pipe_resource *buffer = CastPipeResource(hBuffer);
+   if (!buffer || (Offset & 3) || Offset > buffer->width0 || buffer->width0 - Offset < count * 4)
+      return false;
+   pipe_buffer_read(pDevice->pipe, buffer, Offset, count * 4, args);
+   return true;
 }
 
 
 static void APIENTRY
 DrawInstancedIndirect11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer, UINT Offset)
 {
-   SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   uint32_t args[4];
+   if (!pDevice->level11) {
+      SUNXI_UNEXPECTED();
+      return;
+   }
+   if (SunxiReadArgs(pDevice, hBuffer, Offset, args, 4) && args[0] && args[1])
+      DrawInstanced(hDevice, args[0], args[1], args[2], args[3]);
 }
 
 
 static void APIENTRY
 DrawIndexedInstancedIndirect11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer, UINT Offset)
 {
-   SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   uint32_t args[5];
+   if (!pDevice->level11) {
+      SUNXI_UNEXPECTED();
+      return;
+   }
+   if (SunxiReadArgs(pDevice, hBuffer, Offset, args, 5) && args[0] && args[1])
+      DrawIndexedInstanced(hDevice, args[0], args[1], args[2], (INT)args[3], args[4]);
 }
 
 
+/* No UAV counters (append / consume views are refused). */
 static void APIENTRY
 CopyStructureCount11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDstBuffer, UINT DstOffset,
                      D3D11DDI_HUNORDEREDACCESSVIEW hSrcView)
@@ -1109,14 +1831,14 @@ FillD3D11_0DeviceFuncs(D3D11DDI_DEVICEFUNCS *p, bool build2)
    p->pfnDrawIndexedInstancedIndirect = DrawIndexedInstancedIndirect11;
    p->pfnDrawInstancedIndirect = DrawInstancedIndirect11;
    p->pfnCommandListExecute = NULL;                     /* D3D11DDICAPS_COMMANDLISTS only */
-   p->pfnHsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnHsSetShader = SetShaderNoStage;
-   p->pfnHsSetSamplers = SetSamplersNoStage;
-   p->pfnHsSetConstantBuffers = SetConstantBuffersNoStage;
-   p->pfnDsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnDsSetShader = SetShaderNoStage;
-   p->pfnDsSetSamplers = SetSamplersNoStage;
-   p->pfnDsSetConstantBuffers = SetConstantBuffersNoStage;
+   p->pfnHsSetShaderResources = HsSetShaderResources11;
+   p->pfnHsSetShader = HsSetShader11;
+   p->pfnHsSetSamplers = HsSetSamplers11;
+   p->pfnHsSetConstantBuffers = HsSetConstantBuffers11;
+   p->pfnDsSetShaderResources = DsSetShaderResources11;
+   p->pfnDsSetShader = DsSetShader11;
+   p->pfnDsSetSamplers = DsSetSamplers11;
+   p->pfnDsSetConstantBuffers = DsSetConstantBuffers11;
    p->pfnCreateHullShader = CreateHullShader11;
    p->pfnCreateDomainShader = CreateDomainShader11;
    p->pfnCheckDeferredContextHandleSizes = NULL;        /* D3D11DDICAPS_COMMANDLISTS* only */
@@ -1131,14 +1853,14 @@ FillD3D11_0DeviceFuncs(D3D11DDI_DEVICEFUNCS *p, bool build2)
    p->pfnPsSetShaderWithIfaces = PsSetShaderWithIfaces11;
    p->pfnVsSetShaderWithIfaces = VsSetShaderWithIfaces11;
    p->pfnGsSetShaderWithIfaces = GsSetShaderWithIfaces11;
-   p->pfnHsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
-   p->pfnDsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
-   p->pfnCsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
+   p->pfnHsSetShaderWithIfaces = HsSetShaderWithIfaces11;
+   p->pfnDsSetShaderWithIfaces = DsSetShaderWithIfaces11;
+   p->pfnCsSetShaderWithIfaces = CsSetShaderWithIfaces11;
    p->pfnCreateComputeShader = CreateComputeShader11;
-   p->pfnCsSetShader = SetShaderNoStage;
-   p->pfnCsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnCsSetSamplers = SetSamplersNoStage;
-   p->pfnCsSetConstantBuffers = SetConstantBuffersNoStage;
+   p->pfnCsSetShader = CsSetShader11;
+   p->pfnCsSetShaderResources = CsSetShaderResources11;
+   p->pfnCsSetSamplers = CsSetSamplers11;
+   p->pfnCsSetConstantBuffers = CsSetConstantBuffers11;
    p->pfnCalcPrivateUnorderedAccessViewSize = CalcPrivateUnorderedAccessViewSize11;
    p->pfnCreateUnorderedAccessView = CreateUnorderedAccessView11;
    p->pfnDestroyUnorderedAccessView = DestroyUnorderedAccessView11;
@@ -1276,14 +1998,14 @@ FillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p)
    p->pfnDrawIndexedInstancedIndirect = DrawIndexedInstancedIndirect11;
    p->pfnDrawInstancedIndirect = DrawInstancedIndirect11;
    p->pfnCommandListExecute = NULL;                     /* D3D11DDICAPS_COMMANDLISTS only */
-   p->pfnHsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnHsSetShader = SetShaderNoStage;
-   p->pfnHsSetSamplers = SetSamplersNoStage;
-   p->pfnHsSetConstantBuffers = SetConstantBuffersNoStage11_1;
-   p->pfnDsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnDsSetShader = SetShaderNoStage;
-   p->pfnDsSetSamplers = SetSamplersNoStage;
-   p->pfnDsSetConstantBuffers = SetConstantBuffersNoStage11_1;
+   p->pfnHsSetShaderResources = HsSetShaderResources11;
+   p->pfnHsSetShader = HsSetShader11;
+   p->pfnHsSetSamplers = HsSetSamplers11;
+   p->pfnHsSetConstantBuffers = HsSetConstantBuffers11_1;
+   p->pfnDsSetShaderResources = DsSetShaderResources11;
+   p->pfnDsSetShader = DsSetShader11;
+   p->pfnDsSetSamplers = DsSetSamplers11;
+   p->pfnDsSetConstantBuffers = DsSetConstantBuffers11_1;
    p->pfnCreateHullShader = CreateHullShader11_1;
    p->pfnCreateDomainShader = CreateDomainShader11_1;
    p->pfnCheckDeferredContextHandleSizes = NULL;        /* D3D11DDICAPS_COMMANDLISTS* only */
@@ -1298,14 +2020,14 @@ FillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p)
    p->pfnPsSetShaderWithIfaces = PsSetShaderWithIfaces11;
    p->pfnVsSetShaderWithIfaces = VsSetShaderWithIfaces11;
    p->pfnGsSetShaderWithIfaces = GsSetShaderWithIfaces11;
-   p->pfnHsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
-   p->pfnDsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
-   p->pfnCsSetShaderWithIfaces = SetShaderWithIfacesNoStage;
+   p->pfnHsSetShaderWithIfaces = HsSetShaderWithIfaces11;
+   p->pfnDsSetShaderWithIfaces = DsSetShaderWithIfaces11;
+   p->pfnCsSetShaderWithIfaces = CsSetShaderWithIfaces11;
    p->pfnCreateComputeShader = CreateComputeShader11;
-   p->pfnCsSetShader = SetShaderNoStage;
-   p->pfnCsSetShaderResources = SetShaderResourcesNoStage;
-   p->pfnCsSetSamplers = SetSamplersNoStage;
-   p->pfnCsSetConstantBuffers = SetConstantBuffersNoStage11_1;
+   p->pfnCsSetShader = CsSetShader11;
+   p->pfnCsSetShaderResources = CsSetShaderResources11;
+   p->pfnCsSetSamplers = CsSetSamplers11;
+   p->pfnCsSetConstantBuffers = CsSetConstantBuffers11_1;
    p->pfnCalcPrivateUnorderedAccessViewSize = CalcPrivateUnorderedAccessViewSize11;
    p->pfnCreateUnorderedAccessView = CreateUnorderedAccessView11;
    p->pfnDestroyUnorderedAccessView = DestroyUnorderedAccessView11;
@@ -1361,6 +2083,7 @@ D3D11_1RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T Pa
 void
 D3D11FillDeviceFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData)
 {
+   SunxiInitLevel11(CastDevice(pCreateData->hDrvDevice), pCreateData);
    if (pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION) {
       FillD3D11_1DeviceFuncs(pCreateData->p11_1DeviceFuncs);
       if (pCreateData->ppfnRetrieveSubObject)

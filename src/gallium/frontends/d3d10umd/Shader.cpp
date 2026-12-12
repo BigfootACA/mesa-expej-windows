@@ -39,6 +39,7 @@
 #include "Query.h"
 
 #include "Debug.h"
+#include "DxbcNir.h"
 #include "Format.h"
 
 #include "tgsi/tgsi_ureg.h"
@@ -51,6 +52,11 @@
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
 #include <stdlib.h>
+#include <vector>
+
+
+static void DestroyShaderSm5(Device *pDevice, Shader *pShader);
+static bool SunxiNeedsSm5(const Device *pDevice, const UINT *pCode);
 
 
 /*
@@ -85,14 +91,84 @@ LowerVertexIdZeroBase(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 
+/*
+ * The shader state from the NIR of the DXBC -> SPIR-V path (see
+ * ShaderTranslateDxbc): a copy for the driver, which owns it.
+ */
+static void *
+CreateShaderStateDxbc(Device *pDevice,
+                      mesa_shader_stage processor,
+                      const struct pipe_shader_state *state,
+                      bool dual_source,
+                      const nir_shader *dxbc_nir)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_shader_state create = *state;
+   nir_shader *nir = nir_shader_clone(NULL, dxbc_nir);
+
+   if (!nir)
+      return NULL;
+   /* As in the TGSI path: o1 is the second input of the blend of render
+    * target 0 with a dual-source blend state. */
+   if (dual_source && processor == MESA_SHADER_FRAGMENT) {
+      nir_foreach_shader_out_variable(var, nir) {
+         if (var->data.location == FRAG_RESULT_DATA1) {
+            var->data.location = FRAG_RESULT_DATA0;
+            var->data.index = 1;
+         }
+      }
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
+   create.type = PIPE_SHADER_IR_NIR;
+   create.ir.nir = nir;
+   create.tokens = NULL;
+
+   switch (processor) {
+   case MESA_SHADER_FRAGMENT:
+      return pipe->create_fs_state(pipe, &create);
+   case MESA_SHADER_VERTEX:
+      return pipe->create_vs_state(pipe, &create);
+   case MESA_SHADER_GEOMETRY:
+      return pipe->create_gs_state(pipe, &create);
+   case MESA_SHADER_TESS_CTRL:
+      return pipe->create_tcs_state ? pipe->create_tcs_state(pipe, &create) : (ralloc_free(nir), nullptr);
+   case MESA_SHADER_TESS_EVAL:
+      return pipe->create_tes_state ? pipe->create_tes_state(pipe, &create) : (ralloc_free(nir), nullptr);
+   case MESA_SHADER_COMPUTE: {
+      if (!pipe->create_compute_state) {
+         ralloc_free(nir);
+         return NULL;
+      }
+      struct pipe_compute_state cs;
+      memset(&cs, 0, sizeof cs);
+      cs.ir_type = PIPE_SHADER_IR_NIR;
+      cs.prog = nir;
+      return pipe->create_compute_state(pipe, &cs);
+   }
+   default:
+      assert(0);
+      ralloc_free(nir);
+      return NULL;
+   }
+}
+
+
 void *
 CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
                   const struct pipe_shader_state *state,
-                  bool dual_source)
+                  bool dual_source,
+                  const struct nir_shader *dxbc_nir)
 {
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_shader_state create = *state;
+
+   /* The DXBC -> SPIR-V path; at feature level 11_0 also a shader that has
+    * no TGSI (shader model 5 code, see SunxiNeedsSm5). */
+   if (dxbc_nir &&
+       !(pipe->screen->shader_caps[processor].supported_irs &
+         (1 << PIPE_SHADER_IR_TGSI)))
+      return CreateShaderStateDxbc(pDevice, processor, state, dual_source, dxbc_nir);
 
    if (!(pipe->screen->shader_caps[processor].supported_irs &
          (1 << PIPE_SHADER_IR_TGSI))) {
@@ -472,6 +548,9 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
    }
 
    BindShaderResources(pDevice, shader_type);
+   /* Raw and structured buffer views are shader buffers. */
+   if (pDevice->level11)
+      BindStorage(pDevice, shader_type);
 }
 
 
@@ -559,6 +638,9 @@ SetStageShader(Device *pDevice, mesa_shader_stage shader_type, Shader *pShader)
       BindShaderResources(pDevice, shader_type);
       BindSamplers(pDevice, shader_type);
    }
+   /* Feature level 11_0: the shader images and buffers of the new shader. */
+   if (pDevice->level11)
+      BindStorage(pDevice, shader_type);
 }
 
 
@@ -610,6 +692,13 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++)
          if (pDevice->stage_shader[stage] == pShader)
             pDevice->stage_shader[stage] = NULL;
+      /* Feature level 11_0 stages: hull, domain and compute shaders. */
+      if (pDevice->level11 && (pShader->type == MESA_SHADER_TESS_CTRL ||
+                               pShader->type == MESA_SHADER_TESS_EVAL ||
+                               pShader->type == MESA_SHADER_COMPUTE)) {
+         DestroyShaderSm5(pDevice, pShader);
+         return;
+      }
    }
 
    if (pShader->type == MESA_SHADER_FRAGMENT) {
@@ -644,6 +733,9 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
    if (pShader->state.tokens) {
       ureg_free_tokens(pShader->state.tokens);
    }
+   /* Set (or zeroed) by every creation. */
+   ralloc_free(pShader->dxbc_nir);
+   pShader->dxbc_nir = NULL;
    if (pShader->type == MESA_SHADER_FRAGMENT) {
       Device *pDevice = CastDevice(hDevice);
       if (pDevice->sunxi_ps == pShader)
@@ -867,6 +959,422 @@ DestroySampler(D3D10DDI_HDEVICE hDevice,     // IN
 /*
  * ----------------------------------------------------------------------
  *
+ * ShaderTranslateDxbc --
+ *
+ *    SUNXI_DXBC=spirv (DxbcNir.h): the NIR of a vertex, geometry or pixel
+ *    shader made from its DXBC through dxbc-spirv and spirv_to_nir instead
+ *    of ShaderTGSI.c and tgsi_to_nir, for a screen that takes NIR. The
+ *    shader keeps its TGSI either way (output mapping, texture units, the
+ *    shader without code); pShader->dxbc_nir is what CreateShaderState
+ *    then hands the driver. A shader the path does not take stays on the
+ *    TGSI path, with one trace line. so: the stream output with D3D output
+ *    registers, NULL if none.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+static void
+ShaderTranslateDxbc(Device *pDevice,
+                    Shader *pShader,
+                    mesa_shader_stage stage,
+                    const UINT *pCode,
+                    const ShaderSignatures *pSigs,
+                    const struct pipe_stream_output_info *so)
+{
+   struct pipe_screen *screen = pDevice->pipe->screen;
+
+   pShader->dxbc_nir = NULL;
+   memset(&pShader->bindings, 0, sizeof pShader->bindings);
+   memset(pShader->tes_variants, 0, sizeof pShader->tes_variants);
+
+   /* Without TGSI (feature level 11_0: hull, domain, compute shaders, and
+    * shader model 5 code the TGSI path cannot take) this is the only path. */
+   const bool no_tgsi = !pShader->state.tokens;
+   if (!pCode || !dxbc_nir_enabled() ||
+       (screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI)))
+      return;
+   if (no_tgsi ? !pDevice->level11 || stage == MESA_SHADER_GEOMETRY
+               : tgsi_get_processor_type(pShader->state.tokens) != (unsigned)stage)
+      return;
+
+   std::vector<dxbc_nir_signature_entry> inputs, outputs, patches;
+   struct dxbc_nir_input in = {};
+   in.code = pCode;
+   if (pSigs && pSigs->stride) {
+      const struct {
+         const void *entries;
+         UINT count;
+         std::vector<dxbc_nir_signature_entry> *out;
+      } lists[3] = {
+         { pSigs->inputs, pSigs->num_inputs, &inputs },
+         { pSigs->outputs, pSigs->num_outputs, &outputs },
+         { pSigs->patches, pSigs->num_patches, &patches },
+      };
+      for (const auto &list : lists) {
+         const unsigned char *entry = (const unsigned char *)list.entries;
+         for (UINT i = 0; entry && i < list.count; i++, entry += pSigs->stride) {
+            /* D3D10DDIARG_SIGNATURE_ENTRY, or the start of a D3D11.1 one */
+            const D3D10DDIARG_SIGNATURE_ENTRY *e = (const D3D10DDIARG_SIGNATURE_ENTRY *)entry;
+            dxbc_nir_signature_entry d;
+            d.system_value = (uint32_t)e->SystemValue;
+            d.reg = e->Register;
+            d.mask = e->Mask;
+            list.out->push_back(d);
+         }
+      }
+      in.have_signatures = true;
+      in.inputs = inputs.data();
+      in.num_inputs = (unsigned)inputs.size();
+      in.outputs = outputs.data();
+      in.num_outputs = (unsigned)outputs.size();
+      in.patch_constants = patches.data();
+      in.num_patch_constants = (unsigned)patches.size();
+   }
+   in.tex_slot_count = pShader->tex_slots.count;
+   in.tex_slot_view = pShader->tex_slots.view;
+   in.tex_slot_sampler = pShader->tex_slots.sampler;
+   in.stream_output = so;
+   in.options = screen->nir_options[stage];
+   if (pDevice->level11) {
+      /* Unordered access views and raw / structured buffers. Without TGSI
+       * the translation also pairs textures with samplers. */
+      in.max_images = MIN2(screen->shader_caps[stage].max_shader_images, (unsigned)SUNXI_MAX_UAVS);
+      in.max_ssbos = screen->shader_caps[stage].max_shader_buffers;
+      in.max_threads_per_group = screen->compute_caps.max_threads_per_block;
+      in.bindings = &pShader->bindings;
+   }
+
+   char why[160];
+   pShader->dxbc_nir = dxbc_nir_translate(&in, why, sizeof why);
+   if (!pShader->dxbc_nir) {
+      memset(&pShader->bindings, 0, sizeof pShader->bindings);
+      sunxi_trace_printf("SUNXI_UMD: %s shader %s, DXBC -> SPIR-V failed: %s\n",
+                         _mesa_shader_stage_to_abbrev(stage),
+                         no_tgsi ? "refused" : "on the TGSI path", why);
+   } else {
+      if (no_tgsi) {
+         /* The texture units the translation picked (Shader_tex_slots). */
+         struct Shader_tex_slots *t = &pShader->tex_slots;
+         memset(t, 0, sizeof *t);
+         t->count = MIN2(pShader->bindings.tex_count, (unsigned)SHADER_MAX_TEX_SLOTS);
+         memcpy(t->view, pShader->bindings.tex_view, t->count);
+         memcpy(t->sampler, pShader->bindings.tex_sampler, t->count);
+      }
+      /* Once per process and stage: which path the shaders of this process take. */
+      static volatile LONG s_said[MESA_SHADER_STAGES];
+      if (stage < MESA_SHADER_STAGES && InterlockedIncrement(&s_said[stage]) == 1)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: %s shaders from DXBC via SPIR-V (SUNXI_DXBC=spirv)\n",
+                            GetCurrentProcessId(), _mesa_shader_stage_to_abbrev(stage));
+   }
+}
+
+
+/*
+ * Feature level 11_0: shader model 5 code that uses what ShaderTGSI.c does
+ * not know (an opcode after those of shader model 4.1: UAVs, raw and
+ * structured buffers, shared memory, the new arithmetic). Such code goes to
+ * the DXBC -> SPIR-V path only; ShaderParse.c is never shown it.
+ */
+static bool
+SunxiNeedsSm5(const Device *pDevice, const UINT *pCode)
+{
+   if (!pDevice->level11 || !pCode || !dxbc_nir_enabled() ||
+       DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION(pCode[0]) < 5)
+      return false;
+   const UINT length = pCode[1];
+   for (UINT i = 2; i < length;) {
+      const UINT token = pCode[i];
+      const UINT opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      UINT size = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (opcode == D3D10_SB_OPCODE_CUSTOMDATA)
+         size = i + 1 < length ? pCode[i + 1] : 0;
+      if (opcode > D3D10_1_SB_OPCODE_SAMPLE_INFO)
+         return true;
+      if (!size)
+         return true;   /* malformed: not for the TGSI parser */
+      i += size;
+   }
+   return false;
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * Feature level 11_0: hull, domain and compute shaders --
+ *
+ *    The DXBC -> SPIR-V path only. A hull shader is the driver's TCS; a
+ *    domain shader gets a driver TES per hull shader tessellator state it
+ *    is bound with (SunxiTesVariant); a compute shader is the driver's
+ *    compute state. A shader the path does not take is refused
+ *    (E_INVALIDARG), one the driver does not make E_OUTOFMEMORY.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+void
+CreateShaderSm5(D3D10DDI_HDEVICE hDevice,
+                const UINT *pCode,
+                D3D10DDI_HSHADER hShader,
+                mesa_shader_stage stage,
+                const ShaderSignatures *pSigs)
+{
+   Device *pDevice = CastDevice(hDevice);
+   Shader *pShader = CastShader(hShader);
+
+   /* The runtime does not zero the private memory. */
+   memset(pShader, 0, sizeof *pShader);
+   pShader->type = stage;
+   pShader->output_resolved = true;
+   if (!pDevice->level11 || !pCode) {
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+   ShaderTranslateDxbc(pDevice, pShader, stage, pCode, pSigs, NULL);
+   if (!pShader->dxbc_nir) {
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
+   if (stage == MESA_SHADER_TESS_EVAL)
+      return;   /* driver states per hull shader, SunxiTesVariant */
+   pShader->handle = CreateShaderState(pDevice, stage, &pShader->state, false, pShader->dxbc_nir);
+   if (!pShader->handle) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: the driver refused a %s shader\n",
+                         GetCurrentProcessId(), _mesa_shader_stage_to_abbrev(stage));
+      ralloc_free(pShader->dxbc_nir);
+      pShader->dxbc_nir = NULL;
+      SetError(hDevice, E_OUTOFMEMORY);
+   }
+}
+
+
+/* The tessellator state a domain shader variant is made for. */
+static uint32_t
+SunxiTessKey(const nir_shader *hs)
+{
+   const struct shader_info *i = &hs->info;
+   return 1u | ((uint32_t)i->tess._primitive_mode << 1) | ((uint32_t)i->tess.spacing << 4) |
+          ((uint32_t)i->tess.ccw << 7) | ((uint32_t)i->tess.point_mode << 8) |
+          ((uint32_t)i->tess.tcs_vertices_out << 9);
+}
+
+
+/* The driver TES of domain shader ds for hull shader hs, made on first use. */
+static void *
+SunxiTesVariant(Device *pDevice, Shader *ds, const Shader *hs)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   if (!ds->dxbc_nir || !hs->dxbc_nir || !pipe->create_tes_state)
+      return NULL;
+   const uint32_t key = SunxiTessKey(hs->dxbc_nir);
+   unsigned slot = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(ds->tes_variants); i++) {
+      if (ds->tes_variants[i].key == key)
+         return ds->tes_variants[i].handle;
+      if (!ds->tes_variants[i].key && ds->tes_variants[slot].key)
+         slot = i;
+   }
+   /* All taken: the first one goes. */
+   if (ds->tes_variants[slot].key) {
+      if (pDevice->bound_tes == ds->tes_variants[slot].handle) {
+         pipe->bind_tes_state(pipe, NULL);
+         pDevice->bound_tes = NULL;
+      }
+      if (ds->tes_variants[slot].handle)
+         pipe->delete_tes_state(pipe, ds->tes_variants[slot].handle);
+      ds->tes_variants[slot].key = 0;
+      ds->tes_variants[slot].handle = NULL;
+   }
+   nir_shader *nir = nir_shader_clone(NULL, ds->dxbc_nir);
+   if (!nir)
+      return NULL;
+   dxbc_nir_merge_tess_info(nir, hs->dxbc_nir);
+   struct pipe_shader_state state;
+   memset(&state, 0, sizeof state);
+   state.type = PIPE_SHADER_IR_NIR;
+   state.ir.nir = nir;
+   void *handle = pipe->create_tes_state(pipe, &state);
+   if (handle) {
+      ds->tes_variants[slot].key = key;
+      ds->tes_variants[slot].handle = handle;
+   }
+   return handle;
+}
+
+
+/* Bind the driver TCS and TES of the bound hull and domain shaders: both or
+ * neither (a draw of patches without them fails in the driver). */
+static void
+SunxiUpdateTess(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *hs = pDevice->bound_hs, *ds = pDevice->bound_ds;
+   void *tcs = NULL, *tes = NULL;
+   if (hs && ds && hs->handle) {
+      tes = SunxiTesVariant(pDevice, ds, hs);
+      if (tes)
+         tcs = hs->handle;
+   }
+   if (pipe->bind_tcs_state)
+      pipe->bind_tcs_state(pipe, tcs);
+   if (pipe->bind_tes_state)
+      pipe->bind_tes_state(pipe, tes);
+   pDevice->bound_tes = tes;
+}
+
+
+void
+SetShaderSm5(D3D10DDI_HDEVICE hDevice, mesa_shader_stage stage, D3D10DDI_HSHADER hShader)
+{
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   Shader *pShader = CastShader(hShader);
+
+   if (!pDevice->level11)
+      return;
+   /* A shader whose creation failed binds nothing. */
+   if (pShader && !pShader->dxbc_nir)
+      pShader = NULL;
+   switch (stage) {
+   case MESA_SHADER_TESS_CTRL:
+      pDevice->bound_hs = pShader;
+      SunxiUpdateTess(pDevice);
+      break;
+   case MESA_SHADER_TESS_EVAL:
+      pDevice->bound_ds = pShader;
+      SunxiUpdateTess(pDevice);
+      break;
+   case MESA_SHADER_COMPUTE:
+      pDevice->bound_cs = pShader;
+      if (pipe->bind_compute_state)
+         pipe->bind_compute_state(pipe, pShader ? pShader->handle : NULL);
+      break;
+   default:
+      return;
+   }
+   SetStageShader(pDevice, stage, pShader);
+}
+
+
+static void
+DestroyShaderSm5(Device *pDevice, Shader *pShader)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+
+   switch (pShader->type) {
+   case MESA_SHADER_TESS_CTRL:
+      if (pDevice->bound_hs == pShader) {
+         pDevice->bound_hs = NULL;
+         SunxiUpdateTess(pDevice);
+      }
+      if (pShader->handle)
+         pipe->delete_tcs_state(pipe, pShader->handle);
+      break;
+   case MESA_SHADER_TESS_EVAL:
+      if (pDevice->bound_ds == pShader)
+         pDevice->bound_ds = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(pShader->tes_variants); i++) {
+         void *handle = pShader->tes_variants[i].handle;
+         if (!handle)
+            continue;
+         if (pDevice->bound_tes == handle) {
+            pipe->bind_tes_state(pipe, NULL);
+            pipe->bind_tcs_state(pipe, NULL);
+            pDevice->bound_tes = NULL;
+         }
+         pipe->delete_tes_state(pipe, handle);
+      }
+      break;
+   case MESA_SHADER_COMPUTE:
+      if (pDevice->bound_cs == pShader) {
+         pDevice->bound_cs = NULL;
+         pipe->bind_compute_state(pipe, NULL);
+      }
+      if (pShader->handle)
+         pipe->delete_compute_state(pipe, pShader->handle);
+      break;
+   default:
+      break;
+   }
+   pShader->handle = NULL;
+   memset(pShader->tes_variants, 0, sizeof pShader->tes_variants);
+   ralloc_free(pShader->dxbc_nir);
+   pShader->dxbc_nir = NULL;
+}
+
+
+/*
+ * The shader images and shader buffers of a stage (feature level 11_0),
+ * as the bound shader reads them (Shader::bindings): image n is UAV u# n;
+ * buffer k the raw / structured u# or t# of the shader's table. UAVs exist
+ * in the pixel and compute stages; raw and structured shader resource views
+ * in every stage that has shader buffers.
+ */
+void
+BindStorage(Device *pDevice, mesa_shader_stage stage)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   const struct pipe_shader_caps *caps = &pipe->screen->shader_caps[stage];
+   const Shader *shader = pDevice->stage_shader[stage];
+   UnorderedAccessView *const *uavs = stage == MESA_SHADER_COMPUTE ? pDevice->cs_uavs :
+                                      stage == MESA_SHADER_FRAGMENT ? pDevice->ps_uavs : NULL;
+
+   const unsigned num_images = MIN2(caps->max_shader_images, (unsigned)SUNXI_MAX_UAVS);
+   if (num_images && pipe->set_shader_images) {
+      struct pipe_image_view images[SUNXI_MAX_UAVS];
+      memset(images, 0, sizeof images);
+      for (unsigned u = 0; u < num_images; u++) {
+         if (shader && uavs && (shader->bindings.images & (1u << u)) && uavs[u] &&
+             uavs[u]->image.resource)
+            images[u] = uavs[u]->image;
+      }
+      pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
+   }
+
+   const unsigned num_buffers = MIN2(caps->max_shader_buffers, (unsigned)DXBC_NIR_MAX_SSBOS);
+   if (num_buffers && pipe->set_shader_buffers) {
+      struct pipe_shader_buffer buffers[DXBC_NIR_MAX_SSBOS];
+      memset(buffers, 0, sizeof buffers);
+      unsigned writable = 0;
+      for (unsigned k = 0; shader && k < shader->bindings.num_ssbos && k < num_buffers; k++) {
+         const unsigned reg = shader->bindings.ssbo_reg[k];
+         if (shader->bindings.ssbo_srv[k]) {
+            const ShaderResourceView *srv = reg < PIPE_MAX_SHADER_SAMPLER_VIEWS ?
+               pDevice->srv_bound[stage][reg] : NULL;
+            if (srv && srv->shader_buffer && srv->owner_resource && srv->owner_resource->resource) {
+               buffers[k].buffer = srv->owner_resource->resource;
+               buffers[k].buffer_offset = srv->buffer_offset;
+               buffers[k].buffer_size = srv->buffer_size;
+            }
+         } else if (uavs && reg < SUNXI_MAX_UAVS && uavs[reg] && uavs[reg]->buffer.buffer) {
+            buffers[k] = uavs[reg]->buffer;
+            writable |= 1u << k;
+         }
+      }
+      pipe->set_shader_buffers(pipe, stage, 0, num_buffers, buffers, writable);
+   }
+}
+
+
+void
+SetShaderResourcesStage(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevice, UINT Offset,
+                        UINT NumViews, const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)
+{
+   SetShaderResources(stage, hDevice, Offset, NumViews, phShaderResourceViews);
+}
+
+
+void
+SetSamplersStage(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevice, UINT Offset,
+                 UINT NumSamplers, const D3D10DDI_HSAMPLER *phSamplers)
+{
+   SetSamplers(stage, hDevice, Offset, NumSamplers, phSamplers);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
  * CreateVertexShader --
  *
  *    The CreateVertexShader function creates a vertex shader.
@@ -883,6 +1391,17 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
 {
    LOG_ENTRYPOINT();
 
+   const ShaderSignatures sigs = ShaderSignaturesD3D10(pSignatures);
+   CreateVertexShaderSig(hDevice, pCode, hShader, &sigs);
+}
+
+
+void
+CreateVertexShaderSig(D3D10DDI_HDEVICE hDevice,
+                      const UINT *pCode,
+                      D3D10DDI_HSHADER hShader,
+                      const ShaderSignatures *pSigs)
+{
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
 
@@ -894,9 +1413,13 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
       memcpy(pShader->sunxi_code, pCode, pCode[1] * sizeof(unsigned));
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping, &pShader->tex_slots);
+   memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+   if (!SunxiNeedsSm5(CastDevice(hDevice), pCode))
+      pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping, &pShader->tex_slots);
+   ShaderTranslateDxbc(CastDevice(hDevice), pShader, MESA_SHADER_VERTEX, pCode, pSigs, NULL);
 
-   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_VERTEX, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_VERTEX, &pShader->state,
+                                       false, pShader->dxbc_nir);
    if (!pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
 }
@@ -1025,6 +1548,17 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
 {
    LOG_ENTRYPOINT();
 
+   const ShaderSignatures sigs = ShaderSignaturesD3D10(pSignatures);
+   CreateGeometryShaderSig(hDevice, pShaderCode, hShader, &sigs);
+}
+
+
+void
+CreateGeometryShaderSig(D3D10DDI_HDEVICE hDevice,
+                        const UINT *pShaderCode,
+                        D3D10DDI_HSHADER hShader,
+                        const ShaderSignatures *pSigs)
+{
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
 
@@ -1032,9 +1566,23 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
+   /* Feature level 11_0: shader model 5 geometry shader code the TGSI path
+    * cannot parse is refused (a geometry shader without TGSI means one
+    * without code here, see GsSetShader). */
+   if (SunxiNeedsSm5(CastDevice(hDevice), pShaderCode)) {
+      memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+      memset(&pShader->bindings, 0, sizeof pShader->bindings);
+      pShader->dxbc_nir = NULL;
+      pShader->handle = NULL;
+      sunxi_trace_printf("SUNXI_UMD: gs shader with shader model 5 instructions refused\n");
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping, &pShader->tex_slots);
+   ShaderTranslateDxbc(CastDevice(hDevice), pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSigs, NULL);
 
-   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state,
+                                       false, pShader->dxbc_nir);
    if (!pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
 }
@@ -1184,6 +1732,7 @@ CalcPrivateGeometryShaderWithStreamOutput(
  * for the D3D10 entry point (one stride for a single buffer, packed strides
  * otherwise, as before); the D3D11 entry point passes the stride of each
  * buffer (D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT::BufferStridesInBytes).
+ * pSigs: the stage signatures, for the DXBC -> SPIR-V path.
  */
 static void
 CreateGeometryShaderWithStreamOutputCommon(
@@ -1194,18 +1743,29 @@ CreateGeometryShaderWithStreamOutputCommon(
    UINT StreamOutputStrideInBytes,
    const UINT *pBufferStrides,
    UINT NumStrides,
-   D3D10DDI_HSHADER hShader)
+   D3D10DDI_HSHADER hShader,
+   const ShaderSignatures *pSigs)
 {
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
    int total_components[PIPE_MAX_SO_BUFFERS] = {0};
    unsigned num_holes = 0;
    bool all_slot_zero = true;
+   unsigned d3d_register[PIPE_MAX_SO_OUTPUTS] = {0};   /* o# of each output, for the DXBC path */
 
    pShader->type = MESA_SHADER_GEOMETRY;
 
    memset(&pShader->state, 0, sizeof pShader->state);
    memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+   /* Feature level 11_0: code the TGSI parser cannot take, refused. */
+   if (SunxiNeedsSm5(CastDevice(hDevice), pShaderCode)) {
+      memset(&pShader->bindings, 0, sizeof pShader->bindings);
+      pShader->dxbc_nir = NULL;
+      pShader->handle = NULL;
+      sunxi_trace_printf("SUNXI_UMD: stream output shader with shader model 5 instructions refused\n");
+      SetError(hDevice, E_INVALIDARG);
+      return;
+   }
    if (pShaderCode) {
       pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                     pShader->output_mapping,
@@ -1258,6 +1818,8 @@ CreateGeometryShaderWithStreamOutputCommon(
             pOutputStreamDecl->OutputSlot;
          pShader->state.stream_output.output[idx].register_index =
             ShaderFindOutputMapping(pShader, pOutputStreamDecl->RegisterIndex);
+         if (idx < PIPE_MAX_SO_OUTPUTS)
+            d3d_register[idx] = pOutputStreamDecl->RegisterIndex;
          pShader->state.stream_output.output[idx].dst_offset =
             total_components[pOutputStreamDecl->OutputSlot];
          if (pOutputStreamDecl->OutputSlot != 0)
@@ -1278,7 +1840,16 @@ CreateGeometryShaderWithStreamOutputCommon(
       }
    }
 
-   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
+   {
+      struct pipe_stream_output_info so = pShader->state.stream_output;
+      for (unsigned i = 0; i < so.num_outputs && i < PIPE_MAX_SO_OUTPUTS; ++i)
+         so.output[i].register_index = d3d_register[i];
+      ShaderTranslateDxbc(CastDevice(hDevice), pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSigs,
+                          so.num_outputs ? &so : NULL);
+   }
+
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state,
+                                       false, pShader->dxbc_nir);
    /* Without code there is no shader state to make (see GsSetShader). */
    if (pShader->state.tokens && !pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
@@ -1295,9 +1866,10 @@ CreateGeometryShaderWithStreamOutput(
 {
    LOG_ENTRYPOINT();
 
+   const ShaderSignatures sigs = ShaderSignaturesD3D10(pSignatures);
    CreateGeometryShaderWithStreamOutputCommon(hDevice, pData->pShaderCode, pData->pOutputStreamDecl,
                                               pData->NumEntries, pData->StreamOutputStrideInBytes,
-                                              NULL, 0, hShader);
+                                              NULL, 0, hShader, &sigs);
 }
 
 
@@ -1306,15 +1878,16 @@ CreateGeometryShaderWithStreamOutput(
  * The D3D11 form (D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT): each
  * declaration entry names a stream and every buffer has its own stride.
  * Feature levels 10_0 / 10_1 have stream 0 only and rasterize it; anything
- * else is refused (E_INVALIDARG), the shader left empty. The stage
- * signatures are not used, as in the D3D10 form.
+ * else is refused (E_INVALIDARG), the shader left empty. pSigs: the stage
+ * signatures, which only the DXBC -> SPIR-V path reads.
  */
 void APIENTRY
 CreateGeometryShaderWithStreamOutput11(
    D3D10DDI_HDEVICE hDevice,
    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pData,
    D3D10DDI_HSHADER hShader,
-   D3D10DDI_HRTSHADER hRTShader)
+   D3D10DDI_HRTSHADER hRTShader,
+   const ShaderSignatures *pSigs)
 {
    LOG_ENTRYPOINT();
 
@@ -1349,7 +1922,8 @@ CreateGeometryShaderWithStreamOutput11(
    }
    CreateGeometryShaderWithStreamOutputCommon(hDevice, pData->pShaderCode, decl, pData->NumEntries,
                                               pData->NumStrides ? pData->BufferStridesInBytes[0] : 0,
-                                              pData->BufferStridesInBytes, pData->NumStrides, hShader);
+                                              pData->BufferStridesInBytes, pData->NumStrides, hShader,
+                                              pSigs);
    free(decl);
 }
 #endif
@@ -1440,6 +2014,17 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
 {
    LOG_ENTRYPOINT();
 
+   const ShaderSignatures sigs = ShaderSignaturesD3D10(pSignatures);
+   CreatePixelShaderSig(hDevice, pShaderCode, hShader, &sigs);
+}
+
+
+void
+CreatePixelShaderSig(D3D10DDI_HDEVICE hDevice,
+                     const UINT *pShaderCode,
+                     D3D10DDI_HSHADER hShader,
+                     const ShaderSignatures *pSigs)
+{
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
 
@@ -1452,11 +2037,15 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
       memcpy(pShader->sunxi_code, pShaderCode, pShaderCode[1] * sizeof(unsigned));
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
-                                                 pShader->output_mapping,
-                                                 &pShader->tex_slots);
+   memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+   if (!SunxiNeedsSm5(CastDevice(hDevice), pShaderCode))
+      pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
+                                                    pShader->output_mapping,
+                                                    &pShader->tex_slots);
+   ShaderTranslateDxbc(CastDevice(hDevice), pShader, MESA_SHADER_FRAGMENT, pShaderCode, pSigs, NULL);
 
-   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_FRAGMENT, &pShader->state);
+   pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_FRAGMENT, &pShader->state,
+                                       false, pShader->dxbc_nir);
    if (!pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
 }
@@ -1502,10 +2091,11 @@ BindPixelShader(Device *pDevice)
    Shader *ps = pDevice->sunxi_ps;
    void *state = ps && ps->handle ? ps->handle : pDevice->empty_fs;
 
-   if (pDevice->nir_shaders && ps && ps->handle && ps->state.tokens && pDevice->sunxi_blend &&
+   if (pDevice->nir_shaders && ps && ps->handle && (ps->state.tokens || ps->dxbc_nir) && pDevice->sunxi_blend &&
        util_blend_state_is_dual(&pDevice->sunxi_blend->sunxi_desc, 0)) {
       if (!ps->handle_dual)
-         ps->handle_dual = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, true);
+         ps->handle_dual = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, true,
+                                             ps->dxbc_nir);
       if (ps->handle_dual)
          state = ps->handle_dual;
    }

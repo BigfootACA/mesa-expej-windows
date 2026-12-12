@@ -1194,6 +1194,22 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
                D3D10DDI_HRESOURCE hResource,                            // IN
                D3D10DDI_HRTRESOURCE hRTResource)                        // IN
 {
+   CreateResourceBind(hDevice, pCreateResource, hResource, hRTResource, 0);
+}
+
+
+/*
+ * CreateResource with Gallium bind flags the D3D10 ones do not have (the
+ * D3D11 DDI at feature level 11_0: shader images, shader buffers, indirect
+ * arguments; D3D11Device.cpp). extra_bind 0 is CreateResource.
+ */
+void
+CreateResourceBind(D3D10DDI_HDEVICE hDevice,
+                   const D3D10DDIARG_CREATERESOURCE *pCreateResource,
+                   D3D10DDI_HRESOURCE hResource,
+                   D3D10DDI_HRTRESOURCE hRTResource,
+                   unsigned extra_bind)
+{
    LOG_ENTRYPOINT();
 
    if ((pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
@@ -1299,7 +1315,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    templat.last_level = pCreateResource->MipLevels - 1;
    templat.nr_samples = pCreateResource->SampleDesc.Count;
    templat.nr_storage_samples = pCreateResource->SampleDesc.Count;
-   templat.bind       = translate_resource_flags(pCreateResource->BindFlags);
+   templat.bind       = translate_resource_flags(pCreateResource->BindFlags) | extra_bind;
    templat.usage      = translate_resource_usage(pCreateResource->Usage);
 
    /* Direct3D lets any DEFAULT texture be the destination of a copy or of a

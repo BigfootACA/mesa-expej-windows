@@ -241,7 +241,10 @@ if with_platform_haiku
 endif
 if with_gallium_st_d3d10umd
   subdir('frontends/d3d10umd')
-  subdir('targets/d3d10umd')
+  # Elsewhere only the host test of the frontend's shader translation.
+  if host_machine.system() == 'windows'
+    subdir('targets/d3d10umd')
+  endif
 endif
 if with_platform_windows
   if with_opengl

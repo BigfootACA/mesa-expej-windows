@@ -139,6 +139,15 @@ option(
 )
 
 option(
+  'd3d10umd-dxbc-spirv',
+  type : 'string',
+  value : '',
+  description : 'root of a dxbc-spirv checkout (https://github.com/doitsujin/dxbc-spirv) ' +
+                'for the D3D10 UMD frontend\'s DXBC -> SPIR-V -> NIR path. ' +
+                'Defaults to ../dxbc-spirv next to the Mesa source tree.',
+)
+
+option(
   'gallium-rusticl',
   type : 'boolean',
   value : false,
