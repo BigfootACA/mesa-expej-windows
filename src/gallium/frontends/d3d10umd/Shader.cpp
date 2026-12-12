@@ -166,8 +166,9 @@ CreateShaderState(Device *pDevice,
    /* The DXBC -> SPIR-V path; at feature level 11_0 also a shader that has
     * no TGSI (shader model 5 code, see SunxiNeedsSm5). */
    if (dxbc_nir &&
-       !(pipe->screen->shader_caps[processor].supported_irs &
-         (1 << PIPE_SHADER_IR_TGSI)))
+       (!state->tokens ||
+        !(pipe->screen->shader_caps[processor].supported_irs &
+          (1 << PIPE_SHADER_IR_TGSI))))
       return CreateShaderStateDxbc(pDevice, processor, state, dual_source, dxbc_nir);
 
    if (!(pipe->screen->shader_caps[processor].supported_irs &
@@ -990,8 +991,11 @@ ShaderTranslateDxbc(Device *pDevice,
    /* Without TGSI (feature level 11_0: hull, domain, compute shaders, and
     * shader model 5 code the TGSI path cannot take) this is the only path. */
    const bool no_tgsi = !pShader->state.tokens;
+   /* A stage the driver also takes as TGSI stays on the TGSI path, unless
+    * there is none (the compute stage of the PowerVR driver takes TGSI too:
+    * until 1.0.0.185 compute shaders were refused here without a word). */
    if (!pCode || !dxbc_nir_enabled() ||
-       (screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI)))
+       (!no_tgsi && (screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI))))
       return;
    if (no_tgsi ? !pDevice->level11 || stage == MESA_SHADER_GEOMETRY
                : tgsi_get_processor_type(pShader->state.tokens) != (unsigned)stage)
@@ -1132,6 +1136,8 @@ CreateShaderSm5(D3D10DDI_HDEVICE hDevice,
    }
    ShaderTranslateDxbc(pDevice, pShader, stage, pCode, pSigs, NULL);
    if (!pShader->dxbc_nir) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: %s shader refused (no DXBC -> SPIR-V translation)\n",
+                         GetCurrentProcessId(), _mesa_shader_stage_to_abbrev(stage));
       SetError(hDevice, E_INVALIDARG);
       return;
    }
