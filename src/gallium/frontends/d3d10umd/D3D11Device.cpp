@@ -1612,6 +1612,24 @@ SunxiLaunch(Device *pDevice, UINT X, UINT Y, UINT Z, struct pipe_resource *indir
    info.grid[0] = X;
    info.grid[1] = Y;
    info.grid[2] = Z;
+   /* A thread group cut into smaller ones (dxbc_nir_bindings::cs_split_*):
+    * that many more groups along its dimension; the indirect arguments are
+    * read back for that (the GPU work that wrote them is waited for). */
+   const unsigned factor = pDevice->bound_cs->bindings.cs_split_factor;
+   if (factor > 1) {
+      if (indirect) {
+         uint32_t args[3];
+         pipe_buffer_read(pipe, indirect, offset, sizeof args, args);
+         info.grid[0] = args[0];
+         info.grid[1] = args[1];
+         info.grid[2] = args[2];
+         indirect = NULL;
+         offset = 0;
+         if (!info.grid[0] || !info.grid[1] || !info.grid[2])
+            return;
+      }
+      info.grid[pDevice->bound_cs->bindings.cs_split_dim] *= factor;
+   }
    info.indirect = indirect;
    info.indirect_offset = offset;
    pipe->launch_grid(pipe, &info);

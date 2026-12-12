@@ -100,6 +100,12 @@ struct dxbc_nir_bindings {
    unsigned num_ssbos;
    unsigned char ssbo_reg[DXBC_NIR_MAX_SSBOS];
    bool ssbo_srv[DXBC_NIR_MAX_SSBOS];
+   /* Compute: a thread group larger than the driver runs, cut into
+    * cs_split_factor groups along dimension cs_split_dim (0: not cut). The
+    * dispatch multiplies that group count by the factor; the shader sees
+    * the group and thread IDs of the thread group it was written for. */
+   unsigned cs_split_dim;
+   unsigned cs_split_factor;
 };
 
 /*

@@ -1110,6 +1110,8 @@ optimize(nir_shader *nir)
    } while (progress);
 }
 
+static bool cs_split_group(nir_shader *nir, unsigned max_threads, struct dxbc_nir_bindings *out_split);
+
 static nir_shader *
 spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage,
                      const struct dxbc_nir_input *in, Failure &fail)
@@ -1256,11 +1258,12 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
       ralloc_free(nir);
       return NULL;
    }
+   struct dxbc_nir_bindings split = {};
    if (stage == MESA_SHADER_COMPUTE) {
       const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                                nir->info.workgroup_size[2];
       if (nir->info.workgroup_size_variable || !threads ||
-          (in->max_threads_per_group && threads > in->max_threads_per_group)) {
+          !cs_split_group(nir, in->max_threads_per_group, &split)) {
          fail.set("thread group %ux%ux%u: the driver runs at most %u threads per group",
                   nir->info.workgroup_size[0], nir->info.workgroup_size[1],
                   nir->info.workgroup_size[2], in->max_threads_per_group);
@@ -1282,6 +1285,8 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
          out->ssbo_reg[k] = (unsigned char)use.ssbos[k].second;
          out->ssbo_srv[k] = use.ssbos[k].first == SET_SRV;
       }
+      out->cs_split_dim = split.cs_split_dim;
+      out->cs_split_factor = split.cs_split_factor;
    }
 
    if (nir->info.stage == MESA_SHADER_GEOMETRY && (nir->info.gs.active_stream_mask & ~1u)) {
@@ -1291,6 +1296,126 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    }
    nir_validate_shader(nir, "dxbc_nir_translate");
    return nir;
+}
+
+/*
+ * Thread groups larger than the driver runs (compute_caps.max_threads_per_block,
+ * 128 on this GPU; feature level 11_0 asks for 1024). A shader without
+ * groupshared memory and without group barriers cannot tell one group of
+ * S threads from f groups of S/f run one after another, so the group is
+ * cut along one dimension and the IDs it reads are those of the original
+ * group: group id d / f, thread id d + (group id d % f) * (S_d / f), the
+ * flat thread index from those, the group count d / f. The global thread
+ * id needs nothing (group * new size + thread is the same number).
+ */
+struct cs_split {
+   unsigned dim, factor;
+   unsigned size[3];      /* the group the shader was written for */
+   unsigned new_size_d;   /* size[dim] / factor */
+};
+
+static bool
+cs_split_blocked(nir_shader *nir)
+{
+   if (nir->info.shared_size)
+      return true;
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
+      return true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_barrier:
+               if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+                  return true;
+               break;
+            case nir_intrinsic_load_workgroup_index:
+            case nir_intrinsic_load_global_invocation_index:
+            case nir_intrinsic_load_workgroup_size:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_num_subgroups:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+cs_split_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const cs_split *s = (const cs_split *)data;
+   const unsigned d = s->dim;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *v = &intr->def;
+   nir_def *repl;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_num_workgroups:
+      repl = nir_vector_insert_imm(b, v, nir_udiv_imm(b, nir_channel(b, v, d), s->factor), d);
+      break;
+   case nir_intrinsic_load_local_invocation_id: {
+      nir_def *wg = nir_u2uN(b, nir_channel(b, nir_load_workgroup_id(b), d), v->bit_size);
+      nir_def *part = nir_imul_imm(b, nir_umod_imm(b, wg, s->factor), s->new_size_d);
+      repl = nir_vector_insert_imm(b, v, nir_iadd(b, nir_channel(b, v, d), part), d);
+      break;
+   }
+   case nir_intrinsic_load_local_invocation_index: {
+      nir_def *id = nir_load_local_invocation_id(b);
+      nir_def *wg = nir_u2uN(b, nir_channel(b, nir_load_workgroup_id(b), d), id->bit_size);
+      nir_def *part = nir_imul_imm(b, nir_umod_imm(b, wg, s->factor), s->new_size_d);
+      id = nir_vector_insert_imm(b, id, nir_iadd(b, nir_channel(b, id, d), part), d);
+      nir_def *idx = nir_iadd(b, nir_channel(b, id, 0),
+                              nir_iadd(b, nir_imul_imm(b, nir_channel(b, id, 1), s->size[0]),
+                                       nir_imul_imm(b, nir_channel(b, id, 2), s->size[0] * s->size[1])));
+      repl = nir_u2uN(b, idx, v->bit_size);
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_rewrite_uses_after(v, repl);
+   return true;
+}
+
+/* Returns false if the group is too large and cannot be cut. */
+static bool
+cs_split_group(nir_shader *nir, unsigned max_threads, struct dxbc_nir_bindings *out_split)
+{
+   const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                            nir->info.workgroup_size[2];
+   if (!max_threads || threads <= max_threads)
+      return true;
+   if (cs_split_blocked(nir))
+      return false;
+   cs_split s = {};
+   for (unsigned d = 0; d < 3 && !s.factor; d++) {
+      const unsigned n = nir->info.workgroup_size[d];
+      for (unsigned f = 2; f <= n; f++) {
+         if (n % f == 0 && threads / f <= max_threads) {
+            s.dim = d;
+            s.factor = f;
+            break;
+         }
+      }
+   }
+   if (!s.factor)
+      return false;
+   for (unsigned i = 0; i < 3; i++)
+      s.size[i] = nir->info.workgroup_size[i];
+   s.new_size_d = s.size[s.dim] / s.factor;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, cs_split_intrinsic, nir_metadata_control_flow, &s);
+   nir->info.workgroup_size[s.dim] = s.new_size_d;
+   out_split->cs_split_dim = s.dim;
+   out_split->cs_split_factor = s.factor;
+   return true;
 }
 
 } /* namespace */

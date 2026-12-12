@@ -819,6 +819,47 @@ make_cs()
 }
 
 /*
+ * cs_5_0 that a smaller thread group can run (no groupshared memory, no
+ * barrier), reading every ID:
+ * dcl_uav_raw u0
+ * dcl_input vThreadIDInGroupFlattened, vThreadGroupID.x, vThreadIDInGroup.x, vThreadID.x
+ * dcl_temps 1
+ * dcl_thread_group 64, 1, 1
+ * iadd r0.x, vThreadIDInGroupFlattened, vThreadGroupID.x
+ * iadd r0.x, r0.x, vThreadIDInGroup.x
+ * ishl r0.y, vThreadID.x, l(2)
+ * store_raw u0.x, r0.y, r0.x
+ */
+static TestShader
+make_cs_split()
+{
+   const D3D10_SB_OPERAND_TYPE R = D3D10_SB_OPERAND_TYPE_TEMP;
+   const D3D10_SB_OPERAND_TYPE U = (D3D10_SB_OPERAND_TYPE)D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW;
+   const uint32_t TID = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID, GID = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID,
+                  LID = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP,
+                  FLAT = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED;
+   Asm a(D3D11_SB_COMPUTE_SHADER, 5);
+   a.op(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW, 0, {reg0(U, 0)});
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {scalar0(FLAT)});
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {dst0(GID, 0x1)});
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {dst0(LID, 0x1)});
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {dst0(TID, 0x1)});
+   a.op(D3D10_SB_OPCODE_DCL_TEMPS, 0, {}, {1});
+   a.op(D3D11_SB_OPCODE_DCL_THREAD_GROUP, 0, {}, {64, 1, 1});
+   a.ins(D3D10_SB_OPCODE_IADD, {dst(R, 0, 0x1), scalar0(FLAT), src0(GID, "xxxx")});
+   a.ins(D3D10_SB_OPCODE_IADD, {dst(R, 0, 0x1), src(R, {0}, "xxxx"), src0(LID, "xxxx")});
+   a.ins(D3D10_SB_OPCODE_ISHL, {dst(R, 0, 0x2), src0(TID, "xxxx"), imm(2)});
+   a.ins(D3D11_SB_OPCODE_STORE_RAW, {dst(U, 0, 0x1), src(R, {0}, "yyyy"), src(R, {0}, "xxxx")});
+   a.op(D3D10_SB_OPCODE_RET, 0, {});
+
+   TestShader t = {};
+   t.name = "cs_5_0 split";
+   t.stage = MESA_SHADER_COMPUTE;
+   t.code = a.finish();
+   return t;
+}
+
+/*
  * ps_5_0 with unordered access (OMSetRenderTargetsAndUnorderedAccessViews):
  * dcl_uav_typed_texture2d (float,float,float,float) u1
  * dcl_uav_raw u2
@@ -1459,6 +1500,50 @@ run_cs(bool print)
    return c.ok;
 }
 
+/* A group of 64 threads with a limit of 32: cut in two along x, the IDs
+ * rebuilt from the group id (umod / udiv by 2). */
+static bool
+run_cs_split(bool print)
+{
+   TestShader t = make_cs_split();
+   printf("=== %s (%u dwords)\n", t.name, (unsigned)t.code.size());
+   Checker c{t.name};
+   struct dxbc_nir_bindings b;
+   nir_shader *whole = dxbc_sm5(t, &b, 128);
+   c.expect(whole && whole->info.workgroup_size[0] == 64 && b.cs_split_factor == 0,
+            "64x1x1 kept whole when 128 threads are allowed");
+   ralloc_free(whole);
+   nir_shader *cs = dxbc_sm5(t, &b, 32);
+   c.expect(cs != NULL, "the compute shader to translate with a limit of 32");
+   if (cs) {
+      if (print)
+         nir_print_shader(cs, stdout);
+      auto names = intrinsics(cs);
+      printf("    workgroup %ux%ux%u, split dim %u factor %u\n", cs->info.workgroup_size[0],
+             cs->info.workgroup_size[1], cs->info.workgroup_size[2], b.cs_split_dim, b.cs_split_factor);
+      c.expect(cs->info.workgroup_size[0] == 32 && cs->info.workgroup_size[1] == 1 &&
+               cs->info.workgroup_size[2] == 1, "a 32x1x1 thread group");
+      c.expect(b.cs_split_dim == 0 && b.cs_split_factor == 2, "cut along x by 2");
+      c.expect(names.count("load_workgroup_id"), "the thread ids rebuilt from the group id");
+      bool umod = false, udiv = false;
+      nir_foreach_function_impl(impl, cs) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               umod |= alu->op == nir_op_umod || alu->op == nir_op_iand;
+               udiv |= alu->op == nir_op_udiv || alu->op == nir_op_ushr;
+            }
+         }
+      }
+      c.expect(umod && udiv, "group id % 2 and / 2 in the shader");
+   }
+   ralloc_free(cs);
+   printf("%s %s\n", c.ok ? "PASS" : "FAIL", c.name);
+   return c.ok;
+}
+
 static bool
 run_ps_uav(bool print)
 {
@@ -1530,6 +1615,7 @@ main(void)
    failed += !run_tess(false, print);
    failed += !run_tess(true, print);
    failed += !run_cs(print);
+   failed += !run_cs_split(print);
    failed += !run_ps_uav(print);
    total += 4;
 
