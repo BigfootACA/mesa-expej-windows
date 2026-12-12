@@ -3178,6 +3178,17 @@ static int native_submit_transfer_job(struct native_screen *screen, struct drm_p
    return pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &submit);
 }
 
+/*
+ * How long a wait for GPU work may take before the device is given up as
+ * lost. It was 2 s, which a single long job passes (AIO Raymarch SDF at
+ * 1080p has fragment passes over 2 s): the device was then reported
+ * removed although the GPU was fine, and the D3D11 runtime printed
+ * "D3D11: Removing Device." on every later call. A GPU that really hangs is
+ * reset by the KMD (job stall watchdog, 5 s) and the wait ends with an
+ * error well before this.
+ */
+#define NATIVE_GPU_WAIT_NS INT64_C(20000000000)
+
 static int native_wait_transfer_sync(struct native_screen *screen, uint32_t handle)
 {
    struct timespec now;
@@ -3186,7 +3197,7 @@ static int native_wait_transfer_sync(struct native_screen *screen, uint32_t hand
 
    struct drm_syncobj_wait wait = {
       .handles = (uintptr_t)&handle, .count_handles = 1,
-      .timeout_nsec = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + 2000000000,
+      .timeout_nsec = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + NATIVE_GPU_WAIT_NS,
    };
    int ret = pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
    atomic_thread_fence(memory_order_acquire);
@@ -8134,7 +8145,7 @@ static bool native_wait_render_slot(struct native_screen *screen, struct native_
    }
    struct drm_syncobj_wait wait = {
       .handles = (uintptr_t)&slot->fragment_sync, .count_handles = 1,
-      .timeout_nsec = ((int64_t)now.tv_sec + 2) * 1000000000 + now.tv_nsec,
+      .timeout_nsec = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + NATIVE_GPU_WAIT_NS,
    };
    int ret = pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
    atomic_thread_fence(memory_order_acquire);
@@ -9556,7 +9567,7 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
       struct native_screen *screen = (struct native_screen *)base->screen;
       struct drm_syncobj_wait sync = {
          .handles = (uintptr_t)&query->timestamp_sync, .count_handles = 1,
-         .timeout_nsec = wait ? os_time_get_nano() + 2000000000 : 0,
+         .timeout_nsec = wait ? os_time_get_nano() + NATIVE_GPU_WAIT_NS : 0,
       };
       if (pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &sync))
          return false;
@@ -13666,7 +13677,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
    }
    struct drm_syncobj_wait wait = {
       .handles = (uintptr_t)&screen->sync, .count_handles = 1,
-      .timeout_nsec = ((int64_t)now.tv_sec + 2) * 1000000000 + now.tv_nsec,
+      .timeout_nsec = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + NATIVE_GPU_WAIT_NS,
    };
    ret = pvr_native_ioctl(screen->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
    atomic_thread_fence(memory_order_acquire);
