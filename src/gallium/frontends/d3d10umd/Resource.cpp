@@ -2376,6 +2376,11 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    SunxiDrawLog("UpdateSubresourceUP res=%p buf=%u size=%u x=%d w=%d\n",
                 (void *)dst_resource, pDstResource->buffer ? 1u : 0u,
                 dst_resource->width0, box.x, box.width);
+   /* Where a large texture update spends its time (DWM takes a blt-model
+    * window's surface with one of these each frame): UPTIME lines. */
+   const bool timed = !pDstResource->buffer &&
+                      (uint64_t)box.width * box.height * box.depth >= 256u * 256u;
+   LONG64 at[4] = { timed ? SunxiTicks() : 0, 0, 0, 0 };
    void *map;
    if (pDstResource->buffer) {
       map = pipe->buffer_map(pipe,
@@ -2394,6 +2399,8 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    }
    assert(map);
    if (map) {
+      if (timed)
+         at[1] = SunxiTicks();
       for (int z = 0; z < box.depth; ++z) {
          uint8_t *dst = (uint8_t*)map + z*transfer->layer_stride;
          const uint8_t *src = (const uint8_t*)pSysMemUP + z*DepthPitch;
@@ -2405,10 +2412,31 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
                         RowPitch,
                         0, 0);
       }
+      if (timed)
+         at[2] = SunxiTicks();
       if (pDstResource->buffer) {
          pipe_buffer_unmap(pipe, transfer);
       } else {
          pipe_texture_unmap(pipe, transfer);
+      }
+      if (timed) {
+         static struct SunxiShareTimes s_updTimes;
+         static const char *const names[3] = { "map", "copy", "unmap" };
+         static volatile LONG s_updLines;
+         at[3] = SunxiTicks();
+         const uint64_t bytes = (uint64_t)box.width * box.height * box.depth *
+                                util_format_get_blocksize(dst_resource->format);
+         SunxiShareTimesAdd(&s_updTimes, "update", names, bytes, at);
+         /* What the last of them wrote into, next to the first lines and then now and again. */
+         const LONG n = InterlockedIncrement(&s_updLines);
+         if (n <= 4 || !(n & 63))
+            sunxi_trace_printf("UPTIME pid=%lu n=%ld into %s %ux%u target=%u bind=0x%x usage=%u samples=%u levels=%u "
+                               "box %d,%d %dx%d pitch=%u src=%p\n",
+                               GetCurrentProcessId(), n, util_format_name(dst_resource->format),
+                               dst_resource->width0, dst_resource->height0, (unsigned)dst_resource->target,
+                               dst_resource->bind, (unsigned)dst_resource->usage,
+                               (unsigned)dst_resource->nr_samples, dst_resource->last_level + 1u,
+                               box.x, box.y, box.width, box.height, RowPitch, pSysMemUP);
       }
    }
 
