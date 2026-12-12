@@ -132,6 +132,10 @@ enum {
    shared_command_draws = render_draws - render_slots * local_draws_per_slot,
    tile_program_offset = render_draws * usc_slot_size,
    usc_cache_offset = tile_program_offset + render_slots * tile_program_stride, usc_cache_slots = 64,
+   /* The draws' own shader slots, below tile_program_offset, get memory in
+    * pieces of this many draws, when a draw first needs one of them. */
+   usc_chunk_draws = 64, usc_chunk_size = usc_chunk_draws * usc_slot_size,
+   usc_chunks = (render_draws + usc_chunk_draws - 1) / usc_chunk_draws,
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
    scissor_offset = render_draws * render_command_stride,
@@ -283,7 +287,11 @@ struct native_render {
    struct native_render_batch batch;
    struct native_render_slot slots[render_slots];
    struct native_usc_cache_entry usc_cache[usc_cache_slots];
+   /* usc: the tile programs and the shader cache, from tile_program_offset
+    * on. draw_usc: what lies below, see usc_chunk_draws. */
    struct pvr_native_bo commands, border, pds, usc, large_usc, tiles;
+   struct pvr_native_bo draw_usc[usc_chunks];
+   unsigned draw_usc_count;
    size_t tile_stride;
    pco_shader *color_load[2][PIPE_FORMAT_COUNT];
    pco_shader *ms_color_load[2][PIPE_FORMAT_COUNT];
@@ -5085,6 +5093,8 @@ static void native_render_fini(struct native_screen *screen)
    }
    pvr_native_bo_destroy(fd, vm, &render->large_usc);
    pvr_native_bo_destroy(fd, vm, &render->usc);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->draw_usc); i++)
+      pvr_native_bo_destroy(fd, vm, &render->draw_usc[i]);
    for (unsigned i = 0; i < ARRAY_SIZE(render->color_load); i++) {
       for (unsigned f = 0; f < PIPE_FORMAT_COUNT; f++) {
          ralloc_free(render->color_load[i][f]);
@@ -5139,7 +5149,10 @@ static bool native_render_init(struct native_screen *screen)
        pvr_native_bo_create(fd, vm, render->va, commands_size, flags, &render->commands) ||
        pvr_native_bo_create(fd, vm, render->va + commands_size, border_size, flags, &render->border) ||
        pvr_native_bo_create(fd, vm, pds + render_pds, pds_size, flags, &render->pds) ||
-       pvr_native_bo_create(fd, vm, usc + render_usc, usc_cache_offset + usc_cache_slots * shader_slot,
+       /* Not the 53 MiB of shader slots of the draws below it: a draw only
+        * uses its own when the cache has no room, see native_draw_usc(). */
+       pvr_native_bo_create(fd, vm, usc + render_usc + tile_program_offset,
+                            usc_cache_offset - tile_program_offset + usc_cache_slots * shader_slot,
                             flags, &render->usc))
       goto fail;
    memset(render->border.map, 0, border_size);
@@ -7735,9 +7748,48 @@ static bool native_usc_entry_idle(const struct native_render *render,
    return entry->serial < render->submit_serial && (!slot->busy || slot->serial != entry->serial);
 }
 
-static unsigned native_upload_shader(struct native_render *render, pco_shader *shader,
+/* The CPU address of an offset into the draw USC arena that is in its tile
+ * program or shader cache part. */
+static uint8_t *native_usc_tail(const struct native_render *render, unsigned offset)
+{
+   assert(offset >= tile_program_offset);
+   return (uint8_t *)render->usc.map + (offset - tile_program_offset);
+}
+
+/* The CPU address of a draw's own shader slot. The arena has two of them
+ * for each of the 1712 draws, 53 MiB that a process hardly ever touches:
+ * shaders normally live in the cache. So the memory behind them is made
+ * usc_chunk_draws draws at a time, when one is first needed, and stays.
+ * NULL: no memory.
+ */
+static uint8_t *native_draw_usc(struct native_screen *screen, unsigned draw_offset)
+{
+   struct native_render *render = &screen->render;
+   const unsigned chunk = draw_offset / usc_chunk_size;
+   assert(draw_offset < tile_program_offset);
+   struct pvr_native_bo *bo = &render->draw_usc[chunk];
+   if (!bo->map) {
+      const unsigned start = chunk * usc_chunk_size;
+      const unsigned bytes = MIN2(usc_chunk_size, tile_program_offset - start);
+      const uint64_t usc = screen->heaps[DRM_PVR_HEAP_USC_CODE].base;
+      if (bo->handle ||
+          pvr_native_bo_create(screen->fd, screen->vm, usc + render_usc + start, bytes,
+                               DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, bo) || !bo->map)
+         return NULL;
+      render->draw_usc_count++;
+      if (render->draw_usc_count <= 4 || render->draw_usc_count == ARRAY_SIZE(render->draw_usc))
+         fprintf(stderr, "PowerVR native: shader slots of draws %u.. get memory (%u of %u pieces, %u KiB each)\n",
+                 chunk * usc_chunk_draws, render->draw_usc_count, (unsigned)ARRAY_SIZE(render->draw_usc),
+                 usc_chunk_size / 1024);
+   }
+   return (uint8_t *)bo->map + draw_offset % usc_chunk_size;
+}
+
+/* 0: no memory for the draw's own slot. */
+static unsigned native_upload_shader(struct native_screen *screen, pco_shader *shader,
                                       uint32_t hash, struct native_usc_ref *ref, unsigned draw_offset)
 {
+   struct native_render *render = &screen->render;
    if (ref->offset) {
       struct native_usc_cache_entry *entry =
          &render->usc_cache[(ref->offset - render_usc - usc_cache_offset) / shader_slot];
@@ -7751,7 +7803,6 @@ static unsigned native_upload_shader(struct native_render *render, pco_shader *s
 
    const void *binary = pco_shader_binary_data(shader);
    unsigned size = pco_shader_binary_size(shader);
-   uint8_t *code = render->usc.map;
    struct native_usc_cache_entry *victim = NULL;
    unsigned victim_index = 0;
    for (unsigned probe = 0; probe < 4; probe++) {
@@ -7759,7 +7810,7 @@ static unsigned native_upload_shader(struct native_render *render, pco_shader *s
       struct native_usc_cache_entry *entry = &render->usc_cache[index];
       unsigned offset = usc_cache_offset + index * shader_slot;
       if (entry->size && entry->hash == hash && entry->size == size &&
-          !memcmp(code + offset, binary, size)) {
+          !memcmp(native_usc_tail(render, offset), binary, size)) {
          victim = entry;
          victim_index = index;
          break;
@@ -7776,13 +7827,17 @@ static unsigned native_upload_shader(struct native_render *render, pco_shader *s
       }
    }
    if (!victim) {
-      memcpy(code + draw_offset, binary, size);
+      uint8_t *own = native_draw_usc(screen, draw_offset);
+      if (!own)
+         return 0;
+      memcpy(own, binary, size);
       return render_usc + draw_offset;
    }
    unsigned offset = usc_cache_offset + victim_index * shader_slot;
+   uint8_t *cached = native_usc_tail(render, offset);
    if (!(victim->size && victim->hash == hash && victim->size == size &&
-         !memcmp(code + offset, binary, size))) {
-      memcpy(code + offset, binary, size);
+         !memcmp(cached, binary, size))) {
+      memcpy(cached, binary, size);
       victim->hash = hash;
       victim->size = size;
       victim->generation++;
@@ -11734,7 +11789,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    /* A render batch shares the first draw's background and end-of-tile
     * programs. Its slot is reusable only after its fragment fence. */
    unsigned tile_offset = tile_program_offset + render->next_slot * tile_program_stride;
-   uint8_t *tile_code = (uint8_t *)render->usc.map + tile_offset;
+   uint8_t *tile_code = native_usc_tail(render, tile_offset);
    uint8_t *mem = (uint8_t *)render->commands.map + slot * render_command_stride;
    uint8_t *pds = (uint8_t *)render->pds.map + slot * page_size;
    unsigned pds_offset = render_pds + slot * page_size;
@@ -11822,11 +11877,13 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          return native_draw_failure("color load operation");
    }
    unsigned vertex_usc = large_vertex ? native_upload_large_shader(render, pair->vs) :
-      native_upload_shader(render, pair->vs, pair->vs_hash,
+      native_upload_shader(screen, pair->vs, pair->vs_hash,
                            &pair->vs_usc, slot * usc_slot_size);
    unsigned fragment_usc = large_fragment ? native_upload_large_shader(render, pair->fs) :
-      native_upload_shader(render, pair->fs, pair->fs_hash,
+      native_upload_shader(screen, pair->fs, pair->fs_hash,
                            &pair->fs_usc, slot * usc_slot_size + shader_slot);
+   if (!vertex_usc || !fragment_usc)
+      return native_draw_failure("memory for the draw's shader slot");
    const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
    static_assert(ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64) +
                  (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
