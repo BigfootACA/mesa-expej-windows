@@ -40,6 +40,21 @@ struct nir_shader *
 tgsi_to_nir_noscreen(const void *tgsi_tokens,
                      const nir_shader_compiler_options *options);
 
+/* Whether tgsi_to_nir() translates these tokens without aborting the
+ * process. When not, reason (if not NULL) says what it cannot translate.
+ */
+bool
+tgsi_to_nir_supported(const void *tgsi_tokens, char *reason, size_t reason_size);
+
+/* Attach the stream output of the TGSI shader to its tgsi_to_nir()
+ * translation as nir_shader::xfb_info. False if an output cannot be
+ * described; the shader is then unchanged.
+ */
+struct pipe_stream_output_info;
+bool
+tgsi_to_nir_add_stream_output(struct nir_shader *s,
+                              const struct pipe_stream_output_info *so);
+
 #ifdef __cplusplus
 }
 #endif

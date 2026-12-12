@@ -35,6 +35,8 @@
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
+#include "compiler/nir/nir_xfb_info.h"
+#include "pipe/p_state.h"
 #include "compiler/shader_enums.h"
 
 #include "tgsi_to_nir.h"
@@ -42,6 +44,7 @@
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_info.h"
 #include "tgsi/tgsi_scan.h"
+#include "tgsi/tgsi_strings.h"
 #include "tgsi/tgsi_from_mesa.h"
 
 #ifdef _WIN32
@@ -104,6 +107,11 @@ struct ttn_compile {
    nir_variable *input_var_position;
    nir_variable *input_var_point;
    nir_variable *clipdist;
+
+   /* Geometry shaders: the outputs are stored at every EMIT, not at the
+    * end of the shader.
+    */
+   bool outputs_at_emit;
 
    /* How many TGSI_FILE_IMMEDIATE vec4s have been parsed so far. */
    unsigned next_imm;
@@ -305,8 +313,24 @@ ttn_emit_declaration(struct ttn_compile *c)
                      (decl->Array.ArrayID != 0));
       }
 
+      /* Geometry shader inputs are per-vertex arrays already; every TGSI
+       * input register becomes its own array[vertices_in] variable.
+       */
+      if (file == TGSI_FILE_INPUT &&
+          c->scan->processor == MESA_SHADER_GEOMETRY)
+         is_array = false;
+
       for (i = 0; i < array_size; i++) {
          unsigned idx = decl->Range.First + i;
+
+         /* The GS primitive ID is not per vertex: read it as the system
+          * value (see ttn_src_for_file_and_index), no variable.
+          */
+         if (file == TGSI_FILE_INPUT &&
+             c->scan->processor == MESA_SHADER_GEOMETRY &&
+             decl->Semantic.Name == TGSI_SEMANTIC_PRIMID)
+            continue;
+
          nir_variable *var = nir_variable_create_zeroed(b->shader);
 
          var->data.driver_location = idx;
@@ -352,12 +376,23 @@ ttn_emit_declaration(struct ttn_compile *c)
                      tgsi_varying_semantic_to_slot(decl->Semantic.Name,
                                                    decl->Semantic.Index);
                }
+            } else if (c->scan->processor == MESA_SHADER_GEOMETRY) {
+               /* IN[vertex][idx]: the varying the previous stage wrote under
+                * the same semantic, one element per input vertex, as GLSL
+                * declares "in vec4 v[]".
+                */
+               var->data.location =
+                  tgsi_varying_semantic_to_slot(decl->Semantic.Name,
+                                                decl->Semantic.Index);
+               var->type = glsl_array_type(glsl_vec4_type(),
+                                           MAX2(b->shader->info.gs.vertices_in, 1), 0);
             } else {
                assert(!decl->Declaration.Semantic);
                var->data.location = VERT_ATTRIB_GENERIC0 + idx;
             }
             var->data.index = 0;
             var->data.interpolation =
+               c->scan->processor == MESA_SHADER_GEOMETRY ? INTERP_MODE_NONE :
                ttn_translate_interp_mode(decl->Interp.Interpolate);
 
             c->inputs[idx] = var;
@@ -429,7 +464,8 @@ ttn_emit_declaration(struct ttn_compile *c)
                if (var->data.location == VARYING_SLOT_FOGC ||
                    var->data.location == VARYING_SLOT_PSIZ) {
                   var->type = glsl_float_type();
-               } else if (var->data.location == VARYING_SLOT_LAYER) {
+               } else if (var->data.location == VARYING_SLOT_LAYER ||
+                          var->data.location == VARYING_SLOT_VIEWPORT) {
                   var->type = glsl_int_type();
                } else if (b->shader->options->compact_arrays &&
                           var->data.location == VARYING_SLOT_CLIP_DIST0) {
@@ -667,11 +703,19 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
          load = nir_load_sample_id(b);
          b->shader->info.fs.uses_sample_shading = true;
          break;
+      case TGSI_SEMANTIC_PRIMID:
+         load = nir_load_primitive_id(b);
+         break;
+      case TGSI_SEMANTIC_INVOCATIONID:
+         load = nir_load_invocation_id(b);
+         break;
       default:
          UNREACHABLE("bad system value");
       }
 
-      if (load->num_components == 2)
+      if (load->num_components == 1)
+         load = nir_replicate(b, load, 4);
+      else if (load->num_components == 2)
          load = nir_swizzle(b, load, SWIZ(X, Y, Y, Y), 4);
       else if (load->num_components == 3)
          load = nir_swizzle(b, load, SWIZ(X, Y, Z, Z), 4);
@@ -693,6 +737,22 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
           c->scan->input_semantic_name[index] == TGSI_SEMANTIC_PCOORD) {
          assert(!c->cap_point_is_sysval && c->input_var_point);
          return nir_src_for_ssa(nir_load_var(&c->build, c->input_var_point));
+      } else if (c->scan->processor == MESA_SHADER_GEOMETRY) {
+         /* IN[vertex][index]: the vertex is the TGSI dimension, constant
+          * or relative to an address register.
+          */
+         if (c->scan->input_semantic_name[index] == TGSI_SEMANTIC_PRIMID)
+            return nir_src_for_ssa(nir_replicate(b, nir_load_primitive_id(b), 4));
+         assert(!indirect);
+         if (!c->inputs[index])
+            return nir_src_for_ssa(nir_undef(b, 4, 32));
+         nir_def *vertex = nir_imm_int(b, dim ? dim->Index : 0);
+         if (dimind)
+            vertex = nir_iadd(b, vertex, ttn_src_for_indirect(c, dimind));
+         nir_deref_instr *deref =
+            nir_build_deref_array(b, nir_build_deref_var(b, c->inputs[index]),
+                                  vertex);
+         return nir_src_for_ssa(nir_load_deref(b, deref));
       } else {
          /* Indirection on input arrays isn't supported by TTN. */
          assert(!dim);
@@ -2069,6 +2129,17 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
 };
 
 static void
+ttn_add_output_stores(struct ttn_compile *c);
+
+/* The vertex stream of EMIT/ENDPRIM: an immediate (Direct3D, GLSL) */
+static unsigned
+ttn_gs_stream(nir_def *src)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(src, 0));
+   return nir_scalar_is_const(s) ? (nir_scalar_as_uint(s) & 3) : 0;
+}
+
+static void
 ttn_emit_instruction(struct ttn_compile *c)
 {
    nir_builder *b = &c->build;
@@ -2305,6 +2376,26 @@ ttn_emit_instruction(struct ttn_compile *c)
       dst = ttn_sviewinfo(c, src);
       break;
 
+   case TGSI_OPCODE_EMIT: {
+      /* The outputs live in registers until here; the vertex takes the
+       * values they hold now, as GLSL stores its outputs before
+       * EmitVertex().
+       */
+      const unsigned stream = ttn_gs_stream(src[0]);
+      ttn_add_output_stores(c);
+      nir_emit_vertex(b, stream);
+      b->shader->info.gs.active_stream_mask |= 1u << stream;
+      break;
+   }
+
+   case TGSI_OPCODE_ENDPRIM: {
+      const unsigned stream = ttn_gs_stream(src[0]);
+      nir_end_primitive(b, stream);
+      b->shader->info.gs.uses_end_primitive = true;
+      b->shader->info.gs.active_stream_mask |= 1u << stream;
+      break;
+   }
+
    default:
       if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
          dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
@@ -2402,9 +2493,10 @@ ttn_add_output_stores(struct ttn_compile *c)
          else if (var->data.location == FRAG_RESULT_SAMPLE_MASK)
             store_value = nir_channel(b, store_value, 0);
       } else {
-         /* FOGC, LAYER, and PSIZ are scalar values */
+         /* FOGC, LAYER, VIEWPORT and PSIZ are scalar values */
          if (var->data.location == VARYING_SLOT_FOGC ||
              var->data.location == VARYING_SLOT_LAYER ||
+             var->data.location == VARYING_SLOT_VIEWPORT ||
              var->data.location == VARYING_SLOT_PSIZ) {
             store_value = nir_channel(b, store_value, 0);
          }
@@ -2466,7 +2558,8 @@ ttn_parse_tgsi(struct ttn_compile *c, const void *tgsi_tokens)
          break;
 
       case TGSI_TOKEN_TYPE_INSTRUCTION:
-         if (parser.FullToken.FullInstruction.Instruction.Opcode == TGSI_OPCODE_RET) {
+         if (parser.FullToken.FullInstruction.Instruction.Opcode == TGSI_OPCODE_RET &&
+             !c->outputs_at_emit) {
             /* We have to be conservative and add output stores before each return.
              * Hopefully stores will be optimized out later if not actually required */
             ttn_add_output_stores(c);
@@ -2610,6 +2703,26 @@ ttn_compile_init(const void *tgsi_tokens,
       case TGSI_PROPERTY_LEGACY_MATH_RULES:
          s->info.use_legacy_math_rules = value;
          break;
+      case TGSI_PROPERTY_GS_INPUT_PRIM:
+         /* Also read when absent (0 = points), as tgsi_scan does. */
+         if (s->info.stage == MESA_SHADER_GEOMETRY) {
+            s->info.gs.input_primitive = value;
+            s->info.gs.vertices_in = mesa_vertices_per_prim(value);
+         }
+         break;
+      case TGSI_PROPERTY_GS_OUTPUT_PRIM:
+         if (s->info.stage == MESA_SHADER_GEOMETRY)
+            s->info.gs.output_primitive = value;
+         break;
+      case TGSI_PROPERTY_GS_MAX_OUTPUT_VERTICES:
+         if (s->info.stage == MESA_SHADER_GEOMETRY)
+            s->info.gs.vertices_out = value;
+         break;
+      case TGSI_PROPERTY_GS_INVOCATIONS:
+         /* tgsi_scan sets 1 for every geometry shader. */
+         if (s->info.stage == MESA_SHADER_GEOMETRY)
+            s->info.gs.invocations = MAX2(value, 1);
+         break;
       default:
          if (value) {
             fprintf(stderr, "tgsi_to_nir: unhandled TGSI property %u = %u\n",
@@ -2643,8 +2756,11 @@ ttn_compile_init(const void *tgsi_tokens,
    for (unsigned i = 0; i < c->num_samp_types; i++)
       c->samp_targets[i] = TGSI_TEXTURE_2D;
 
+   c->outputs_at_emit = s->info.stage == MESA_SHADER_GEOMETRY;
+
    ttn_parse_tgsi(c, tgsi_tokens);
-   ttn_add_output_stores(c);
+   if (!c->outputs_at_emit)
+      ttn_add_output_stores(c);
 
    nir_validate_shader(c->build.shader, "TTN: after parsing TGSI and creating the NIR shader");
 
@@ -2969,4 +3085,469 @@ tgsi_to_nir_noscreen(const void *tgsi_tokens,
    ralloc_free(c);
 
    return s;
+}
+
+/*
+ * Describe the stream output of a shader translated by tgsi_to_nir() the
+ * way the GLSL linker does: nir_shader::xfb_info, by varying slot, and the
+ * captured outputs kept alive. pipe_stream_output::register_index is the
+ * TGSI output register, which tgsi_to_nir() leaves in driver_location.
+ */
+bool
+tgsi_to_nir_add_stream_output(struct nir_shader *s,
+                              const struct pipe_stream_output_info *so)
+{
+   if (!so || !so->num_outputs)
+      return true;
+   if (s->info.stage != MESA_SHADER_VERTEX &&
+       s->info.stage != MESA_SHADER_GEOMETRY)
+      return false;
+
+   nir_xfb_info *xfb = rzalloc_size(s, nir_xfb_info_size(so->num_outputs));
+   if (!xfb)
+      return false;
+
+   unsigned count = 0;
+   for (unsigned i = 0; i < so->num_outputs; i++) {
+      const struct pipe_stream_output *o = &so->output[i];
+      if (!o->num_components)
+         continue;
+      if (o->output_buffer >= NIR_MAX_XFB_BUFFERS ||
+          o->start_component + o->num_components > 4 ||
+          o->dst_offset * 4 > UINT16_MAX)
+         goto fail;
+
+      nir_variable *var = NULL;
+      nir_foreach_shader_out_variable(v, s) {
+         if (v->data.driver_location == o->register_index) {
+            var = v;
+            break;
+         }
+      }
+      /* A clip distance array (compact) holds two TGSI registers; not
+       * described here.
+       */
+      if (!var || var->data.compact ||
+          o->start_component + o->num_components >
+             glsl_get_vector_elements(glsl_without_array(var->type)))
+         goto fail;
+
+      nir_xfb_output_info *out = &xfb->outputs[count++];
+      out->buffer = o->output_buffer;
+      out->offset = o->dst_offset * 4;
+      out->location = var->data.location;
+      out->component_offset = o->start_component;
+      out->component_mask = BITFIELD_RANGE(o->start_component, o->num_components);
+      var->data.always_active_io = true;
+
+      xfb->buffers_written |= BITFIELD_BIT(o->output_buffer);
+      xfb->buffers[o->output_buffer].varying_count++;
+      xfb->buffer_to_stream[o->output_buffer] = o->stream;
+      xfb->streams_written |= BITFIELD_BIT(o->stream);
+   }
+
+   if (!count) {
+      ralloc_free(xfb);
+      return true;
+   }
+
+   xfb->output_count = count;
+   u_foreach_bit(b, xfb->buffers_written) {
+      xfb->buffers[b].stride = so->stride[b] * 4;
+      s->info.xfb_stride[b] = so->stride[b];
+   }
+   ralloc_free(s->xfb_info);
+   s->xfb_info = xfb;
+   s->info.has_transform_feedback_varyings = true;
+   return true;
+
+fail:
+   ralloc_free(xfb);
+   return false;
+}
+
+/*
+ * What tgsi_to_nir() can translate without reaching an abort(),
+ * UNREACHABLE() or a NULL dereference. Mirrors ttn_compile_init(),
+ * ttn_emit_declaration(), ttn_src_for_file_and_index() and
+ * ttn_emit_instruction(): keep them in step.
+ */
+
+/* tgsi_varying_semantic_to_slot() */
+static bool
+ttn_varying_semantic_ok(unsigned semantic, unsigned index)
+{
+   switch (semantic) {
+   case TGSI_SEMANTIC_GENERIC:
+      return index < 32;
+   case TGSI_SEMANTIC_TEXCOORD:
+      return index < 8;
+   case TGSI_SEMANTIC_POSITION:
+   case TGSI_SEMANTIC_COLOR:
+   case TGSI_SEMANTIC_BCOLOR:
+   case TGSI_SEMANTIC_FOG:
+   case TGSI_SEMANTIC_PSIZE:
+   case TGSI_SEMANTIC_FACE:
+   case TGSI_SEMANTIC_EDGEFLAG:
+   case TGSI_SEMANTIC_PRIMID:
+   case TGSI_SEMANTIC_CLIPDIST:
+   case TGSI_SEMANTIC_CLIPVERTEX:
+   case TGSI_SEMANTIC_PCOORD:
+   case TGSI_SEMANTIC_VIEWPORT_INDEX:
+   case TGSI_SEMANTIC_LAYER:
+   case TGSI_SEMANTIC_TESSINNER:
+   case TGSI_SEMANTIC_TESSOUTER:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the system values of ttn_src_for_file_and_index() */
+static bool
+ttn_system_value_ok(unsigned semantic)
+{
+   switch (semantic) {
+   case TGSI_SEMANTIC_VERTEXID_NOBASE:
+   case TGSI_SEMANTIC_VERTEXID:
+   case TGSI_SEMANTIC_BASEVERTEX:
+   case TGSI_SEMANTIC_INSTANCEID:
+   case TGSI_SEMANTIC_FACE:
+   case TGSI_SEMANTIC_POSITION:
+   case TGSI_SEMANTIC_PCOORD:
+   case TGSI_SEMANTIC_THREAD_ID:
+   case TGSI_SEMANTIC_BLOCK_ID:
+   case TGSI_SEMANTIC_BLOCK_SIZE:
+   case TGSI_SEMANTIC_CS_USER_DATA_AMD:
+   case TGSI_SEMANTIC_SAMPLEID:
+   case TGSI_SEMANTIC_PRIMID:
+   case TGSI_SEMANTIC_INVOCATIONID:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the opcodes ttn_emit_instruction() handles */
+static bool
+ttn_opcode_ok(unsigned op)
+{
+   if (op >= TGSI_OPCODE_LAST)
+      return false;
+   if (op_trans[op] != 0)
+      return true;
+
+   switch (op) {
+   case TGSI_OPCODE_END:
+   case TGSI_OPCODE_MOV:
+   case TGSI_OPCODE_RSQ:
+   case TGSI_OPCODE_SQRT:
+   case TGSI_OPCODE_RCP:
+   case TGSI_OPCODE_EX2:
+   case TGSI_OPCODE_LG2:
+   case TGSI_OPCODE_POW:
+   case TGSI_OPCODE_COS:
+   case TGSI_OPCODE_SIN:
+   case TGSI_OPCODE_ARL:
+   case TGSI_OPCODE_EXP:
+   case TGSI_OPCODE_LOG:
+   case TGSI_OPCODE_DST:
+   case TGSI_OPCODE_LIT:
+   case TGSI_OPCODE_DP2:
+   case TGSI_OPCODE_DP3:
+   case TGSI_OPCODE_DP4:
+   case TGSI_OPCODE_UMAD:
+   case TGSI_OPCODE_LRP:
+   case TGSI_OPCODE_KILL:
+   case TGSI_OPCODE_ARR:
+   case TGSI_OPCODE_CMP:
+   case TGSI_OPCODE_UCMP:
+   case TGSI_OPCODE_SGT:
+   case TGSI_OPCODE_SLE:
+   case TGSI_OPCODE_KILL_IF:
+   case TGSI_OPCODE_TEX:
+   case TGSI_OPCODE_TEX_LZ:
+   case TGSI_OPCODE_TXP:
+   case TGSI_OPCODE_TXL:
+   case TGSI_OPCODE_TXB:
+   case TGSI_OPCODE_TXD:
+   case TGSI_OPCODE_TEX2:
+   case TGSI_OPCODE_TXL2:
+   case TGSI_OPCODE_TXB2:
+   case TGSI_OPCODE_TXF:
+   case TGSI_OPCODE_TXF_LZ:
+   case TGSI_OPCODE_TG4:
+   case TGSI_OPCODE_LODQ:
+   case TGSI_OPCODE_TXQ:
+   case TGSI_OPCODE_LOAD:
+   case TGSI_OPCODE_STORE:
+   case TGSI_OPCODE_NOP:
+   case TGSI_OPCODE_IF:
+   case TGSI_OPCODE_UIF:
+   case TGSI_OPCODE_ELSE:
+   case TGSI_OPCODE_ENDIF:
+   case TGSI_OPCODE_BGNLOOP:
+   case TGSI_OPCODE_BRK:
+   case TGSI_OPCODE_CONT:
+   case TGSI_OPCODE_ENDLOOP:
+   case TGSI_OPCODE_BARRIER:
+   case TGSI_OPCODE_DDX:
+   case TGSI_OPCODE_DDX_FINE:
+   case TGSI_OPCODE_DDY:
+   case TGSI_OPCODE_DDY_FINE:
+   case TGSI_OPCODE_RET:
+   case TGSI_OPCODE_SAMPLE:
+   case TGSI_OPCODE_SAMPLE_B:
+   case TGSI_OPCODE_SAMPLE_C:
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+   case TGSI_OPCODE_SAMPLE_D:
+   case TGSI_OPCODE_SAMPLE_I:
+   case TGSI_OPCODE_SAMPLE_L:
+   case TGSI_OPCODE_SVIEWINFO:
+   case TGSI_OPCODE_EMIT:
+   case TGSI_OPCODE_ENDPRIM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the properties of ttn_compile_init(); any other must be 0 */
+static bool
+ttn_property_ok(mesa_shader_stage stage, unsigned property, unsigned value)
+{
+   switch (property) {
+   case TGSI_PROPERTY_FS_DEPTH_LAYOUT:
+      return value <= TGSI_FS_DEPTH_LAYOUT_UNCHANGED;
+   case TGSI_PROPERTY_GS_INPUT_PRIM:
+      return stage != MESA_SHADER_GEOMETRY ||
+             (value <= MESA_PRIM_TRIANGLES_ADJACENCY &&
+              value != MESA_PRIM_QUADS && value != MESA_PRIM_QUAD_STRIP &&
+              value != MESA_PRIM_POLYGON);
+   case TGSI_PROPERTY_GS_OUTPUT_PRIM:
+      return stage != MESA_SHADER_GEOMETRY ||
+             value == MESA_PRIM_POINTS || value == MESA_PRIM_LINE_STRIP ||
+             value == MESA_PRIM_TRIANGLE_STRIP;
+   case TGSI_PROPERTY_FS_COLOR0_WRITES_ALL_CBUFS:
+   case TGSI_PROPERTY_FS_COORD_ORIGIN:
+   case TGSI_PROPERTY_FS_COORD_PIXEL_CENTER:
+   case TGSI_PROPERTY_VS_WINDOW_SPACE_POSITION:
+   case TGSI_PROPERTY_NEXT_SHADER:
+   case TGSI_PROPERTY_VS_BLIT_SGPRS_AMD:
+   case TGSI_PROPERTY_CS_FIXED_BLOCK_WIDTH:
+   case TGSI_PROPERTY_CS_FIXED_BLOCK_HEIGHT:
+   case TGSI_PROPERTY_CS_FIXED_BLOCK_DEPTH:
+   case TGSI_PROPERTY_CS_USER_DATA_COMPONENTS_AMD:
+   case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+   case TGSI_PROPERTY_LEGACY_MATH_RULES:
+   case TGSI_PROPERTY_GS_MAX_OUTPUT_VERTICES:
+   case TGSI_PROPERTY_GS_INVOCATIONS:
+      return true;
+   default:
+      return value == 0;
+   }
+}
+
+static bool
+ttn_src_ok(const struct tgsi_shader_info *scan,
+           const struct tgsi_full_src_register *src,
+           char *reason, size_t reason_size)
+{
+   const unsigned file = src->Register.File;
+   const unsigned index = src->Register.Index;
+
+   switch (file) {
+   case TGSI_FILE_NULL:
+   case TGSI_FILE_TEMPORARY:
+   case TGSI_FILE_ADDRESS:
+   case TGSI_FILE_IMMEDIATE:
+   case TGSI_FILE_CONSTANT:
+   case TGSI_FILE_SAMPLER:
+   case TGSI_FILE_SAMPLER_VIEW:
+   case TGSI_FILE_IMAGE:
+   case TGSI_FILE_BUFFER:
+      return true;
+   case TGSI_FILE_SYSTEM_VALUE:
+      if (index >= PIPE_MAX_SHADER_INPUTS ||
+          !ttn_system_value_ok(scan->system_value_semantic_name[index])) {
+         snprintf(reason, reason_size, "system value SV[%u]", index);
+         return false;
+      }
+      return true;
+   case TGSI_FILE_OUTPUT:
+      if (scan->processor != MESA_SHADER_FRAGMENT) {
+         snprintf(reason, reason_size, "read of OUT[%u]", index);
+         return false;
+      }
+      return true;
+   case TGSI_FILE_INPUT:
+      if (scan->processor == MESA_SHADER_GEOMETRY &&
+          index < PIPE_MAX_SHADER_INPUTS &&
+          scan->input_semantic_name[index] != TGSI_SEMANTIC_PRIMID &&
+          (!src->Register.Dimension || src->Register.Indirect)) {
+         snprintf(reason, reason_size,
+                  "geometry shader input IN[%u] without a vertex index "
+                  "or with a relative register index", index);
+         return false;
+      }
+      return true;
+   default:
+      snprintf(reason, reason_size, "source register file %u", file);
+      return false;
+   }
+}
+
+bool
+tgsi_to_nir_supported(const void *tgsi_tokens, char *reason, size_t reason_size)
+{
+   struct tgsi_parse_context parser;
+   struct tgsi_shader_info scan;
+   char dummy[1];
+   bool ok = true;
+
+   if (!reason || !reason_size) {
+      reason = dummy;
+      reason_size = sizeof(dummy);
+   }
+   reason[0] = '\0';
+
+   if (!tgsi_tokens || tgsi_parse_init(&parser, tgsi_tokens) != TGSI_PARSE_OK) {
+      snprintf(reason, reason_size, "no TGSI");
+      return false;
+   }
+
+   tgsi_scan_shader(tgsi_tokens, &scan);
+   const mesa_shader_stage stage = scan.processor;
+   if (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_GEOMETRY &&
+       stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
+      snprintf(reason, reason_size, "shader stage %u", stage);
+      tgsi_parse_free(&parser);
+      return false;
+   }
+
+   for (unsigned i = 0; i < TGSI_PROPERTY_COUNT; i++) {
+      if (!ttn_property_ok(stage, i, scan.properties[i])) {
+         snprintf(reason, reason_size, "property %s = %u",
+                  tgsi_property_names[i], scan.properties[i]);
+         tgsi_parse_free(&parser);
+         return false;
+      }
+   }
+
+   while (ok && !tgsi_parse_end_of_tokens(&parser)) {
+      tgsi_parse_token(&parser);
+
+      if (parser.FullToken.Token.Type == TGSI_TOKEN_TYPE_DECLARATION) {
+         const struct tgsi_full_declaration *decl = &parser.FullToken.FullDeclaration;
+         const unsigned name = decl->Semantic.Name;
+         const unsigned sindex = decl->Semantic.Index;
+
+         switch (decl->Declaration.File) {
+         case TGSI_FILE_TEMPORARY:
+         case TGSI_FILE_ADDRESS:
+         case TGSI_FILE_SYSTEM_VALUE:
+         case TGSI_FILE_BUFFER:
+         case TGSI_FILE_IMAGE:
+         case TGSI_FILE_SAMPLER:
+         case TGSI_FILE_CONSTANT:
+            break;
+         case TGSI_FILE_SAMPLER_VIEW:
+            if (decl->SamplerView.Resource >= TGSI_TEXTURE_UNKNOWN) {
+               snprintf(reason, reason_size, "sampler view of an unknown target");
+               ok = false;
+            }
+            break;
+         case TGSI_FILE_INPUT:
+            if (decl->Declaration.Interpolate &&
+                decl->Interp.Interpolate > TGSI_INTERPOLATE_COLOR) {
+               ok = false;
+            } else if (stage == MESA_SHADER_FRAGMENT) {
+               ok = name == TGSI_SEMANTIC_FACE || name == TGSI_SEMANTIC_POSITION ||
+                    name == TGSI_SEMANTIC_PCOORD || ttn_varying_semantic_ok(name, sindex);
+            } else if (stage == MESA_SHADER_GEOMETRY) {
+               /* Per-vertex vec4 inputs. The scalar or compact-array
+                * varyings would not match the previous stage's outputs.
+                */
+               ok = ttn_varying_semantic_ok(name, sindex) &&
+                    name != TGSI_SEMANTIC_CLIPDIST && name != TGSI_SEMANTIC_PSIZE &&
+                    name != TGSI_SEMANTIC_FOG && name != TGSI_SEMANTIC_LAYER &&
+                    name != TGSI_SEMANTIC_VIEWPORT_INDEX &&
+                    name != TGSI_SEMANTIC_TESSINNER && name != TGSI_SEMANTIC_TESSOUTER;
+            }
+            if (!ok)
+               snprintf(reason, reason_size, "input semantic %s[%u]",
+                        name < TGSI_SEMANTIC_COUNT ? tgsi_semantic_names[name] : "?",
+                        sindex);
+            break;
+         case TGSI_FILE_OUTPUT:
+            if (stage == MESA_SHADER_FRAGMENT) {
+               ok = name == TGSI_SEMANTIC_COLOR || name == TGSI_SEMANTIC_POSITION ||
+                    name == TGSI_SEMANTIC_STENCIL || name == TGSI_SEMANTIC_SAMPLEMASK;
+            } else {
+               ok = ttn_varying_semantic_ok(name, sindex);
+            }
+            if (!ok)
+               snprintf(reason, reason_size, "output semantic %s[%u]",
+                        name < TGSI_SEMANTIC_COUNT ? tgsi_semantic_names[name] : "?",
+                        sindex);
+            break;
+         default:
+            snprintf(reason, reason_size, "declaration of register file %u",
+                     decl->Declaration.File);
+            ok = false;
+            break;
+         }
+      } else if (parser.FullToken.Token.Type == TGSI_TOKEN_TYPE_INSTRUCTION) {
+         const struct tgsi_full_instruction *inst = &parser.FullToken.FullInstruction;
+         const unsigned op = inst->Instruction.Opcode;
+
+         if (!ttn_opcode_ok(op) ||
+             ((op == TGSI_OPCODE_EMIT || op == TGSI_OPCODE_ENDPRIM) &&
+              (stage != MESA_SHADER_GEOMETRY ||
+               inst->Src[0].Register.File != TGSI_FILE_IMMEDIATE ||
+               inst->Src[0].Register.Indirect))) {
+            snprintf(reason, reason_size, "opcode %s", tgsi_get_opcode_name(op));
+            ok = false;
+            break;
+         }
+         if (inst->Instruction.Texture &&
+             inst->Texture.Texture >= TGSI_TEXTURE_UNKNOWN &&
+             op != TGSI_OPCODE_SAMPLE && op != TGSI_OPCODE_SAMPLE_B &&
+             op != TGSI_OPCODE_SAMPLE_C && op != TGSI_OPCODE_SAMPLE_C_LZ &&
+             op != TGSI_OPCODE_SAMPLE_D && op != TGSI_OPCODE_SAMPLE_I &&
+             op != TGSI_OPCODE_SAMPLE_L && op != TGSI_OPCODE_SVIEWINFO) {
+            snprintf(reason, reason_size, "%s of an unknown texture target",
+                     tgsi_get_opcode_name(op));
+            ok = false;
+            break;
+         }
+         for (unsigned i = 0; ok && i < inst->Instruction.NumSrcRegs; i++)
+            ok = ttn_src_ok(&scan, &inst->Src[i], reason, reason_size);
+         for (unsigned i = 0; ok && i < inst->Instruction.NumDstRegs; i++) {
+            const unsigned file = inst->Dst[i].Register.File;
+            if (file == TGSI_FILE_TEMPORARY || file == TGSI_FILE_OUTPUT ||
+                file == TGSI_FILE_ADDRESS)
+               continue;
+            if ((file == TGSI_FILE_BUFFER || file == TGSI_FILE_IMAGE) &&
+                op == TGSI_OPCODE_STORE)
+               continue;
+            snprintf(reason, reason_size, "%s writes register file %u",
+                     tgsi_get_opcode_name(op), file);
+            ok = false;
+         }
+         if (ok && (op == TGSI_OPCODE_LOAD || op == TGSI_OPCODE_STORE)) {
+            const unsigned file = op == TGSI_OPCODE_LOAD ?
+               inst->Src[0].Register.File : inst->Dst[0].Register.File;
+            if ((file != TGSI_FILE_BUFFER && file != TGSI_FILE_IMAGE) ||
+                (file == TGSI_FILE_IMAGE && inst->Memory.Texture >= TGSI_TEXTURE_UNKNOWN)) {
+               snprintf(reason, reason_size, "%s on register file %u",
+                        tgsi_get_opcode_name(op), file);
+               ok = false;
+            }
+         }
+      }
+   }
+
+   tgsi_parse_free(&parser);
+   return ok;
 }

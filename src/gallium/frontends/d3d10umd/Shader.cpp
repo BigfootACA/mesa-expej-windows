@@ -42,6 +42,7 @@
 #include "Format.h"
 
 #include "tgsi/tgsi_ureg.h"
+#include "tgsi/tgsi_parse.h"
 #include "nir/tgsi_to_nir.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -95,9 +96,35 @@ CreateShaderState(Device *pDevice,
 
    if (!(pipe->screen->shader_caps[processor].supported_irs &
          (1 << PIPE_SHADER_IR_TGSI))) {
+      /* No code: a stream output only geometry shader (see GsSetShader),
+       * nothing to translate. */
+      if (!state->tokens)
+         return NULL;
+      /* tgsi_to_nir() aborts the process on what it cannot translate;
+       * fail the creation instead, the caller reports it. */
+      char why[160];
+      if (tgsi_get_processor_type(state->tokens) != (unsigned)processor) {
+         sunxi_trace_printf("SUNXI_UMD: %s shader made from %s code\n",
+                            _mesa_shader_stage_to_abbrev(processor),
+                            _mesa_shader_stage_to_abbrev((mesa_shader_stage)
+                               tgsi_get_processor_type(state->tokens)));
+         return NULL;
+      }
+      if (!tgsi_to_nir_supported(state->tokens, why, sizeof why)) {
+         sunxi_trace_printf("SUNXI_UMD: %s shader not translatable to NIR: %s\n",
+                            _mesa_shader_stage_to_abbrev(processor), why);
+         return NULL;
+      }
       nir_shader *nir = (nir_shader *)tgsi_to_nir(state->tokens, pipe->screen, false);
       if (!nir)
          return NULL;
+      /* Stream output: as the GLSL linker describes it, nir->xfb_info. */
+      if (!tgsi_to_nir_add_stream_output(nir, &state->stream_output)) {
+         sunxi_trace_printf("SUNXI_UMD: %s shader: stream output not describable\n",
+                            _mesa_shader_stage_to_abbrev(processor));
+         ralloc_free(nir);
+         return NULL;
+      }
       nir_shader_intrinsics_pass(nir, LowerVertexIdZeroBase,
                                  nir_metadata_control_flow, NULL);
       /* The translation from TGSI samples every texture with the sampler of
@@ -870,7 +897,8 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
    pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping, &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_VERTEX, &pShader->state);
-
+   if (!pShader->handle)
+      SetError(hDevice, E_OUTOFMEMORY);
 }
 
 
@@ -1007,6 +1035,8 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping, &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
+   if (!pShader->handle)
+      SetError(hDevice, E_OUTOFMEMORY);
 }
 
 
@@ -1180,6 +1210,18 @@ CreateGeometryShaderWithStreamOutputCommon(
       pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                     pShader->output_mapping,
                                                     &pShader->tex_slots);
+      /* Stream output of a vertex shader's code (no geometry shader): a
+       * driver that takes NIR cannot run vertex shader code as a geometry
+       * shader. Take the path of a stream output without code instead,
+       * which resolves the registers against the bound vertex shader. */
+      if (pShader->state.tokens &&
+          tgsi_get_processor_type(pShader->state.tokens) != MESA_SHADER_GEOMETRY &&
+          !(pipe->screen->shader_caps[MESA_SHADER_GEOMETRY].supported_irs &
+            (1 << PIPE_SHADER_IR_TGSI))) {
+         ureg_free_tokens(pShader->state.tokens);
+         pShader->state.tokens = NULL;
+         memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+      }
    }
    pShader->output_resolved = (pShader->state.tokens != NULL);
 
@@ -1237,6 +1279,9 @@ CreateGeometryShaderWithStreamOutputCommon(
    }
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state);
+   /* Without code there is no shader state to make (see GsSetShader). */
+   if (pShader->state.tokens && !pShader->handle)
+      SetError(hDevice, E_OUTOFMEMORY);
 }
 
 
@@ -1412,7 +1457,8 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
                                                  &pShader->tex_slots);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_FRAGMENT, &pShader->state);
-
+   if (!pShader->handle)
+      SetError(hDevice, E_OUTOFMEMORY);
 }
 
 
