@@ -584,6 +584,12 @@ struct native_resource {
    unsigned write_maps, texture_maps;
    bool pristine_clear, pending_clear, stream_upload, twiddled, depth_texture, scanout_fbc;
    bool legacy_linear_scanout, compress_on_clear;
+   /* A GPU job was given bo's address (a UBO / SSBO binding, a constant
+    * buffer too large to copy into the draw, a copy source). Until then a
+    * constant buffer is only ever read by the CPU, at draw time
+    * (native_emit_draw_locked copies it into the draw), so a CPU map of it
+    * need not wait for the GPU: see native_cpu_only_constants(). */
+   bool gpu_reads_address;
    /* The CPU mapping of bo is cached (Windows): see native_sync_cpu_cached(). */
    bool cpu_cached;
    /* bo is one physically contiguous run of pages (Windows), which the
@@ -2427,6 +2433,24 @@ static bool native_can_replace_texture_storage(const struct native_resource *res
            native_can_cache_texture(res, res->bo.size)));
 }
 
+/*
+ * A dynamic constant buffer whose address no GPU job has been given: the
+ * GPU never writes it (D3D dynamic resources are GPU read-only) and never
+ * reads it either (each draw copied its contents when it was recorded), so
+ * the CPU may map it while draws are pending. Until 1.0.0.188 each
+ * Map(WRITE_DISCARD) of one submitted the batch and waited for the GPU: one
+ * render pass and one wait per object (AIO D3D11 Draw 128..2048: 0-2 fps).
+ */
+static bool native_cpu_only_constants(const struct native_resource *res)
+{
+   const struct pipe_resource *r = &res->base;
+   return r->target == PIPE_BUFFER && (r->bind & PIPE_BIND_CONSTANT_BUFFER) &&
+          !(r->bind & ~PIPE_BIND_CONSTANT_BUFFER) &&
+          (r->usage == PIPE_USAGE_DYNAMIC || r->usage == PIPE_USAGE_STREAM) &&
+          !(r->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
+          !res->gpu_reads_address && res->bo.map;
+}
+
 static bool native_replace_resource_storage_locked(struct native_screen *screen,
                                                     struct native_resource *res)
 {
@@ -2665,7 +2689,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    bool vertex_read = (usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_READ &&
                       (resource->bind & vertex_input) && !(resource->bind & ~vertex_input);
    bool concurrent_buffer_map = resource->target == PIPE_BUFFER &&
-                                ((usage & PIPE_MAP_UNSYNCHRONIZED) || vertex_read);
+                                ((usage & PIPE_MAP_UNSYNCHRONIZED) || vertex_read ||
+                                 native_cpu_only_constants(res));
    /* A full upload into private storage that has never been addressed by
     * a GPU job cannot conflict with the current batch or its predecessors. */
    bool full_upload = (usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_WRITE &&
@@ -3063,6 +3088,7 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
    if (buffer != (dst->target == PIPE_BUFFER) ||
        !native_owns_resource(ctx->screen, src) || !native_owns_resource(ctx->screen, dst))
       return;
+   ((struct native_resource *)src)->gpu_reads_address = true;
    native_sync_cpu_cached(ctx->screen, src);
    native_sync_cpu_cached(ctx->screen, dst);
    unsigned cpp = buffer ? 1 : util_format_get_blocksize(src->format);
@@ -5978,6 +6004,8 @@ native_bind_buffer(struct pipe_context *base, struct native_uniform_buffer *bind
    pipe_resource_reference(&binding->buffer, valid ? resource : NULL);
    binding->offset = valid ? offset : 0;
    binding->size = valid ? size : 0;
+   if (valid)
+      ((struct native_resource *)resource)->gpu_reads_address = true;
 }
 
 static void native_set_constants(struct pipe_context *base, mesa_shader_stage shader, unsigned index,
@@ -6072,7 +6100,8 @@ static uint64_t native_uniform_address(const struct native_uniforms *uniforms,
 {
    if (uniforms->dwords == inline_dwords)
       return inline_address;
-   const struct native_resource *resource = (const struct native_resource *)uniforms->buffer;
+   struct native_resource *resource = (struct native_resource *)uniforms->buffer;
+   resource->gpu_reads_address = true;
    return resource->bo.address + uniforms->offset;
 }
 
