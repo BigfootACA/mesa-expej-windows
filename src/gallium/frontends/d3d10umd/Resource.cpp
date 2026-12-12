@@ -1392,13 +1392,22 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       priv.vidpn_source_id = isPrimary ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0u;
       priv.size_bytes = sz;
       /*
-       * Blt-model presents do not need a token on the back buffer: the KMD
-       * (sunxi_gpu 1.0.0.59+) copies from the back buffer's own allocation,
-       * which SunxiWddmSyncResourceToAlloc fills through pfnLockCb, into the
-       * redirection staging surface in DxgkDdiPatch. A token would only add
-       * a second full-frame copy into the share store on every present.
+       * The back buffer of a blt-model swap chain (DISCARD, SEQUENTIAL) is
+       * not shared, but it gets a token as well: its frames then go to the
+       * share store instead of its allocation, and the kernel driver's
+       * present blt reads them there. Reading the allocation took it 65 ms
+       * for a 1920x1080 frame (127 MB/s; 1.0.0.165, where the token was
+       * left out to save a copy that no longer exists).
+       * C:\ProgramData\sunxi\bltalloc brings the allocation back. Not for a
+       * primary: its allocation is what the kernel driver shows.
        */
-      priv.share_token = isShared ? SunxiNewShareToken() : 0u;
+      static volatile LONG s_bltAlloc = -1;
+      if (s_bltAlloc < 0) {
+         InterlockedExchange(&s_bltAlloc,
+            GetFileAttributesA("C:\\ProgramData\\sunxi\\bltalloc") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+      }
+      const bool bltToken = isPresent && !isPrimary && s_bltAlloc == 0;
+      priv.share_token = (isShared || bltToken) ? SunxiNewShareToken() : 0u;
       /* Direct scan-out: the field then carries the key that names this
        * primary to the kernel driver, which keeps no share store for it. */
       uint64_t scanoutKey = 0;
