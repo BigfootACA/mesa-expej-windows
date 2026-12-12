@@ -285,6 +285,10 @@ struct Resource
    bool wddm_dirty;
    /* Swap chain buffer (BIND_PRESENT): published at Present only, never mid-frame. */
    bool wddm_present;
+   /* Large UpdateSubresource calls seen (saturates): the second one moves a
+    * render target texture into storage the CPU writes directly
+    * (Resource.cpp, SunxiUploadTarget). */
+   unsigned char sunxi_big_uploads;
 };
 
 

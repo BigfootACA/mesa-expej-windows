@@ -2465,6 +2465,85 @@ ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,      // IN
 
 
 /*
+ * A texture that is a render target and a shader resource gets storage made
+ * for the GPU to render into: compressed where the driver can (PowerVR: frame
+ * buffer compression), in an order of texels the CPU cannot write in place.
+ * An UpdateSubresource of such a texture goes through a temporary image and
+ * GPU copies in and out of it: 15 ms for 1820x980 texels on the A733, of
+ * which the copy from the application's memory is 3. DWM takes the surface
+ * of every blt-model window that way, each frame.
+ *
+ * The second large update moves the texture into an image made for being
+ * written by the CPU and sampled (PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY:
+ * rows of texels, not compressed), which the update then maps directly. It
+ * stays a render target. Its views follow (SunxiResourceReplaceImage).
+ * C:\ProgramData\sunxi\uploadkeep turns this off, to compare.
+ */
+static void
+SunxiUploadTarget(Device *pDevice, Resource *pResource, unsigned level, const struct pipe_box *box)
+{
+   struct pipe_resource *old = pResource->resource;
+   const unsigned target_bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+   if (!old || old->target != PIPE_TEXTURE_2D || old->last_level || old->array_size > 1 ||
+       old->nr_samples > 1 || old->nr_storage_samples > 1 || old->bind != target_bind ||
+       (old->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) ||
+       util_format_get_blocksize(old->format) != 4 || util_format_is_depth_or_stencil(old->format) ||
+       util_format_is_compressed(old->format) ||
+       (uint64_t)box->width * box->height < 256u * 256u ||
+       pResource->wddm_primary || pResource->wddm_shared || pResource->wddm_opened ||
+       pResource->wddm_present || pResource->sunxi_alias || pResource->sunxi_alias_registered ||
+       pResource->share_token || pResource->scanout_key || pResource->scanout_swap) {
+      return;
+   }
+   if (pResource->sunxi_big_uploads >= 2) {
+      return;   /* tried at the second one */
+   }
+   if (++pResource->sunxi_big_uploads < 2) {
+      return;   /* one upload is how a texture gets its first contents */
+   }
+   static volatile LONG s_keep = -1;
+   if (s_keep < 0) {
+      InterlockedExchange(&s_keep,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\uploadkeep") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+   }
+   if (s_keep || SunxiDeviceLost(pDevice)) {
+      return;
+   }
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_screen *screen = pipe->screen;
+   struct pipe_resource templat = *old;
+   templat.next = NULL;
+   templat.screen = screen;
+   templat.flags |= PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+   struct pipe_resource *image = screen->resource_create(screen, &templat);
+   static volatile LONG s_lines;
+   const bool whole = !box->x && !box->y && (unsigned)box->width == old->width0 &&
+                      (unsigned)box->height == old->height0;
+   if (image && !whole) {
+      /* The texels outside the box stay what they are. */
+      struct pipe_box all;
+      u_box_2d(0, 0, old->width0, old->height0, &all);
+      pipe->resource_copy_region(pipe, image, 0, 0, 0, 0, old, 0, &all);
+   }
+   const bool moved = image && SunxiResourceReplaceImage(pDevice, pResource, image);
+   if (image && !moved) {
+      pipe_resource_reference(&image, NULL);
+   }
+   if (InterlockedIncrement(&s_lines) <= 16) {
+      sunxi_trace_printf("UPTIME pid=%lu texture %ux%u %s after its second large update "
+                         "(level %u box %d,%d %dx%d): %s\n",
+                         GetCurrentProcessId(), templat.width0, templat.height0,
+                         util_format_short_name(templat.format), level,
+                         box->x, box->y, box->width, box->height,
+                         moved ? (whole ? "moved to an image for CPU uploads"
+                                        : "moved to an image for CPU uploads, contents copied")
+                               : image ? "stays (mapped)" : "stays (no image)");
+   }
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * ResourceUpdateSubResourceUP --
@@ -2512,6 +2591,11 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
       box.depth  = pDstBox->back   - pDstBox->front;
    } else {
       subResourceBox(dst_resource, DstSubResource, &level, &box);
+   }
+
+   if (!pDstResource->buffer) {
+      SunxiUploadTarget(pDevice, pDstResource, level, &box);
+      dst_resource = pDstResource->resource;
    }
 
    struct pipe_transfer *transfer;
