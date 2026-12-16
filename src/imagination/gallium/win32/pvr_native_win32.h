@@ -89,12 +89,44 @@ void pvr_native_os_sync_map(void *addr);
  * of pages below 4 GiB, for a primary the display engine scans out of the
  * buffer itself (it has no IOMMU). Creation fails if there is no such run. */
 #define PVR_NATIVE_BO_CONTIGUOUS (1ull << 62)
+/* With PVR_NATIVE_BO_CONTIGUOUS: for an engine behind the IOMMU (the G2D),
+ * not the display engine: SUNXI_GPU_BO_FLAG_IOMMU_OK. */
+#define PVR_NATIVE_BO_ENGINE (1ull << 61)
+#define PVR_NATIVE_BO_VE_INPUT (1ull << 60) /* physical, below 4 GiB */
 /* The primary named key (the d3d10umd frontend picks it) is shown from this
  * buffer from its next flip on; handle 0 takes that away. Returns 0, or 1 if
  * handle is 0 and pages that were bound to key are still on screen (the
  * buffer cannot be freed yet: ask again), or -errno. */
 int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
                                uint32_t pitch);
+/* Zero-copy surfaces (sunxi_gpu_uapi.h "Shared surfaces"). Export: offer this
+ * process's buffer under a surface's share token. Import: a new buffer handle
+ * (GEM-closed like any other) on the pages offered under token; GPU-only, it
+ * has no CPU mapping. 0 or -errno. */
+int pvr_native_os_share_export(uint32_t handle, uint64_t token);
+/* True when C:\ProgramData\sunxi\<name> exists (a switch for all processes). */
+bool pvr_native_os_switch(const char *name);
+int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size);
+int pvr_native_os_shared_token(uint32_t global_share, uint64_t *token, uint32_t *pitch);
+void pvr_native_os_addr_report(const char *tag, const void *addr);
+struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, size_t offset,
+                                                unsigned format, unsigned width,
+                                                unsigned height, unsigned stride);
+bool pvr_native_resource_bo_info(struct pipe_resource *resource, uint32_t *handle, uint64_t *size,
+                                 unsigned *stride);
+/* D3D11 video (d3d10umd sunxi_dxva_h264.c, which repeats these declarations:
+ * it does not include this file). A sunxi_gpu escape on the driver's adapter,
+ * for the decoder's own buffers and the video engine: only BO_CREATE,
+ * BO_DESTROY, BO_CPU_MAP, BO_CPU_UNMAP, BO_SYNC, ACCEL_QUERY and
+ * ACCEL_VE_H264, never on a BO of the driver. Returns the NTSTATUS (0 = done;
+ * STATUS_DEVICE_REMOVED without an adapter). */
+int32_t pvr_native_os_escape(uint32_t op, void *data, uint32_t size);
+/* The CPU mapping of a BO of the driver (pvr_native_resource_bo_info's
+ * handle), from the start of the BO; NULL if it fails. Shared and counted
+ * like pvr_native_os_mmap: end it with pvr_native_os_munmap, keep a cached
+ * buffer coherent with pvr_native_os_sync_map. */
+void *pvr_native_os_bo_map(uint32_t handle);
+uint64_t pvr_native_os_sync_seq(uint32_t handle);
 /* pipe_resource::flags of a primary the d3d10umd frontend would like shown
  * from its own storage (PIPE_RESOURCE_FLAG_DRV_PRIV). The frontend repeats
  * this value and the two declarations below: it does not include this file. */
@@ -102,6 +134,11 @@ int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, ui
 /* With it: no such storage, no resource (the frontend asks again later for a
  * primary that did not get it, and does not want an ordinary image then). */
 #define PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY (1 << 13)
+/* A zero-copy surface: one run for the G2D, which translates through the
+ * IOMMU, so scattered pages at an IOVA serve (PVR_NATIVE_BO_ENGINE); the
+ * physical runs stay for the display engine's primaries. */
+#define PVR_NATIVE_RESOURCE_FLAG_ENGINE (1 << 14)
+#define PVR_NATIVE_RESOURCE_FLAG_VE_INPUT (1 << 15)
 struct pipe_context;
 struct pipe_resource;
 struct pipe_screen;
@@ -110,9 +147,36 @@ bool pvr_native_owns_screen(const struct pipe_screen *screen);
 bool pvr_native_scanout_capable(const struct pipe_resource *resource);
 bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
 int pvr_native_scanout_release(uint64_t key);
+/* Zero-copy surfaces (docs/bringup/zero-copy-surfaces.md). Export: make the
+ * 2D texture linear and uncompressed and offer its pages under token. Present:
+ * the GPU is done and every pixel is in the offered pages (re-offers new pages
+ * after a layout change). Import: a GPU-only texture on the pages offered under
+ * token, with the stride the WDDM allocation gives; NULL if any of it fails.
+ * The frontend repeats these declarations: it does not include this file. */
+bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token);
+bool pvr_native_share_present(struct pipe_context *ctx, struct pipe_resource *resource);
+bool pvr_native_share_flush(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token, uint64_t *seq);
+bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *resource);
+void pvr_native_share_set_explicit(struct pipe_resource *resource);
+bool pvr_native_draw_copy(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src);
+bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src);
+struct pipe_resource *pvr_native_share_import(struct pipe_screen *screen, const struct pipe_resource *templ,
+                                              uint64_t token, unsigned stride);
+/* GPU-written presents (kernel driver SUNXI_WDDM_SHARE_ESC_GPUDST). */
+struct pipe_resource *pvr_native_gpu_target_import(struct pipe_screen *screen, const struct pipe_resource *templ,
+                                                   uint64_t token, unsigned stride);
+bool pvr_native_gpu_target_copy(struct pipe_context *ctx, struct pipe_resource *resource, unsigned dst_x, unsigned dst_y,
+                                struct pipe_resource *target, uint64_t *seq);
 /* Since the process started: jobs sent, waits for jobs, microseconds in
  * those waits, waits that slept in the kernel driver. */
 void pvr_native_os_stats(uint64_t stats[4]);
+/* GPU engine time for the OS (sunxi_gpu_uapi.h SUNXI_GPU_TRACK_CMD). Supported:
+ * the kernel driver holds tracking packets (DEV_QUERY SUNXI_GPU_DEV_CAP_TRACK)
+ * and C:\ProgramData\sunxi\notrack does not exist (read once per process).
+ * Seq: the newest job sequence submitted for WDDM node 0 (3D), 1 (compute)
+ * or 2 (copy), 0 = none. The d3d10umd frontend repeats these declarations. */
+bool pvr_native_os_track_supported(void);
+uint64_t pvr_native_os_track_seq(unsigned node);
 int pvr_native_os_close(int fd);
 int pvr_native_os_fcntl(int fd, int cmd, int arg);
 int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count,

@@ -51,7 +51,35 @@ typedef enum {
     SunxiGpuEscAccelQuery         = 31, /* which 2D / video engines are bound (always allowed), see "Accelerators" below */
     SunxiGpuEscAccelG2d           = 32, /* one G2D operation between SUNXI_GPU_BO_FLAG_CONTIGUOUS BOs */
     SunxiGpuEscScanoutBind        = 33, /* scan a primary out of a BO, see "Direct scan-out" below (STATUS_NOT_SUPPORTED before 1.0.0.159) */
+    SunxiGpuEscAccelVeH264        = 34, /* one H.264 slice decoded into SUNXI_GPU_BO_FLAG_CONTIGUOUS BOs, see "Accelerators" below */
+    SunxiGpuEscBoExport           = 35, /* offer an own BO under a surface's share token (STATUS_NOT_SUPPORTED before 1.0.0.190) */
+    SunxiGpuEscBoImport           = 36, /* a GPU-only alias of the BO offered under a share token, see "Shared surfaces" below */
+    /* 37: SUNXI_WDDM_SHARE_ESC_QUERY (reply bits only), 38: SUNXI_WDDM_SHARE_ESC_WAITCOPY, 39: _GPUDST, 40: _GDIPAGES; see sunxi_wddm_alloc_priv.h */
+    SunxiGpuEscAccelVeHevc        = 41, /* one HEVC slice segment decoded into BOs, see ACCEL_VE_HEVC below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeMpeg12      = 42, /* one MPEG-1/2 picture decoded into BOs, see ACCEL_VE_MPEG12 below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeVp8         = 43, /* one VP8 frame decoded into BOs, see ACCEL_VE_VP8 below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeMpeg4       = 44, /* one MPEG-4 / H.263 packet decoded into BOs, see ACCEL_VE_MPEG4 below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeJpeg        = 45, /* one JPEG picture decoded into a BO, see ACCEL_VE_JPEG below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeVp9         = 46, /* one VP9 frame decoded into BOs, see ACCEL_VE_VP9 below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelVeVc1         = 47, /* one VC-1 picture or field decoded into BOs, see ACCEL_VE_VC1 below (STATUS_NOT_SUPPORTED before it) */
+    SunxiGpuEscAccelDiQuery      = 48,
+    SunxiGpuEscAccelDiOpen       = 49,
+    SunxiGpuEscAccelDiClose      = 50,
+    SunxiGpuEscAccelDi           = 51,
+    SunxiGpuEscAccelVeEncode      = 52, /* linear NV12 from a caller-owned BO */
 } SUNXI_GPU_ESC_OP;
+
+/*
+ * Shared surfaces (zero-copy). The process that creates a shareable surface
+ * (a WDDM allocation with a share token: shared resources, swap-chain
+ * buffers) EXPORTs the BO that holds its pixels under that token. A process
+ * that created or opened the allocation may IMPORT it: it gets its own BO
+ * handle on the same pages, which it maps into its own GPU address space
+ * (VM_MAP) but not into its CPU address space (BO_CPU_MAP refuses it). The
+ * pages live until the exporter and every importer destroyed their handles;
+ * a destroyed exporter withdraws the offer. Exporting again under the same
+ * token (the surface got new pages) moves the offer.
+ */
 
 /*
  * ORPHAN_RELEASE. When the device stops (driver update, restart, removal),
@@ -91,6 +119,27 @@ typedef enum {
 
 #define SUNXI_GPU_SUBMIT_FLAG_COMBINED_GEOM_FRAG (1u << 0)
 #define SUNXI_GPU_SUBMIT_FLAG_FRAG_PR            (1u << 1)
+/*
+ * WAIT_LIST (kernel drivers with SUNXI_GPU_DEV_CAP_WAIT_LIST, 1.0.0.347+): a
+ * SUNXI_GPU_ESC_WAIT_LIST follows SUNXI_GPU_ESC_SUBMIT and precedes the
+ * command payloads. The job waits on the GPU for every fence in it as well
+ * as for wait_fence, so the user-mode driver need not wait on the CPU for
+ * fences of other firmware queues. A kernel driver without the capability
+ * would take the list for command bytes: never set the flag for it.
+ */
+#define SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST          (1u << 2)
+#define SUNXI_GPU_SUBMIT_MAX_WAITS               8u
+/*
+ * BATCH (kernel drivers with SUNXI_GPU_DEV_CAP_BATCH, 1.0.0.349+): for a
+ * single-queue job (not COMBINED_GEOM_FRAG), cmd_bytes holds several commands
+ * of frag_bytes each, which go into the client CCB back to back behind one
+ * kick; the firmware runs them in order. There is no fragment payload and
+ * the job's fence signals after the last command. cmd_bytes may then be up
+ * to SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES.
+ */
+#define SUNXI_GPU_SUBMIT_FLAG_BATCH              (1u << 3)
+#define SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES         8192u
+#define SUNXI_GPU_SUBMIT_BATCH_MAX_CMDS          16u
 
 typedef struct {
     uint32_t magic;
@@ -100,6 +149,16 @@ typedef struct {
     uint32_t payload_bytes;
     uint32_t reserved;
 } SUNXI_GPU_ESC_HEADER;
+
+/* VE2 input is a BO slice. Mapping ID zero performs a pin/layout check
+ * without starting the encoder. No physical or GPU addresses cross the ABI. */
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t bo_handle, offset, stride, rows;
+    uint32_t width, height, qp, flags;
+    uint64_t mapping_id;
+    uint32_t bitstream_bytes, header_bytes;
+} SUNXI_GPU_ESC_VE_ENCODE;
 
 /* 1. DEV_QUERY */
 typedef struct {
@@ -137,9 +196,11 @@ typedef struct {
 /*
  * One physically contiguous run of pages (at most 64 MiB; creation fails
  * instead of falling back to scattered pages). The PowerVR never needs this,
- * it has an MMU. The G2D and the Cedar video engine run without an IOMMU and
- * take physical addresses, so they can only work on such BOs; so can a DE352
- * overlay plane (SUNXI_GPU_ESC_PLANE_ITEM::phys_addr). The BO is otherwise an
+ * it has an MMU. The G2D takes engine addresses of such BOs only (physical,
+ * or the IOVA of scattered pages, see IOMMU_OK); so does a DE352 overlay
+ * plane (SUNXI_GPU_ESC_PLANE_ITEM::phys_addr), and so does the Cedar video
+ * engine unless SunxiGpuEscAccelQuery reports SUNXI_GPU_ACCEL_VE_FLAG_IOMMU
+ * (then it takes any BO, see ACCEL_VE_H264). The BO is otherwise an
  * ordinary BO: it maps into a GPU address space and into the process alike,
  * which is what lets a decoded or converted picture be sampled without a
  * copy. BO_CREATE returns its physical address. Add BELOW_4G for the video
@@ -147,6 +208,20 @@ typedef struct {
  * does not know the flag ignores it: test SunxiGpuEscAccelQuery first.
  */
 #define SUNXI_GPU_BO_FLAG_CONTIGUOUS  (1u << 4)
+/*
+ * With CONTIGUOUS: the BO is for an engine that translates through the
+ * IOMMU (the G2D), not for the display engine, so scattered pages at one
+ * IOVA run are as good and are tried first; physical runs stay for the
+ * primaries the display engine scans out (zero-copy surfaces, 1.0.0.202).
+ */
+#define SUNXI_GPU_BO_FLAG_IOMMU_OK    (1u << 5)
+/*
+ * With CONTIGUOUS | BELOW_4G: below 4 GiB preferred (the spare runs are
+ * there), but a run anywhere in DRAM is better than scattered pages: a
+ * primary for the display engine, whose planes take 40-bit addresses
+ * (1.0.0.203). The video engine does not set it (32-bit address registers).
+ */
+#define SUNXI_GPU_BO_FLAG_HIGH_OK     (1u << 6)
 
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
@@ -176,6 +251,21 @@ typedef struct {
     uint32_t reserved;
     uint64_t user_va;      /* out (process-local WC/UC VA) */
 } SUNXI_GPU_ESC_BO_CPU_MAP;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t share_token;  /* in */
+    uint32_t bo_handle;    /* in: the caller's own BO */
+    uint32_t reserved;
+} SUNXI_GPU_ESC_BO_EXPORT;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t share_token;  /* in */
+    uint64_t size_bytes;   /* out */
+    uint32_t bo_handle;    /* out: the caller's alias */
+    uint32_t flags;        /* out: the exporter's SUNXI_GPU_BO_FLAG_* */
+} SUNXI_GPU_ESC_BO_IMPORT;
 
 /* 3. VM_CREATE / VM_DESTROY / VM_MAP / VM_UNMAP */
 typedef struct {
@@ -301,6 +391,12 @@ typedef struct {
 } SUNXI_GPU_ESC_SUBMIT;
 
 typedef struct {
+    uint32_t count;            /* in: used entries of fences (<= SUNXI_GPU_SUBMIT_MAX_WAITS) */
+    uint32_t reserved;
+    uint64_t fences[SUNXI_GPU_SUBMIT_MAX_WAITS]; /* in: signal_fence values of earlier jobs */
+} SUNXI_GPU_ESC_WAIT_LIST;
+
+typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
     uint64_t fence_seq;        /* in */
     uint64_t completed_seq;    /* out */
@@ -416,10 +512,14 @@ typedef struct {
  * 7. Accelerators: the G2D (sunxi_g2d, ACPI\RADXA910) and the Cedar video
  * engine (sunxi_cedar_ve, ACPI\RADXA900). They are separate drivers that own
  * their registers, interrupt and power; sunxi_gpu binds their kernel
- * interfaces when they arrive and lets them work on GPU BOs. Neither engine
- * is behind an IOMMU here, so every buffer must be a
- * SUNXI_GPU_BO_FLAG_CONTIGUOUS BO, and the kernel checks every rectangle
- * and plane against the BO before it hands out a physical address.
+ * interfaces when they arrive and lets them work on GPU BOs. The G2D takes
+ * SUNXI_GPU_BO_FLAG_CONTIGUOUS BOs only. The video engine takes them too
+ * and, when the query reports SUNXI_GPU_ACCEL_VE_FLAG_IOMMU, any BO of the
+ * caller: the kernel maps such a BO into the IOMMU (once, kept while the BO
+ * lives and the IOVA window has room) and the engine translates for that
+ * slice. Either way the kernel checks every rectangle, plane and buffer
+ * against its BO before it hands out an engine address: the IOMMU has one
+ * page table for every master and confines nothing.
  */
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
@@ -433,14 +533,23 @@ typedef struct {
     uint32_t g2d_max_rot_dim;   /* out */
     uint32_t ve_bound;          /* out: 0/1 */
     uint32_t ve_ip_version;     /* out */
-    uint32_t ve_codecs;         /* out: bit 0 = H.264, bit 1 = HEVC, as the video engine driver reports them */
+    uint32_t ve_codecs;         /* out: bit 0 = H.264 (ACCEL_VE_H264), bit 1 = HEVC (ACCEL_VE_HEVC), bit 2 = MPEG-1/2 (ACCEL_VE_MPEG12), bit 3 = VP8 (ACCEL_VE_VP8), bit 4 = MPEG-4 Part 2 / H.263 / Sorenson (ACCEL_VE_MPEG4), bit 5 = JPEG (ACCEL_VE_JPEG), bit 6 = VP9 Profile 0 (ACCEL_VE_VP9), bit 8 = VC-1 / WMV9 (ACCEL_VE_VC1); bits 1 and up only when this kernel driver has the escape and the video engine driver reports the codec in its interface 4 */
     uint32_t ve_max_width;      /* out */
     uint32_t ve_max_height;     /* out */
-    uint32_t reserved;
+    uint32_t ve_flags;          /* out: SUNXI_GPU_ACCEL_VE_FLAG_*; 0 from a kernel driver before them (was reserved) */
     uint64_t g2d_jobs;          /* out: G2D operations completed since the adapter started */
     uint64_t g2d_failures;      /* out: refused by the checks, or failed in the engine */
     uint64_t ve_done;           /* out: completions the video engine reported */
 } SUNXI_GPU_ESC_ACCEL_QUERY;
+
+/*
+ * ACCEL_VE_H264 takes any BO of the caller (scattered pages, above 4 GiB),
+ * not only CONTIGUOUS | BELOW_4G ones: the video engine reaches it through
+ * the IOMMU. Set when the kernel driver can map BOs into the IOMMU and the
+ * video engine driver can translate (its kernel interface 3), and
+ * Parameters\VeIommu is not 0.
+ */
+#define SUNXI_GPU_ACCEL_VE_FLAG_IOMMU      (1u << 0)
 
 #define SUNXI_GPU_ACCEL_G2D_CAP_FILL       (1u << 0)
 #define SUNXI_GPU_ACCEL_G2D_CAP_BLIT       (1u << 1)
@@ -494,6 +603,316 @@ typedef struct {
 } SUNXI_GPU_ESC_ACCEL_G2D;
 
 /*
+ * ACCEL_VE_H264: the video engine decodes one H.264 slice from a BO into
+ * BOs. The request is this structure followed at once by a
+ * SUNXI_VE_SLICE_DESC (drivers/multimedia/sunxi_cedar_ve/ve_hw.h: the
+ * parameter sets, the slice header, the reference lists and the frame
+ * slots). That structure is the video engine driver's and is not repeated
+ * here; desc_abi and desc_bytes say which one the caller was built with,
+ * and a kernel driver built with another answers STATUS_REVISION_MISMATCH.
+ *
+ * In the SUNXI_VE_SLICE_DESC of a request every address ("...Phys") is an
+ * offset in bytes into the BO named for it below:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16)
+ *   PicInfoPhys                  pic_info_bo
+ *   NeighborPhys                 neighbor_bo
+ *   DeblockPhys, IntraPredPhys   deblock_bo, intra_pred_bo (BO 0: none)
+ *   Frames[i].LumaPhys           frames[i].picture_bo
+ *   Frames[i].ChromaPhys         frames[i].picture_bo
+ *   Frames[i].MvColPhys          frames[i].mv_col_bo
+ *
+ * frames[i].picture_bo == 0 makes slot i empty, whatever the structure says.
+ *
+ * Which BOs: SUNXI_GPU_BO_FLAG_CONTIGUOUS | BELOW_4G ones always. With
+ * SUNXI_GPU_ACCEL_VE_FLAG_IOMMU (SunxiGpuEscAccelQuery) any BO of the
+ * caller, e.g. the BO of an ordinary D3D11 NV12 texture: the kernel maps
+ * the whole BO at an IOVA the first time a slice names it and keeps the
+ * mapping for the next slices, until the BO is destroyed or the IOVA window
+ * needs the room (then the least recently used mapping that no slice is
+ * running on goes, and is made again when named again). Such a slice is
+ * refused, nothing started, with hdr.status STATUS_INSUFFICIENT_RESOURCES
+ * (window full) or STATUS_INVALID_DEVICE_REQUEST (pages the IOMMU cannot
+ * reach), or with fits 0 (the engine could not translate); contiguous BOs
+ * below 4 GiB still work then. Without the flag a BO that is not contiguous
+ * below 4 GiB is refused (STATUS_INVALID_DEVICE_REQUEST, or check
+ * SunxiVeSliceAddressAbove4G).
+ *
+ * The engine wants its neighbour buffer on a 16 KiB boundary of the
+ * addresses it emits (physical memory, or the IOVA when it translates),
+ * which user mode cannot see: the kernel moves that one address up to the
+ * next boundary, so leave 16 KiB of slack behind NeighborPhys. The
+ * sizes of the work buffers: SunxiVeHwH264BufferSizes (ve_hw.c, plain C
+ * that user mode can compile in). A picture is 4:2:0 in two planes with
+ * rows of PicWidthInMbs * 16 bytes.
+ *
+ * The kernel checks the slice and that everything the engine reads or
+ * writes for it lies inside the BOs, and waits for the engine. hdr.status
+ * is 0 whenever the request itself was understood: a slice that was refused
+ * (check, fits) or that failed in the engine (irq_status) is reported in
+ * the out fields. The CPU reads what the engine wrote like any other DMA
+ * write: a SUNXI_GPU_BO_FLAG_CPU_CACHED BO needs SunxiGpuEscBoSync first.
+ */
+#define SUNXI_GPU_ACCEL_VE_FRAMES 18u   /* SUNXI_VE_H264_MAX_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_SLICE_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_SLICE_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t pic_info_bo;       /* in */
+    uint32_t neighbor_bo;       /* in */
+    uint32_t deblock_bo;        /* in: 0 = none */
+    uint32_t intra_pred_bo;     /* in: 0 = none */
+    uint32_t reserved;
+    struct {
+        uint32_t picture_bo;    /* in: 0 = empty slot */
+        uint32_t mv_col_bo;     /* in */
+    } frames[SUNXI_GPU_ACCEL_VE_FRAMES];
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK, 0 = the slice is well formed */
+    uint32_t fits;              /* out: 1 = every buffer is large enough; 0 = refused, nothing was started */
+    uint32_t irq_status;        /* out: the engine's status register when it stopped */
+    uint32_t decoded_mbs;       /* out: macroblocks the engine counted for the picture so far */
+} SUNXI_GPU_ESC_ACCEL_VE_H264;
+
+/*
+ * ACCEL_VE_HEVC: as ACCEL_VE_H264 for one HEVC (Main or Main 10, 4:2:0) slice
+ * segment. Offered when SunxiGpuEscAccelQuery reports ve_codecs bit 1. The
+ * request is this structure followed at once by a SUNXI_VE_HEVC_SLICE_DESC
+ * (drivers/multimedia/sunxi_cedar_ve/ve_hw.h); desc_abi and desc_bytes as
+ * for H.264 (SUNXI_VE_HEVC_SLICE_DESC_ABI; another one: STATUS_REVISION_MISMATCH).
+ *
+ * Every address of the descriptor is an offset into the BO named for it:
+ *
+ *   BitstreamPhys                bitstream_bo
+ *   NeighborPhys                 neighbor_bo (the kernel moves it up to the next 256-byte
+ *                                boundary of the engine's address: leave 256 bytes of slack)
+ *   EntryPointsPhys              entry_points_bo (BO 0: none, NumEntryPoints must be 0)
+ *   Frames[i].LumaPhys           frames[i].picture_bo
+ *   Frames[i].ChromaPhys         frames[i].picture_bo
+ *   Frames[i].MvColPhys          frames[i].mv_col_bo
+ *   SecondaryLumaPhys            secondary_bo (0 when SecondaryFormat is NONE)
+ *   SecondaryChromaPhys          secondary_bo
+ *
+ * frames[i].picture_bo == 0 makes slot i empty. Slots 0..15 are the
+ * references a slice's RefPicList names, slot 16 the picture being decoded.
+ * The engine takes its addresses >> 8: the bitstream, the planes, the motion
+ * data and the entry point table must be on 256-byte boundaries of the
+ * engine's address space, which for a BO means 256-byte aligned offsets
+ * (BOs start on a page, physically or in the IOVA window). The entry point
+ * table is written by user mode: NumEntryPoints entries of 4 bytes (wavefront
+ * parallel processing: the byte offset of each substream) or 16 bytes
+ * (tiles: offset, 0, tile start, tile end), as ve_hw.h says. Sizes of the
+ * neighbour and motion data buffers: SunxiVeHwHevcBufferSizes (ve_hw_hevc.c,
+ * plain C that user mode compiles in). Which BOs, the IOMMU, the checks and
+ * the out fields: as ACCEL_VE_H264; decoded_ctbs counts coding tree blocks.
+ */
+#define SUNXI_GPU_ACCEL_VE_HEVC_FRAMES 17u  /* SUNXI_VE_HEVC_MAX_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_HEVC_SLICE_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_HEVC_SLICE_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t neighbor_bo;       /* in */
+    uint32_t entry_points_bo;   /* in: 0 = none */
+    uint32_t secondary_bo;      /* in: the secondary (P010) output; 0 = none */
+    struct {
+        uint32_t picture_bo;    /* in: 0 = empty slot */
+        uint32_t mv_col_bo;     /* in */
+    } frames[SUNXI_GPU_ACCEL_VE_HEVC_FRAMES];
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK, 0 = the slice is well formed */
+    uint32_t fits;              /* out: 1 = every buffer is large enough; 0 = refused, nothing was started */
+    uint32_t irq_status;        /* out: the H.265 block's status register when it stopped (SUNXI_VE_HEVC_STAT_*) */
+    uint32_t decoded_ctbs;      /* out: coding tree blocks the engine counted for the picture so far */
+} SUNXI_GPU_ESC_ACCEL_VE_HEVC;
+
+/*
+ * ACCEL_VE_MPEG12: one MPEG-1 or MPEG-2 picture (a frame, or one field),
+ * all its slices in one run. Offered when ve_codecs has bit 2. The request
+ * is this structure followed by a SUNXI_VE_MPEG12_DESC (ve_hw.h); desc_abi
+ * SUNXI_VE_MPEG12_DESC_ABI. Offsets into the BOs named here:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16; the slices with their start codes)
+ *   Frames[i].LumaPhys           frames[i].picture_bo (i: 0 current, 1 forward, 2 backward reference)
+ *   Frames[i].ChromaPhys         frames[i].picture_bo
+ *
+ * frames[i].picture_bo == 0 for a reference: the engine uses the current
+ * frame instead (field pictures, and P pictures' backward reference). The
+ * planes are on 256-byte boundaries. Which BOs, the IOMMU, the checks and
+ * the out fields: as ACCEL_VE_H264.
+ */
+#define SUNXI_GPU_ACCEL_VE_MPEG12_FRAMES 3u  /* SUNXI_VE_MPEG_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_MPEG12_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_MPEG12_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t reserved;
+    uint32_t picture_bo[SUNXI_GPU_ACCEL_VE_MPEG12_FRAMES];  /* in: current, forward, backward; 0 = none */
+    uint32_t reserved2;
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: the MPEG engine's status register (SUNXI_VE_MPEG_STAT_*) */
+    uint32_t decoded_mbs;       /* out */
+} SUNXI_GPU_ESC_ACCEL_VE_MPEG12;
+
+/*
+ * ACCEL_VE_VP8: one VP8 frame. Offered when ve_codecs has bit 3. The request
+ * is this structure followed by a SUNXI_VE_VP8_DESC (ve_hw.h); desc_abi
+ * SUNXI_VE_VP8_DESC_ABI. Offsets into the BOs named here:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16; the frame from its frame tag on)
+ *   EntropyPhys                  entropy_bo (256-aligned; SUNXI_VE_VP8_ENTROPY_BYTES of probability
+ *                                table, written by user mode and updated by the engine)
+ *   Frames[i].Luma/ChromaPhys    picture_bo[i] (0 current, 1 last, 2 golden, 3 altref; a reference
+ *                                0 = the current frame)
+ *
+ * Which BOs, the IOMMU, the checks and the out fields: as ACCEL_VE_H264.
+ */
+#define SUNXI_GPU_ACCEL_VE_VP8_FRAMES 4u  /* SUNXI_VE_VP8_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_VP8_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_VP8_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t entropy_bo;        /* in */
+    uint32_t picture_bo[SUNXI_GPU_ACCEL_VE_VP8_FRAMES];     /* in: current, last, golden, altref; 0 = none */
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: the H.264 block's status register */
+    uint32_t decoded_mbs;       /* out */
+} SUNXI_GPU_ESC_ACCEL_VE_VP8;
+
+/*
+ * ACCEL_VE_MPEG4: one MPEG-4 Part 2 video packet, H.263 / Sorenson GOB, or
+ * a whole VOP without resync markers. Offered when ve_codecs has bit 4. The
+ * request is this structure followed by a SUNXI_VE_MPEG4_DESC (ve_hw.h);
+ * desc_abi SUNXI_VE_MPEG4_DESC_ABI. Offsets into the BOs named here:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16; the VOP from its start code on)
+ *   Frames[i].Luma/ChromaPhys    picture_bo[i] (0 current, 1 forward, 2 backward; a reference 0 =
+ *                                the current frame)
+ *   MbInfoPhys, DcAcPhys,        aux_bo (each on a 1 KiB boundary; SunxiVeHwMpeg4AuxBytes of each;
+ *   NotCodedPhys                 kept by user mode for the whole stream: P-VOPs leave state there
+ *                                for the B-VOPs after them)
+ *
+ * The engine's aux address fields end at bit 30: with the IOMMU the BO
+ * gets an IOVA (always low); without it the BO must lie below 2 GiB, or
+ * the check says SunxiVeSliceAddressAbove4G. Which BOs, the IOMMU, the
+ * other checks and the out fields: as ACCEL_VE_H264.
+ */
+#define SUNXI_GPU_ACCEL_VE_MPEG4_FRAMES 3u  /* SUNXI_VE_MPEG4_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_MPEG4_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_MPEG4_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t aux_bo;            /* in */
+    uint32_t picture_bo[SUNXI_GPU_ACCEL_VE_MPEG4_FRAMES];   /* in: current, forward, backward; 0 = none */
+    uint32_t reserved;
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: the MPEG engine's status register */
+    uint32_t decoded_mbs;       /* out: macroblocks decoded in this packet */
+} SUNXI_GPU_ESC_ACCEL_VE_MPEG4;
+
+/*
+ * ACCEL_VE_JPEG: one baseline JPEG picture (MJPEG frame). Offered when
+ * ve_codecs has bit 5. The request is this structure followed by a
+ * SUNXI_VE_JPEG_DESC (ve_hw.h, with the quantiser tables and the Huffman
+ * SRAM image); desc_abi SUNXI_VE_JPEG_DESC_ABI. Offsets into the BOs:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16)
+ *   Output.Luma/ChromaPhys       picture_bo (256-byte boundaries; NV12 rows of Pitch bytes,
+ *                                McuRows * MCU height of luma)
+ *
+ * Which BOs, the IOMMU, the checks and the out fields: as ACCEL_VE_H264;
+ * decoded_mbs is 0 (the engine has no counter for JPEG that is known).
+ */
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_JPEG_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_JPEG_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t picture_bo;        /* in */
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: done / error / data request, normalised (SunxiVeHwJpegAckIrq) */
+    uint32_t decoded_mbs;       /* out: 0 */
+} SUNXI_GPU_ESC_ACCEL_VE_JPEG;
+
+/*
+ * ACCEL_VE_VP9: one VP9 Profile 0 frame (all its tiles in one run).
+ * Offered when ve_codecs has bit 6. The request is this structure followed
+ * by a SUNXI_VE_VP9_DESC (ve_hw_vp9.h); desc_abi SUNXI_VE_VP9_DESC_ABI.
+ * Offsets into the BOs named here:
+ *
+ *   BitstreamPhys                bitstream_bo (256-byte aligned; the frame from its uncompressed header on)
+ *   TablePhys                    table_bo (1 KiB aligned; tile list and probabilities written by user mode,
+ *                                symbol counts and segment ids written by the engine)
+ *   NeighbourPhys                neighbour_bo (1 KiB aligned; SUNXI_VE_VP9_NEIGHBOUR_BYTES of engine scratch)
+ *   ColMvPhys                    col_mv_bo (1 KiB aligned; one per stream, read and written in place)
+ *   Frames[i].Luma/ChromaPhys    picture_bo[i] (0 current, 1 last, 2 golden, 3 altref; 1 KiB aligned planes;
+ *                                no references for key / intra-only frames)
+ *
+ * Which BOs, the IOMMU, the checks and the out fields: as ACCEL_VE_H264;
+ * irq_status is the H.265 block's status register.
+ */
+#define SUNXI_GPU_ACCEL_VE_VP9_FRAMES 4u  /* SUNXI_VE_VP9_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_VP9_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_VP9_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t table_bo;          /* in */
+    uint32_t neighbour_bo;      /* in */
+    uint32_t col_mv_bo;         /* in */
+    uint32_t picture_bo[SUNXI_GPU_ACCEL_VE_VP9_FRAMES];     /* in: current, last, golden, altref; 0 = none */
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: the H.265 block's status register */
+    uint32_t decoded_mbs;       /* out */
+} SUNXI_GPU_ESC_ACCEL_VE_VP9;
+
+/*
+ * ACCEL_VE_VC1: one VC-1 / WMV9 picture, or one field of a field-coded
+ * picture. Offered when ve_codecs has bit 8. The request is this structure
+ * followed by a SUNXI_VE_VC1_DESC (ve_hw.h); desc_abi SUNXI_VE_VC1_DESC_ABI.
+ * User mode parses the picture header and decodes the bitplanes (into the
+ * aux BO); the engine starts at StartBit, the macroblock layer. Offsets
+ * into the BOs named here:
+ *
+ *   BitstreamPhys                bitstream_bo (a multiple of 16)
+ *   Frames[i].Luma/ChromaPhys    picture_bo[i] (0 current, 1 the older anchor, 2 the most recent
+ *                                anchor; 1 KiB aligned planes; 0 = none)
+ *   AuxPhys                      aux_bo (1 KiB aligned, SUNXI_VE_VC1_AUX_BYTES: bitplanes, DC/AC
+ *                                prediction, MV info; kept for the whole stream)
+ *
+ * Which BOs, the IOMMU, the checks and the out fields: as ACCEL_VE_H264;
+ * irq_status is the VC-1 block's status register, decoded_mbs 0.
+ */
+#define SUNXI_GPU_ACCEL_VE_VC1_FRAMES 3u  /* SUNXI_VE_VC1_FRAMES */
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t desc_abi;          /* in: SUNXI_VE_VC1_DESC_ABI */
+    uint32_t desc_bytes;        /* in: sizeof(SUNXI_VE_VC1_DESC), which follows this structure */
+    uint32_t bitstream_bo;      /* in */
+    uint32_t aux_bo;            /* in */
+    uint32_t picture_bo[SUNXI_GPU_ACCEL_VE_VC1_FRAMES];     /* in: current, older anchor, recent anchor; 0 = none */
+    uint32_t reserved;
+    uint32_t check;             /* out: SUNXI_VE_SLICE_CHECK */
+    uint32_t fits;              /* out */
+    uint32_t irq_status;        /* out: the VC-1 block's status register */
+    uint32_t decoded_mbs;       /* out: 0 */
+} SUNXI_GPU_ESC_ACCEL_VE_VC1;
+
+/*
  * Direct scan-out. On a WDDM 2.x adapter a primary lives in scattered
  * aperture pages, which the display engine cannot scan out (no IOMMU), so
  * every flip used to copy the frame twice on the CPU: the user-mode driver
@@ -527,6 +946,89 @@ typedef struct {
     uint32_t reserved;
 } SUNXI_GPU_ESC_SCANOUT_BIND;
 
+/*
+ * GPU engine time for the OS (Task Manager, "GPU Engine" counters). DXGKRNL
+ * measures an engine's running time from the DMA packets of that node: how
+ * long each one stays submitted and not completed. Jobs sent by
+ * SunxiGpuEscSubmit never reach DXGKRNL, so their engine shows idle.
+ *
+ * A tracking packet fixes that: right after a SUBMIT escape (or after the
+ * last one of a flush), the user-mode driver submits a command buffer
+ * (pfnRenderCb, no allocations, no patch locations) that consists of exactly
+ * this record, on a context of the node that matches the job:
+ *   node 0 (3D)      geometry, fragment, combined render, TQ 3D
+ *   node 1 (Compute) CDM
+ *   node 2 (Copy)    TDM / transfer
+ * The kernel driver completes that packet only when GPU sequence gpu_seq
+ * (signal_fence of the SUBMIT) has completed, so the packet is "running"
+ * exactly while the GPU works on the job, and the time is charged to the
+ * submitting process. The packet itself costs no GPU work. A packet still
+ * held after ~1.5 s is completed anyway (below the OS timeout detection).
+ */
+#define SUNXI_GPU_TRACK_MAGIC 0x4B435254u   /* 'TRCK' */
+
+/*
+ * Kernel driver capabilities, answered in the DEV_QUERY header's reserved
+ * field (the user-mode side sends 0 there; a kernel driver from before
+ * these bits leaves it 0).
+ */
+#define SUNXI_GPU_DEV_CAP_TRACK (1u << 0)   /* holds SUNXI_GPU_TRACK_CMD packets */
+#define SUNXI_GPU_DEV_CAP_WAIT_LIST (1u << 1)   /* SUBMIT takes SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST */
+#define SUNXI_GPU_DEV_CAP_BATCH     (1u << 2)   /* SUBMIT takes SUNXI_GPU_SUBMIT_FLAG_BATCH */
+
+typedef struct {
+    uint32_t magic;             /* SUNXI_GPU_TRACK_MAGIC */
+    uint32_t flags;             /* 0 */
+    uint64_t gpu_seq;           /* signal_fence of the job; 0 = complete at once */
+} SUNXI_GPU_TRACK_CMD;
+
 #ifdef __cplusplus
 }
 #endif
+/* DI interface 1. Existing ACCEL_QUERY keeps its original size. Query is
+ * available with no provider. Open/close/process require a bound provider.
+ * A stream belongs to the process that opened it and is invalid after the
+ * provider is removed. Close is idempotent for a previously closed stream.
+ * Mode, format, flags, and checks use deinterlacer_validate.h values. */
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t abi;
+    uint32_t bound;
+    uint32_t ip_version;
+    uint32_t functions;
+    uint32_t caps;
+    uint32_t min_width, min_height, max_width, max_height, size_align;
+    uint32_t modes, formats;
+} SUNXI_GPU_ESC_ACCEL_DI_QUERY;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t width, height;
+    uint64_t stream;  /* out, opaque */
+} SUNXI_GPU_ESC_ACCEL_DI_OPEN;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t stream;
+} SUNXI_GPU_ESC_ACCEL_DI_CLOSE;
+
+typedef struct {
+    uint32_t bo;
+    uint32_t format;
+    uint64_t offset[3];
+    uint32_t pitch[3];
+    uint32_t reserved;
+} SUNXI_GPU_ESC_DI_SURFACE;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t stream;
+    uint32_t mode, flags, width, height, tnr_level;
+    uint8_t weave_phase[2];
+    uint16_t reserved;
+    /* previous, current, next, output 0, output 1, TNR output */
+    SUNXI_GPU_ESC_DI_SURFACE surfaces[6];
+    uint32_t check, irq_status, tnr_gain, elapsed_us;
+    uint64_t sequence;
+    uint32_t stats[24];
+} SUNXI_GPU_ESC_ACCEL_DI;

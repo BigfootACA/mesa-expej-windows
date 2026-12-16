@@ -217,6 +217,30 @@ int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t fl
     return s;
 }
 
+int32_t SunxiWddmBoExport(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t shareToken)
+{
+    SUNXI_GPU_ESC_BO_EXPORT r;
+    memset(&r, 0, sizeof(r));
+    r.share_token = shareToken;
+    r.bo_handle = handle;
+    return SunxiWddmEscape(a, SunxiGpuEscBoExport, &r, (uint32_t)sizeof(r));
+}
+
+int32_t SunxiWddmBoImport(SUNXI_WDDM_ADAPTER *a, uint64_t shareToken, uint32_t *outHandle,
+                          uint64_t *outSize, uint32_t *outFlags)
+{
+    SUNXI_GPU_ESC_BO_IMPORT r;
+    memset(&r, 0, sizeof(r));
+    r.share_token = shareToken;
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscBoImport, &r, (uint32_t)sizeof(r));
+    if (s == 0) {
+        if (outHandle) *outHandle = r.bo_handle;
+        if (outSize) *outSize = r.size_bytes;
+        if (outFlags) *outFlags = r.flags;
+    }
+    return s;
+}
+
 int32_t SunxiWddmBoDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle)
 {
     SUNXI_GPU_ESC_BO_DESTROY r;
@@ -405,24 +429,68 @@ int32_t SunxiWddmSubmit(
     uint64_t *outSignalFence)
 {
     if (!req) return (int32_t)0xC000000Du;
-    if (req->cmd_bytes > 4096u || req->frag_bytes > 4096u) return (int32_t)0xC000000Du;
-    const uint32_t total = (uint32_t)sizeof(SUNXI_GPU_ESC_SUBMIT) + req->cmd_bytes + req->frag_bytes;
-    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    /* BATCH: frag_bytes is the size of each command in cmd_bytes, no fragment payload. */
+    const bool batch = (req->flags & SUNXI_GPU_SUBMIT_FLAG_BATCH) != 0u;
+    if (req->cmd_bytes > (batch ? SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES : 4096u) || req->frag_bytes > 4096u)
+        return (int32_t)0xC000000Du;
+    const uint32_t total = (uint32_t)sizeof(SUNXI_GPU_ESC_SUBMIT) + req->cmd_bytes + (batch ? 0u : req->frag_bytes);
+    uint8_t stackBuf[2048];
+    uint8_t *buf = total <= sizeof(stackBuf) ? stackBuf : (uint8_t *)malloc(total);
     if (!buf) return (int32_t)0xC000009Au;
 
     memcpy(buf, req, sizeof(*req));
-    if (req->cmd_bytes > 0u && cmdPayload) {
-        memcpy(buf + sizeof(*req), cmdPayload, req->cmd_bytes);
+    if (req->cmd_bytes > 0u) {
+        if (cmdPayload) memcpy(buf + sizeof(*req), cmdPayload, req->cmd_bytes);
+        else memset(buf + sizeof(*req), 0, req->cmd_bytes);
     }
-    if (req->frag_bytes > 0u && fragPayload) {
-        memcpy(buf + sizeof(*req) + req->cmd_bytes, fragPayload, req->frag_bytes);
+    if (!batch && req->frag_bytes > 0u) {
+        if (fragPayload) memcpy(buf + sizeof(*req) + req->cmd_bytes, fragPayload, req->frag_bytes);
+        else memset(buf + sizeof(*req) + req->cmd_bytes, 0, req->frag_bytes);
     }
 
     int32_t s = SunxiWddmEscape(a, SunxiGpuEscSubmit, buf, total);
     if (s == 0 && outSignalFence) {
         *outSignalFence = ((const SUNXI_GPU_ESC_SUBMIT *)buf)->signal_fence;
     }
-    free(buf);
+    if (buf != stackBuf) free(buf);
+    return s;
+}
+
+int32_t SunxiWddmSubmitWaitList(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const SUNXI_GPU_ESC_WAIT_LIST *waits,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence)
+{
+    if (!req || !waits || waits->count > SUNXI_GPU_SUBMIT_MAX_WAITS) return (int32_t)0xC000000Du;
+    const bool batch = (req->flags & SUNXI_GPU_SUBMIT_FLAG_BATCH) != 0u;
+    if (req->cmd_bytes > (batch ? SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES : 4096u) || req->frag_bytes > 4096u)
+        return (int32_t)0xC000000Du;
+    const uint32_t head = (uint32_t)(sizeof(SUNXI_GPU_ESC_SUBMIT) + sizeof(SUNXI_GPU_ESC_WAIT_LIST));
+    const uint32_t total = head + req->cmd_bytes + (batch ? 0u : req->frag_bytes);
+    uint8_t stackBuf[2048];
+    uint8_t *buf = total <= sizeof(stackBuf) ? stackBuf : (uint8_t *)malloc(total);
+    if (!buf) return (int32_t)0xC000009Au;
+
+    memcpy(buf, req, sizeof(*req));
+    ((SUNXI_GPU_ESC_SUBMIT *)buf)->flags |= SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST;
+    memcpy(buf + sizeof(*req), waits, sizeof(*waits));
+    if (req->cmd_bytes > 0u) {
+        if (cmdPayload) memcpy(buf + head, cmdPayload, req->cmd_bytes);
+        else memset(buf + head, 0, req->cmd_bytes);
+    }
+    if (!batch && req->frag_bytes > 0u) {
+        if (fragPayload) memcpy(buf + head + req->cmd_bytes, fragPayload, req->frag_bytes);
+        else memset(buf + head + req->cmd_bytes, 0, req->frag_bytes);
+    }
+
+    int32_t s = SunxiWddmEscape(a, SunxiGpuEscSubmit, buf, total);
+    if (s == 0 && outSignalFence) {
+        *outSignalFence = ((const SUNXI_GPU_ESC_SUBMIT *)buf)->signal_fence;
+    }
+    if (buf != stackBuf) free(buf);
     return s;
 }
 
@@ -504,3 +572,135 @@ int32_t SunxiWddmFenceWait(
         }
     }
 }
+
+#ifdef _WIN32
+/*
+ * The share token of a WDDM shared resource (a D3D11 texture created by our
+ * own D3D UMD with D3D11_RESOURCE_MISC_SHARED), from its KMT global share
+ * handle: the allocation's private driver data (SUNXI_WDDM_ALLOC_PRIV) is
+ * read with D3DKMTOpenResource on a D3DKMT device of this adapter, then the
+ * opened resource is closed again. Used by the Win32 WSI's D3D11 presenter
+ * (the Vulkan image is blitted into that texture's BO, imported by token).
+ */
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hAdapter;
+    uint32_t pad0;
+    uint32_t Flags;
+    SUNXI_D3DKMT_HANDLE hDevice;
+    void *pCommandBuffer;
+    uint32_t CommandBufferSize;
+    void *pAllocationList;
+    uint32_t AllocationListSize;
+    void *pPatchLocationList;
+    uint32_t PatchLocationListSize;
+} SUNXI_D3DKMT_CREATEDEVICE;
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hDevice;
+    SUNXI_D3DKMT_HANDLE hGlobalShare;
+    void *pPrivateRuntimeData;
+    uint32_t PrivateRuntimeDataSize;
+    uint32_t TotalPrivateDriverDataSize;
+    uint32_t ResourcePrivateDriverDataSize;
+    uint32_t NumAllocations;
+} SUNXI_D3DKMT_QUERYRESOURCEINFO;
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hAllocation;
+    const void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+} SUNXI_D3DDDI_OPENALLOCATIONINFO;
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hDevice;
+    SUNXI_D3DKMT_HANDLE hGlobalShare;
+    uint32_t NumAllocations;
+    SUNXI_D3DDDI_OPENALLOCATIONINFO *pOpenAllocationInfo;
+    void *pPrivateRuntimeData;
+    uint32_t PrivateRuntimeDataSize;
+    void *pResourcePrivateDriverData;
+    uint32_t ResourcePrivateDriverDataSize;
+    void *pTotalPrivateDriverDataBuffer;
+    uint32_t TotalPrivateDriverDataBufferSize;
+    SUNXI_D3DKMT_HANDLE hResource;
+} SUNXI_D3DKMT_OPENRESOURCE;
+typedef struct {
+    SUNXI_D3DKMT_HANDLE hDevice;
+    SUNXI_D3DKMT_HANDLE hResource;
+    const SUNXI_D3DKMT_HANDLE *phAllocationList;
+    uint32_t AllocationCount;
+} SUNXI_D3DKMT_DESTROYALLOCATION;
+typedef int32_t (WINAPI *PFN_D3DKMTCreateDevice)(SUNXI_D3DKMT_CREATEDEVICE *);
+typedef int32_t (WINAPI *PFN_D3DKMTQueryResourceInfo)(SUNXI_D3DKMT_QUERYRESOURCEINFO *);
+typedef int32_t (WINAPI *PFN_D3DKMTOpenResource)(SUNXI_D3DKMT_OPENRESOURCE *);
+typedef int32_t (WINAPI *PFN_D3DKMTDestroyAllocation)(const SUNXI_D3DKMT_DESTROYALLOCATION *);
+
+static SUNXI_D3DKMT_HANDLE g_kmtDevice;   /* one per process, never destroyed */
+static SRWLOCK g_kmtLock = SRWLOCK_INIT;
+
+int32_t SunxiWddmSharedToken(SUNXI_WDDM_ADAPTER *a, uint32_t globalShare, SUNXI_WDDM_SHARED_INFO *out)
+{
+    if (!a || !a->gdi32 || !globalShare || !out) return (int32_t)0xC000000Du;
+    memset(out, 0, sizeof(*out));
+    PFN_D3DKMTCreateDevice pCreate = (PFN_D3DKMTCreateDevice)GetProcAddress(a->gdi32, "D3DKMTCreateDevice");
+    PFN_D3DKMTQueryResourceInfo pQuery = (PFN_D3DKMTQueryResourceInfo)GetProcAddress(a->gdi32, "D3DKMTQueryResourceInfo");
+    PFN_D3DKMTOpenResource pOpen = (PFN_D3DKMTOpenResource)GetProcAddress(a->gdi32, "D3DKMTOpenResource");
+    PFN_D3DKMTDestroyAllocation pDestroy = (PFN_D3DKMTDestroyAllocation)GetProcAddress(a->gdi32, "D3DKMTDestroyAllocation");
+    if (!pCreate || !pQuery || !pOpen || !pDestroy) return (int32_t)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+
+    AcquireSRWLockExclusive(&g_kmtLock);
+    if (!g_kmtDevice) {
+        SUNXI_D3DKMT_CREATEDEVICE cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.hAdapter = a->hAdapter;
+        if (pCreate(&cd) >= 0) g_kmtDevice = cd.hDevice;
+    }
+    const SUNXI_D3DKMT_HANDLE dev = g_kmtDevice;
+    ReleaseSRWLockExclusive(&g_kmtLock);
+    if (!dev) return (int32_t)0xC0000001u;
+
+    SUNXI_D3DKMT_QUERYRESOURCEINFO q;
+    memset(&q, 0, sizeof(q));
+    q.hDevice = dev;
+    q.hGlobalShare = globalShare;
+    int32_t st = pQuery(&q);
+    if (st < 0) return st;
+    if (q.NumAllocations != 1u || q.TotalPrivateDriverDataSize < sizeof(out->priv))
+        return (int32_t)0xC00000BBu;
+
+    void *runtime = calloc(1, q.PrivateRuntimeDataSize ? q.PrivateRuntimeDataSize : 1u);
+    void *resPriv = calloc(1, q.ResourcePrivateDriverDataSize ? q.ResourcePrivateDriverDataSize : 1u);
+    void *total = calloc(1, q.TotalPrivateDriverDataSize);
+    void *allocPriv = calloc(1, q.TotalPrivateDriverDataSize);
+    if (!runtime || !resPriv || !total || !allocPriv) {
+        free(runtime); free(resPriv); free(total); free(allocPriv);
+        return (int32_t)0xC0000017u; /* STATUS_NO_MEMORY */
+    }
+    SUNXI_D3DDDI_OPENALLOCATIONINFO oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.pPrivateDriverData = allocPriv;
+    oa.PrivateDriverDataSize = q.TotalPrivateDriverDataSize;
+    SUNXI_D3DKMT_OPENRESOURCE o;
+    memset(&o, 0, sizeof(o));
+    o.hDevice = dev;
+    o.hGlobalShare = globalShare;
+    o.NumAllocations = 1u;
+    o.pOpenAllocationInfo = &oa;
+    o.pPrivateRuntimeData = runtime;
+    o.PrivateRuntimeDataSize = q.PrivateRuntimeDataSize;
+    o.pResourcePrivateDriverData = resPriv;
+    o.ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize;
+    o.pTotalPrivateDriverDataBuffer = total;
+    o.TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize;
+    st = pOpen(&o);
+    if (st >= 0) {
+        /* The allocation's private data comes back through the open-allocation entry. */
+        const uint8_t *p = (const uint8_t *)(oa.pPrivateDriverData ? oa.pPrivateDriverData : total);
+        memcpy(out->priv, p, sizeof(out->priv));
+        SUNXI_D3DKMT_DESTROYALLOCATION d;
+        memset(&d, 0, sizeof(d));
+        d.hDevice = dev;
+        d.hResource = o.hResource;
+        (void)pDestroy(&d);
+    }
+    free(runtime); free(resPriv); free(total); free(allocPriv);
+    return st;
+}
+#endif

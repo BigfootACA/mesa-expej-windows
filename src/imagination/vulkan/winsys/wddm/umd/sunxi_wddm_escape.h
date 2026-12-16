@@ -35,6 +35,14 @@ int32_t SunxiWddmNopPing(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_NOP_PING *out);
 int32_t SunxiWddmDisplayPlanesQuery(SUNXI_WDDM_ADAPTER *a, uint32_t sourceId, SUNXI_GPU_ESC_DISPLAY_PLANES_QUERY *out);
 
 int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t flags, uint32_t *outHandle, uint64_t *outPhys);
+/* Zero-copy surfaces (sunxi_gpu_uapi.h "Shared surfaces"): offer an own BO under a share token; get a GPU-only alias of one. */
+int32_t SunxiWddmBoExport(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t shareToken);
+/* The private data of a WDDM shared resource (the kernel driver's SUNXI_WDDM_ALLOC_PRIV:
+ * pitch at byte 16, size_bytes at 48, share_token at 56), from its KMT share handle. */
+typedef struct { uint8_t priv[64]; } SUNXI_WDDM_SHARED_INFO;
+int32_t SunxiWddmSharedToken(SUNXI_WDDM_ADAPTER *a, uint32_t globalShare, SUNXI_WDDM_SHARED_INFO *out);
+int32_t SunxiWddmBoImport(SUNXI_WDDM_ADAPTER *a, uint64_t shareToken, uint32_t *outHandle,
+                          uint64_t *outSize, uint32_t *outFlags);
 int32_t SunxiWddmBoDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
 int32_t SunxiWddmBoCpuMap(SUNXI_WDDM_ADAPTER *a, uint32_t handle, void **outPtr);
 int32_t SunxiWddmBoCpuUnmap(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
@@ -85,6 +93,14 @@ int32_t SunxiWddmMmuFlush(SUNXI_WDDM_ADAPTER *a, uint32_t cacheFlags);
 int32_t SunxiWddmSubmit(
     SUNXI_WDDM_ADAPTER *a,
     const SUNXI_GPU_ESC_SUBMIT *req,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence);
+/* SUBMIT with SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST: only for a kernel driver with SUNXI_GPU_DEV_CAP_WAIT_LIST. */
+int32_t SunxiWddmSubmitWaitList(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const SUNXI_GPU_ESC_WAIT_LIST *waits,
     const void *cmdPayload,
     const void *fragPayload,
     uint64_t *outSignalFence);
