@@ -93,11 +93,15 @@ libd3d10umd_dxbc_nir = static_library(
 )
 
 if host_machine.system() == 'windows'
+  # The Cedar VE's plain-C slice checks and buffer sizes (ve_hw.c / ve_hw.h)
+  # live with the VE kernel driver in windows-sunxi, outside external/mesa.
+  _sunxi_ve_dir = meson.project_source_root() / '..' / '..' / 'drivers' / 'multimedia' / 'sunxi_cedar_ve'
   libd3d10umd = static_library(
     'd3d10umd',
     files(
       'Adapter.cpp',
       'D3D11Device.cpp',
+      'D3D11Video.cpp',
       'Debug.cpp',
       'Device.cpp',
       'Draw.cpp',
@@ -109,13 +113,48 @@ if host_machine.system() == 'windows'
       'Rasterizer.cpp',
       'Resource.cpp',
       'Shader.cpp',
+      'SunxiPvrD12Bridge.cpp',
       'ShaderDump.cpp',
       'ShaderParse.c',
       'ShaderTGSI.c',
       'D3DKMT.cpp',
+      # H.264 DXVA back end of D3D11Video.cpp (sunxi_dxva_h264.h) on the
+      # Cedar VE (sunxi_gpu's SunxiGpuEscAccelVeH264).
+      'sunxi_dxva_h264.c',
+      _sunxi_ve_dir / 've_hw.c',
+      # HEVC Main back end (sunxi_dxva_hevc.h, SunxiGpuEscAccelVeHevc).
+      'sunxi_dxva_hevc.c',
+      _sunxi_ve_dir / 've_hw_hevc.c',
+      # MPEG-2 / MPEG-1 back end (sunxi_dxva_mpeg12.h, SunxiGpuEscAccelVeMpeg12).
+      'sunxi_dxva_mpeg12.c',
+      _sunxi_ve_dir / 've_hw_mpeg12.c',
+      # VP8 back end (sunxi_dxva_vp8.h, SunxiGpuEscAccelVeVp8).
+      'sunxi_dxva_vp8.c',
+      _sunxi_ve_dir / 've_hw_vp8.c',
+      # MPEG-4 Part 2 / H.263 / Sorenson back end and header parser
+      # (sunxi_dxva_mpeg4.h, sunxi_mpeg4_parse.h, SunxiGpuEscAccelVeMpeg4).
+      'sunxi_dxva_mpeg4.c',
+      'sunxi_mpeg4_parse.c',
+      _sunxi_ve_dir / 've_hw_mpeg4.c',
+      # VP9 Profile 0 back end and its probability side ported from libvpx
+      # (sunxi_dxva_vp9.h, sunxi_vp9_prob.h, SunxiGpuEscAccelVeVp9).
+      'sunxi_dxva_vp9.c',
+      'sunxi_vp9_prob.c',
+      _sunxi_ve_dir / 've_hw_vp9.c',
+      # VC-1 / WMV9 back end and its picture-header / bitplane parser
+      # (sunxi_dxva_vc1.h, sunxi_vc1_parse.h, SunxiGpuEscAccelVeVc1).
+      'sunxi_dxva_vc1.c',
+      'sunxi_vc1_parse.c',
+      # MJPEG back end (sunxi_dxva_mjpeg.h, SunxiGpuEscAccelVeJpeg).
+      'sunxi_dxva_mjpeg.c',
+      'sunxi_mjpeg_parse.c',
+      _sunxi_ve_dir / 've_hw_jpeg.c',
+      # DXVA status reporting (VideoDecoderExtension function 7, sunxi_dxva_status.h).
+      'sunxi_dxva_status.c',
     ),
-    c_args : _c_args_d3d10umd,
-    cpp_args : _c_args_d3d10umd,
+    c_args : _c_args_d3d10umd + ['-I' + _sunxi_ve_dir],
+    # D3D11Video.cpp includes the back-end headers, which include ve_hw.h.
+    cpp_args : _c_args_d3d10umd + ['-I' + _sunxi_ve_dir],
     include_directories : [
       inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
     ],
