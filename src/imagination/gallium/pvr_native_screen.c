@@ -365,7 +365,11 @@ enum {
    native_texture_cache_max = 352 * 1024 * 1024,
    native_texture_retire_slots = 16,
    native_buffer_retire_slots = 48,
-   native_retire_buffer_max = 64 * 1024,
+   /* Whole-buffer discards of vertex/index/constant buffers up to this size get new
+    * storage instead of a GPU wait; retired storage of the same size is reused, so
+    * the 48 buffer slots bound what is held. 64 KiB left ANGLE's 100-160 KB dynamic
+    * vertex buffers waiting (and splitting the frame's render in two). */
+   native_retire_buffer_max = 1024 * 1024,
 };
 
 struct native_texture_clear {
@@ -486,6 +490,10 @@ struct native_screen {
    uint64_t cull_upload[render_slots], cull_serial;
    struct native_index_range index_ranges[1024];
    uint64_t resource_revision;
+   /* One lazily allocated copy per screen. A zero revision is invalid.
+    * Only use the copy while holding mutex and with no outstanding maps. */
+   uint64_t vertex_shadow_revision;
+   uint8_t *vertex_shadow;
    /* Revision of the color buffer whose reservation holds the completion
     * of the last render batch as a write fence. Zero if there is none. */
    uint64_t published_color_revision;
@@ -518,6 +526,9 @@ struct native_screen {
    } copy_slots[8];
    unsigned copy_next;
    bool copy_is_tail, unpublished_writes;
+   /* pvr_native_gpu_target_copy: the kernel driver orders the readers of this
+    * copy by its sequence, so no CPU wait for the copy to publish its read. */
+   bool copy_kernel_ordered;
    bool order_next_render_after_tail;
    /* The images that the last read-only maps of linear images were copied
     * into (native_take_readback): creating one costs more than the copy. */
@@ -564,6 +575,10 @@ struct native_resource {
       struct pipe_resource base;
       struct threaded_resource tres;
    };
+   /* Not NULL: a view of part of this resource's BO (pvr_native_resource_alias,
+    * an NV12 plane): bo is a copy of the parent's at an offset, owned by the
+    * parent, which this holds a reference on. */
+   struct pipe_resource *alias_parent;
    struct native_snapshot_copy *snapshot_copy;
    struct pvr_native_bo scalar_image;
    uint64_t scalar_revision;
@@ -604,7 +619,35 @@ struct native_resource {
    bool creating_scanout;
    struct native_shared_bo *shared;
 #endif
+#ifdef _WIN32
+   /* Zero-copy surface (pvr_native_share_*): the share token its pages are
+    * offered under (exporter), or were imported from (importer), and the
+    * buffer that was offered (an export follows a layout change). An import
+    * is GPU-only: bo.map is NULL, CPU maps go through a GPU copy. */
+   uint64_t share_token;
+   uint32_t share_handle;
+   bool share_imported;
+   /* An import of the OS surface a back buffer is presented to
+    * (pvr_native_gpu_target_import): the GPU copies frames into it, and the
+    * kernel driver waits for the submit sequence before anyone reads it, so
+    * no CPU wait after the copy. */
+   bool gpu_target;
+   /* The other pages of a back buffer whose presents are pipelined
+    * (pvr_native_share_rotate); handle 0 = none. */
+   struct pvr_native_bo zc_alt;
+#endif
 };
+
+/* An imported zero-copy surface: no CPU mapping (see share_imported). */
+static inline bool native_gpu_only(const struct native_resource *res)
+{
+#ifdef _WIN32
+   return res->share_imported;
+#else
+   (void)res;
+   return false;
+#endif
+}
 
 struct native_transfer {
    union {
@@ -1452,7 +1495,9 @@ static void native_clear_idle_texture(void *data, void *unused, int thread_index
 static void native_queue_texture_clear_locked(struct native_screen *screen,
                                                struct native_retired_texture *retired)
 {
-   if (!retired->reuse_until || retired->clear)
+   /* Buffer slots keep storage for renames (contents undefined): no clearing. */
+   if (!retired->reuse_until || retired->clear ||
+       retired >= &screen->retired_textures[native_texture_retire_slots])
       return;
    struct native_texture_clear *clear = malloc(sizeof(*clear));
    if (!clear)
@@ -1536,7 +1581,7 @@ static void native_take_cached_texture_locked(struct native_screen *screen,
 static bool native_retire_resource_locked(struct native_screen *screen, struct native_resource *res)
 {
    const struct pipe_resource *resource = &res->base;
-   const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
+   const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER;
    bool buffer = resource->target == PIPE_BUFFER && (resource->bind & vertex_input) &&
                  !(resource->bind & ~vertex_input) && !res->stream_upload &&
                  res->bo.size <= native_retire_buffer_max;
@@ -1577,7 +1622,10 @@ static bool native_retire_resource_locked(struct native_screen *screen, struct n
       *retired = (struct native_retired_texture){
          .bo = res->bo,
          .fence_fd = fence_fd,
-         .reuse_until = cache ? os_time_get_nano() + 8000000000LL : 0,
+         /* Textures: the texture cache (8 s). CPU-mapped buffers: kept 1 s for the next
+          * whole-buffer discard of the same size (native_take_retired_buffer_locked). */
+         .reuse_until = cache ? os_time_get_nano() + 8000000000LL
+                              : (buffer && res->bo.map ? os_time_get_nano() + 1000000000LL : 0),
       };
       if (cache) {
          screen->cached_texture_bytes += res->bo.size;
@@ -1623,6 +1671,20 @@ enum native_allocation_layout { native_implicit, native_explicit_linear, native_
  */
 static void native_boost_thread(bool driver_thread);
 
+/* The D3D10 UMD's NV12 / P010 storage: one linear R8 / R16 texture holding every slice
+ * (luma then CbCr rows, slices stacked; a decoder MFT array of 8 1080p
+ * slices is 1920x13056). It is never sampled or rendered as a whole, only
+ * through SunxiNv12Plane aliases of legal sizes, so it may exceed the
+ * 8192-texel limit in height (P010 decoder arrays of 13 1080p slices are
+ * 1920x21060: without R16 here the HEVC Main 10 MFT fell back to software). */
+static bool native_linear_container(const struct pipe_resource *templ)
+{
+   return templ->target == PIPE_TEXTURE_2D &&
+          (templ->format == PIPE_FORMAT_R8_UNORM || templ->format == PIPE_FORMAT_R16_UNORM) &&
+          templ->bind == (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR) && !templ->last_level &&
+          templ->array_size == 1 && templ->depth0 == 1 && templ->nr_samples <= 1;
+}
+
 static void native_threaded_resource_init(struct native_resource *res)
 {
    threaded_resource_init(&res->base, false);
@@ -1651,7 +1713,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
 #ifdef _WIN32
    /* A primary (d3d10umd): see scanout_contiguous. Only a hint. */
    if (!buffer)
-      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY;
+      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY |
+                       PVR_NATIVE_RESOURCE_FLAG_ENGINE | PVR_NATIVE_RESOURCE_FLAG_VE_INPUT;
 #endif
    unsigned bind = templ->bind;
    /* Mesa adds SAMPLER_VIEW to renderbuffer allocations. A depth-only
@@ -1677,6 +1740,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
     */
    unsigned allocation_bind = buffer ?
       bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE) : bind;
+   const unsigned max_dim = (!(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+                             !volume && samples <= 1) ? 16384u : 8192u;
    if (!native_is_format_supported(base, allocation_format, templ->target, templ->nr_samples,
                                    templ->nr_storage_samples, allocation_bind) ||
        (array ? !templ->array_size || templ->array_size > PVR_NATIVE_TEXTURE_ARRAY_LAYERS :
@@ -1687,7 +1752,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        (cube && (templ->width0 != templ->height0 || templ->array_size % 6)) ||
        (templ->flags & ~allowed_flags) || !templ->width0 || !templ->height0 ||
        (buffer ? (templ->height0 != 1 || templ->width0 > INT_MAX) :
-                 (templ->width0 > 8192 || templ->height0 > 8192)))
+                 (templ->width0 > max_dim ||
+                  templ->height0 > (native_linear_container(templ) ? 65536u : max_dim))))
       return NULL;
    if (samples > 1 && templ->last_level)
       return NULL;
@@ -1897,15 +1963,27 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       if (res->cpu_cached)
          flags |= PVR_NATIVE_BO_CPU_CACHED;
 #ifdef _WIN32
+      /* Only explicitly encoder-bound NV12 images request low physical
+       * pages. A regular allocation still permits the staging fallback. */
+      if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_VE_INPUT) && templ->target == PIPE_TEXTURE_2D &&
+          templ->format == PIPE_FORMAT_R8_UNORM && (templ->bind & PIPE_BIND_LINEAR) &&
+          !res->twiddled && !res->compression_header && !res->cpu_cached && !screen->lost) {
+         res->scanout_contiguous =
+            !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS |
+                                              PVR_NATIVE_BO_VE_INPUT);
+      }
       /* A linear 32-bit image the frontend wants shown from its own
        * storage: try for one run of pages. Without one (old kernel driver,
        * fragmented memory) it is an ordinary image, and presenting it copies. */
-      if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT) && templ->target == PIPE_TEXTURE_2D &&
+      if ((templ->flags & (PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_ENGINE)) &&
+          templ->target == PIPE_TEXTURE_2D &&
           cpp == 4 && samples == 1 && templ->nr_samples <= 1 && !templ->last_level && res->stride &&
           !res->twiddled && !res->compression_header && !res->compress_on_clear && !scanout_fbc &&
           !res->cpu_cached && !screen->lost) {
+         /* Only for the G2D (a zero-copy surface, not a primary): IOMMU pages do. */
+         const uint64_t engine = (templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT) ? 0 : PVR_NATIVE_BO_ENGINE;
          res->scanout_contiguous =
-            !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS);
+            !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS | engine);
       }
       if (!res->scanout_contiguous && (templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY))
          ret = -ENOMEM;
@@ -2070,6 +2148,12 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    struct native_screen *screen = (struct native_screen *)base;
    struct native_resource *res = (struct native_resource *)resource;
    threaded_resource_deinit(resource);
+   if (res->alias_parent) {
+      /* A plane view: the BO belongs to the parent. */
+      pipe_resource_reference(&res->alias_parent, NULL);
+      free(res);
+      return;
+   }
    const uint64_t address = res->bo.address;
    const size_t size = res->bo.size;
 #ifdef HAVE_POWERVR
@@ -2082,6 +2166,14 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
       if (!native_compute_free_buffer(screen, &res->scalar_image))
          screen->lost = true;
    }
+#ifdef _WIN32
+   /* The other pages of a pipelined back buffer (the frontend waited for
+    * the kernel driver's copies before destroying it). */
+   if (res->zc_alt.handle) {
+      native_finish_draws_locked(screen);
+      (void)native_compute_free_buffer(screen, &res->zc_alt);
+   }
+#endif
    free(res->snapshot_copy);
    if (screen->snapshot.owner == res) {
       screen->snapshot.owner = NULL;
@@ -2382,6 +2474,305 @@ bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *
    return ok && !pvr_native_os_scanout_bind(key, handle, resource->width0, resource->height0, stride);
 }
 
+/*
+ * Zero-copy surfaces (docs/bringup/zero-copy-surfaces.md). The d3d10umd
+ * frontend offers a shareable texture's pages under its WDDM share token
+ * (export) and another process maps those pages instead of copying pixels
+ * (import). The layout both sides agree on is the linear one the WDDM
+ * allocation describes: no twiddling, no compression.
+ */
+static bool native_share_ready_locked(struct native_screen *screen, struct native_resource *res)
+{
+   bool ok = !screen->lost && native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, res);
+   /* A clear that was only recorded so far has to be in the pixels now. */
+   if (ok && (res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)))
+      ok = native_materialize_clear(screen, res) && native_finish_draws_locked(screen);
+   return ok && !res->twiddled && !res->compression_header && !res->scanout_fbc && res->stride && res->bo.handle;
+}
+
+bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token)
+{
+   if (!ctx || !resource || !token || !pvr_native_owns_screen(ctx->screen) ||
+       resource->target != PIPE_TEXTURE_2D || resource->last_level || resource->nr_samples > 1)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (res->share_imported)
+      return false;
+   mtx_lock(&screen->mutex);
+   bool ok = native_share_ready_locked(screen, res);
+   const uint32_t handle = res->bo.handle;
+   mtx_unlock(&screen->mutex);
+   ok = ok && !pvr_native_os_share_export(handle, token);
+   if (ok) {
+      res->share_token = token;
+      res->share_handle = handle;
+   }
+   return ok;
+}
+
+/* Before the frontend presents (or otherwise hands over) an exported
+ * surface: all its pixels are in the offered pages, the GPU is done with
+ * them. Sync v1: the CPU waits, as for a direct scan-out. */
+bool pvr_native_share_present(struct pipe_context *ctx, struct pipe_resource *resource)
+{
+   if (!ctx || !resource || !pvr_native_owns_screen(ctx->screen))
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (!res->share_token || res->share_imported)
+      return false;
+   struct pipe_fence_handle *fence = NULL;
+   ctx->flush(ctx, &fence, 0);
+   if (fence) {
+      ctx->screen->fence_finish(ctx->screen, ctx, fence, OS_TIMEOUT_INFINITE);
+      ctx->screen->fence_reference(ctx->screen, &fence, NULL);
+   }
+   mtx_lock(&screen->mutex);
+   bool ok = native_share_ready_locked(screen, res);
+   const uint32_t handle = res->bo.handle;
+   mtx_unlock(&screen->mutex);
+   /* New pages (a layout change): offer them instead. */
+   if (ok && handle != res->share_handle) {
+      ok = !pvr_native_os_share_export(handle, res->share_token);
+      if (ok)
+         res->share_handle = handle;
+   }
+   return ok;
+}
+
+static int native_transfer_copy_locked(struct native_screen *screen, struct native_resource *dst,
+                                       struct native_resource *src, const struct pipe_box *source,
+                                       const struct pipe_box *target, const struct pipe_box *clip,
+                                       bool flip_x, bool flip_y, bool linear,
+                                       enum pipe_format src_format, enum pipe_format dst_format,
+                                       const uint8_t swizzle[4]);
+
+/* After a pipelined present (1.0.0.205): the next frame goes into a second
+ * set of pages while the kernel driver's G2D still copies the presented
+ * ones (an application presents one back buffer again and again; DXGI blt
+ * model). The presented pixels are carried over by a GPU copy queued here,
+ * not waited for, so a SEQUENTIAL chain keeps its contents. The caller has
+ * waited for the copy of the other pages (SUNXI_WDDM_SHARE_ESC_WAITCOPY).
+ * False: no second set of pages; the caller must not pipeline. */
+bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *resource)
+{
+   if (!ctx || !resource || !pvr_native_owns_screen(ctx->screen))
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (res->share_imported || !res->share_token)
+      return false;
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && res->bo.handle;
+   if (ok && !res->zc_alt.handle) {
+      ok = !native_create_resource_bo_locked(screen, &res->zc_alt, res->bo.size,
+                                            DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | PVR_NATIVE_BO_CONTIGUOUS |
+                                               PVR_NATIVE_BO_ENGINE);
+      if (!ok)
+         res->zc_alt = (struct pvr_native_bo){0};
+   }
+   if (ok) {
+      struct native_resource alt = { .base = res->base, .stride = res->stride, .bo = res->zc_alt };
+      const struct pipe_box box = { .width = res->base.width0, .height = res->base.height0, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &alt, res, &box, &box, &box, false, false, false,
+                                        res->base.format, res->base.format, NULL);
+   }
+   if (ok) {
+      const struct pvr_native_bo presented = res->bo;
+      res->bo = res->zc_alt;
+      res->zc_alt = presented;
+      res->revision = ++screen->resource_revision;
+   }
+   mtx_unlock(&screen->mutex);
+   return ok;
+}
+
+/* A pipelined present of a blt-model back buffer (1.0.0.203): flush the
+ * frontend, submit the recorded draws and offer the pages under token, all
+ * without waiting for the GPU. *seq: the kernel driver's submit sequence
+ * the frame ends with, which its G2D copy waits for (0: nothing pending).
+ * False when the pixels are not plain yet (a recorded clear, a compressed
+ * or twiddled layout): the caller takes the waiting path
+ * (pvr_native_share_export + pvr_native_share_present). */
+bool pvr_native_share_flush(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token, uint64_t *seq)
+{
+   if (seq)
+      *seq = 0;
+   if (!ctx || !resource || !token || !seq || !pvr_native_owns_screen(ctx->screen) ||
+       resource->target != PIPE_TEXTURE_2D || resource->last_level || resource->nr_samples > 1)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (res->share_imported)
+      return false;
+   ctx->flush(ctx, NULL, 0);
+   mtx_lock(&screen->mutex);
+   /* Submit first: a clear recorded for this frame is carried out by its
+    * render (an application that clears every frame looked like a pending
+    * clear before, and never got the pipelined path, 1.0.0.203). */
+   bool ok = !screen->lost && native_submit_draws_locked(screen);
+   ok = ok && !res->pending_clear && !(screen->snapshot.active && screen->snapshot.owner == res) &&
+        !res->twiddled && !res->compression_header && !res->scanout_fbc && res->stride && res->bo.handle;
+   const uint32_t tail = ok ? native_render_tail_sync(screen) : 0;
+   const uint32_t handle = res->bo.handle;
+   mtx_unlock(&screen->mutex);
+   if (!ok)
+      return false;
+   *seq = tail ? pvr_native_os_sync_seq(tail) : 0;
+   if (handle != res->share_handle || token != res->share_token) {
+      if (pvr_native_os_share_export(handle, token))
+         return false;
+      res->share_token = token;
+      res->share_handle = handle;
+   }
+   return true;
+}
+
+struct pipe_resource *pvr_native_share_import(struct pipe_screen *base, const struct pipe_resource *templ,
+                                              uint64_t token, unsigned stride)
+{
+   if (!base || !templ || !token || !pvr_native_owns_screen(base))
+      return NULL;
+   struct native_screen *screen = (struct native_screen *)base;
+   const unsigned cpp = util_format_get_blocksize(templ->format);
+   if (!native_shareable_color_format(templ->format) || templ->target != PIPE_TEXTURE_2D ||
+       templ->last_level || templ->next || templ->array_size != 1 || templ->depth0 != 1 ||
+       templ->nr_samples > 1 || !templ->width0 || !templ->height0 ||
+       templ->width0 > 8192 || templ->height0 > 8192 || !cpp ||
+       stride < util_format_get_stride(templ->format, templ->width0) || stride % cpp || stride % 64)
+      return NULL;
+   uint32_t handle = 0;
+   uint64_t size = 0;
+   if (pvr_native_os_share_import(token, &handle, &size))
+      return NULL;
+   struct pvr_native_bo bo = {.handle = handle, .size = (size_t)size};
+   struct native_resource *res = NULL;
+   if (size >= (uint64_t)stride * templ->height0 && size <= SIZE_MAX && !(size & (page_size - 1)))
+      res = calloc(1, sizeof(*res));
+   mtx_lock(&screen->mutex);
+   uint64_t address = res && !screen->lost ? util_vma_heap_alloc(&screen->general, bo.size, page_size) : 0;
+   if (address) {
+      struct drm_pvr_ioctl_vm_map_args map = {
+         .vm_context_handle = screen->vm, .device_addr = address,
+         .handle = bo.handle, .size = bo.size,
+      };
+      if (!pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_VM_MAP, &map)) {
+         bo.address = address;
+         res->shared = native_share_bo(screen, &bo, -1);
+      } else {
+         util_vma_heap_free(&screen->general, address, bo.size);
+      }
+   }
+   if (!res || !res->shared) {
+      if (pvr_native_bo_destroy(screen->fd, screen->vm, &bo))
+         screen->lost = true;
+      else if (bo.address)
+         util_vma_heap_free(&screen->general, bo.address, bo.size);
+      mtx_unlock(&screen->mutex);
+      free(res);
+      return NULL;
+   }
+   /* Another process writes it: every use must go to the pages. */
+   res->shared->implicit_flush_required = true;
+   mtx_unlock(&screen->mutex);
+   res->bo = res->shared->bo;
+   res->base = *templ;
+   res->base.screen = base;
+   res->stride = stride;
+   res->share_token = token;
+   res->share_imported = true;
+   pipe_reference_init(&res->base.reference, 1);
+   native_threaded_resource_init(res);
+   return &res->base;
+}
+
+/* A whole-image copy drawn by the GPU (native_try_copy_color), for the WGL
+ * framebuffer: its private, twiddled render targets go into the linear shared
+ * texture this way; the transfer job takes 7-9 ms for that layout change at
+ * 800x600. Returns once the GPU has written dst. */
+bool pvr_native_draw_copy(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src)
+{
+   if (!ctx || !dst || !src || !pvr_native_owns_screen(ctx->screen) || dst->target != PIPE_TEXTURE_2D ||
+       src->target != PIPE_TEXTURE_2D || dst->nr_samples > 1 || src->nr_samples > 1)
+      return false;
+   return native_try_copy_color(ctx, dst, src);
+}
+
+/* An import whose owner synchronizes explicitly (the WGL framebuffer: it
+ * waits for the GL fence of a frame before D3D11 reads the texture, after
+ * flush_resource). Without implicit flushes a recorded clear stays folded into
+ * the next render instead of becoming a render job of its own at every
+ * framebuffer bind: glmark2's window frames took 1.2 render jobs of 1.22 ms
+ * each, against 0.76 ms off screen. */
+void pvr_native_share_set_explicit(struct pipe_resource *resource)
+{
+   if (!resource || !pvr_native_owns_screen(resource->screen))
+      return;
+   struct native_screen *screen = (struct native_screen *)resource->screen;
+   struct native_resource *res = (struct native_resource *)resource;
+   mtx_lock(&screen->mutex);
+   if (res->shared) {
+      res->shared->implicit_flush_required = false;
+      res->shared->explicit_flush_exported = true;
+   }
+   mtx_unlock(&screen->mutex);
+}
+
+/* The OS surface a blt-model back buffer is presented to (the kernel
+ * driver's SUNXI_WDDM_SHARE_ESC_GPUDST): an import the GPU copies each frame
+ * into (native_try_transfer_copy), ordered by the submit sequence the
+ * present hands over, not by a CPU wait. */
+struct pipe_resource *pvr_native_gpu_target_import(struct pipe_screen *base, const struct pipe_resource *templ,
+                                                   uint64_t token, unsigned stride)
+{
+   struct pipe_resource *res = pvr_native_share_import(base, templ, token, stride);
+   if (res)
+      ((struct native_resource *)res)->gpu_target = true;
+   return res;
+}
+
+/* After pvr_native_share_flush: the frame of resource copied into target on
+ * the GPU (format conversion included, no CPU wait). *seq: the submit
+ * sequence the copy ends with. False when the copy cannot be done (the
+ * caller stops using the target); the screen stays usable. */
+bool pvr_native_gpu_target_copy(struct pipe_context *ctx, struct pipe_resource *resource, unsigned dst_x, unsigned dst_y,
+                                struct pipe_resource *target, uint64_t *seq)
+{
+   if (!ctx || !resource || !target || !seq || !pvr_native_owns_screen(ctx->screen) ||
+       resource->screen != ctx->screen || target->screen != ctx->screen)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *src = (struct native_resource *)resource;
+   struct native_resource *dst = (struct native_resource *)target;
+   /* The target can be larger: a window's redirection surface (frame included)
+    * gets the back buffer at the client area's offset. */
+   if (!dst->gpu_target || src->share_imported || (uint64_t)dst_x + src->base.width0 > dst->base.width0 ||
+       (uint64_t)dst_y + src->base.height0 > dst->base.height0 || src->base.nr_samples > 1)
+      return false;
+   const struct pipe_box box = { .width = src->base.width0, .height = src->base.height0, .depth = 1 };
+   const struct pipe_box dst_box = { .x = (int)dst_x, .y = (int)dst_y, .width = src->base.width0,
+                                     .height = src->base.height0, .depth = 1 };
+   /* Opaque, as the kernel driver's G2D copy was (SUNXI_G2D_VIDEO_OPAQUE): the
+    * OS composes the window with this alpha, and applications leave it 0. */
+   const unsigned char opaque[4] = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_1 };
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && src->bo.handle && dst->bo.handle;
+   if (ok) {
+      /* The kernel driver waits for this copy's sequence before anyone reads the
+       * target, and the next render here is ordered after the copy (copy_is_tail):
+       * no CPU wait for the copy itself. */
+      screen->copy_kernel_ordered = true;
+      ok = !native_transfer_copy_locked(screen, dst, src, &box, &dst_box, &dst_box, false, false, false,
+                                        src->base.format, dst->base.format, opaque);
+      screen->copy_kernel_ordered = false;
+   }
+   const uint32_t tail = ok ? native_render_tail_sync(screen) : 0;
+   mtx_unlock(&screen->mutex);
+   *seq = tail ? pvr_native_os_sync_seq(tail) : 0;
+   return ok;
+}
+
 bool pvr_native_scanout_capable(const struct pipe_resource *resource)
 {
    return resource && pvr_native_owns_screen(resource->screen) &&
@@ -2423,6 +2814,12 @@ static bool native_can_replace_texture_storage(const struct native_resource *res
    if (res->shared || res->scanout)
       return false;
 #endif
+#ifdef _WIN32
+   /* Exported (zero-copy): importers hold an alias of these very pages and
+    * never import again, so the storage must not be swapped. */
+   if (res->share_token)
+      return false;
+#endif
    /* Small private twiddled images already have fence-backed retirement.
     * A complete discard upload can fill fresh storage while reads of
     * the original backing finish.
@@ -2451,35 +2848,83 @@ static bool native_cpu_only_constants(const struct native_resource *res)
           !res->gpu_reads_address && res->bo.map;
 }
 
+/* A retired buffer storage of this size whose fence has passed: reused for a
+ * discard instead of a new BO (several kernel calls). Contents are undefined
+ * after a discard, so no clear. True: *out holds it, the slot is free. */
+static bool native_take_retired_buffer_locked(struct native_screen *screen, size_t size,
+                                              struct pvr_native_bo *out)
+{
+   for (unsigned i = native_texture_retire_slots; i < ARRAY_SIZE(screen->retired_textures); i++) {
+      struct native_retired_texture *retired = &screen->retired_textures[i];
+      if (!retired->bo.handle || retired->bo.size != size || !retired->bo.map ||
+          !native_retired_texture_ready(retired))
+         continue;
+      *out = retired->bo;
+      if (retired->fence_fd >= 0)
+         close(retired->fence_fd);
+      *retired = (struct native_retired_texture){0};
+      return true;
+   }
+   return false;
+}
+
 static bool native_replace_resource_storage_locked(struct native_screen *screen,
                                                     struct native_resource *res)
 {
-   if ((res->base.target != PIPE_BUFFER &&
-        res->bo.size > screen->texture_cache_limit - screen->cached_texture_bytes) ||
-       !native_submit_draws_locked(screen))
+   const bool buffer = res->base.target == PIPE_BUFFER;
+   if (!buffer && res->bo.size > screen->texture_cache_limit - screen->cached_texture_bytes)
       return false;
+   /* A buffer with draws still being recorded: rename at once. Those draws
+    * hold the old VA; its storage is retired unfenced and gets the fence of
+    * the submission that carries them (native_fence_unfenced_retirements_locked).
+    * Submitting here first cost a kernel submit per discard (glmark2 maps a
+    * dynamic vertex buffer with DISCARD every frame: 0.3-1.6 ms). */
+   const bool pending = buffer && screen->render.batch.count;
+   if (!pending) {
+      if (!native_submit_draws_locked(screen))
+         return false;
+      uint32_t tail = native_render_tail_sync(screen);
+      if (!tail)
+         return false;
+      int fd = native_export_sync_file(screen, tail);
+      if (fd < 0)
+         return false;
+      bool idle = native_upload_ready(fd);
+      close(fd);
+      if (idle)
+         return false;
+   }
 
-   uint32_t tail = native_render_tail_sync(screen);
-   if (!tail)
-      return false;
-   int fd = native_export_sync_file(screen, tail);
-   if (fd < 0)
-      return false;
-   bool idle = native_upload_ready(fd);
-   close(fd);
-   if (idle)
-      return false;
-
-   /* The submitted jobs have captured the old VA. A full discard upload
-    * can use different backing while those jobs retain the old BO. */
+   /* The submitted (or still recorded) jobs have captured the old VA. A full
+    * discard upload can use different backing while those jobs retain the old BO. */
    const struct pvr_native_bo original = res->bo;
-   native_reap_textures_locked(screen);
-   native_take_cached_texture_locked(screen, res, original.size);
-   struct pvr_native_bo fresh = res->bo;
-   res->bo = original;
-   if (fresh.handle == original.handle &&
-       native_create_resource_bo_locked(screen, &fresh, original.size, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
-      return false;
+   struct pvr_native_bo fresh = original;
+   /* How buffer renames find storage (every 512th to the trace). */
+   static unsigned rename_hits, rename_new, rename_busy;
+   const bool reused = buffer && native_take_retired_buffer_locked(screen, original.size, &fresh);
+   if (buffer) {
+      if (reused) {
+         rename_hits++;
+      } else {
+         rename_new++;
+         unsigned held = 0;
+         for (unsigned i = native_texture_retire_slots; i < ARRAY_SIZE(screen->retired_textures); i++)
+            held += screen->retired_textures[i].bo.handle != 0;
+         rename_busy += held;
+      }
+      if (((rename_hits + rename_new) & 511) == 0)
+         fprintf(stderr, "PowerVR native buffer renames: %u reused, %u new BOs (retire slots held then: %u on average)\n",
+                 rename_hits, rename_new, rename_new ? rename_busy / rename_new : 0);
+   }
+   if (!reused) {
+      native_reap_textures_locked(screen);
+      native_take_cached_texture_locked(screen, res, original.size);
+      fresh = res->bo;
+      res->bo = original;
+      if (fresh.handle == original.handle &&
+          native_create_resource_bo_locked(screen, &fresh, original.size, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+         return false;
+   }
 
    if (!native_retire_resource_locked(screen, res)) {
       uint64_t address = fresh.address;
@@ -2646,6 +3091,13 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
        (uint64_t)box->z + box->depth > util_num_layers(resource, level) ||
        (uint64_t)box->x + box->width > width || (uint64_t)box->y + box->height > height)
       return NULL;
+   /* An imported zero-copy surface has no CPU mapping: only a read through a
+    * GPU copy into a cached image (below). */
+   if (native_gpu_only(res) &&
+       ((usage & (PIPE_MAP_WRITE | PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
+                  PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DONTBLOCK)) ||
+        level || !native_blit_rgba8(resource->format)))
+      return NULL;
    if (resource->last_level && res->compression_header && !native_compute_decompress(ctx, res))
       return NULL;
    struct native_screen *screen = (struct native_screen *)ctx->screen;
@@ -2681,8 +3133,21 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    /* The retirement queue already keeps submitted vertex/index addresses
     * valid until the fragment fence. Only private, bounded BOs can be
     * renamed while the GPU is still consuming the previous storage. */
-   bool rename_buffer = vertex_buffer && res->bo.map && !res->stream_upload &&
-                        res->bo.size <= native_retire_buffer_max;
+   /* Constant buffers too: their draws captured the address when recorded
+    * (native_uniform_address), and a full UpdateSubresource of one each frame
+    * (ANGLE's uniforms) waited for the GPU every frame. */
+   const unsigned renamable = vertex_input | PIPE_BIND_CONSTANT_BUFFER;
+   bool renamable_buffer = resource->target == PIPE_BUFFER &&
+                           (resource->bind & renamable) && !(resource->bind & ~renamable) &&
+                           !(resource->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT));
+   /* CPU-only dynamic constants (native_cpu_only_constants) are copied into
+    * each draw when it is recorded, so a concurrent map is already safe: a
+    * rename only costs a new storage per map. Renaming them (1.0.0.229..291)
+    * made AIO D3D11 Draw 512 (512 Map(WRITE_DISCARD) of a 64-byte constant
+    * buffer per frame, ~260 us each) drop from 60-80 fps to 5-9 fps. */
+   bool rename_buffer = renamable_buffer && res->bo.map && !res->stream_upload &&
+                        res->bo.size <= native_retire_buffer_max &&
+                        !native_cpu_only_constants(res);
 #ifdef HAVE_POWERVR
    rename_buffer &= !res->shared && !res->scanout;
 #endif
@@ -2704,11 +3169,58 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
         resource->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
         res->twiddled && !res->compression_header));
    bool rename = rename_buffer || (direct_texture && !first_texture_upload);
-   bool replaced = !screen->lost && rename && full_upload &&
+   /* A partial discard still needs the untouched bytes. Limit the CPU
+    * copy to small private vertex/index buffers with no GPU writer.
+    * The bind mask alone is insufficient: GL can rebind them for writes. */
+   bool preserve = rename_buffer && vertex_buffer && !full_upload &&
+      res->bo.size <= 64u * 1024u && !p_atomic_read(&res->gpu_write_binding) &&
+      (usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_WRITE && (usage & PIPE_MAP_DISCARD_RANGE) &&
+      !(usage & (PIPE_MAP_FLUSH_EXPLICIT | PIPE_MAP_DISCARD_WHOLE_RESOURCE |
+                 PIPE_MAP_DONTBLOCK)) && !level && !box->y && !box->z &&
+      box->height == 1 && box->depth == 1 && (unsigned)box->width < width;
+   preserve &= !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT |
+                          PIPE_MAP_COHERENT | TC_TRANSFER_MAP_NO_INVALIDATE)) &&
+               !res->texture_maps && !res->write_maps;
+   bool cached = preserve && res->revision && screen->vertex_shadow_revision == res->revision;
+   const uint8_t *old_map = preserve ? res->bo.map : NULL;
+   bool replaced = !screen->lost && rename && (full_upload || preserve) &&
       !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
                  TC_TRANSFER_MAP_NO_INVALIDATE)) &&
       !res->texture_maps && !res->write_maps &&
       native_replace_resource_storage_locked(screen, res);
+   if (replaced && preserve) {
+      /* The screen mutex keeps the retired BO alive until both copies
+       * finish. The caller writes the discarded range directly. */
+      /* Reading a write-combined BO repeatedly costs more than a fence on
+       * some CPUs. Seed the single cache on the first busy partial discard.
+       * On unmap refresh only the bytes written by the application. */
+      if (!screen->vertex_shadow)
+         screen->vertex_shadow = malloc(64u * 1024u);
+      if (screen->vertex_shadow) {
+         if (!cached)
+            memcpy(screen->vertex_shadow, old_map, width);
+         old_map = screen->vertex_shadow;
+         cached = true;
+      }
+      uint8_t *new_map = res->bo.map;
+      const unsigned end = box->x + box->width;
+      if (box->x)
+         memcpy(new_map, old_map, box->x);
+      if (end < width)
+         memcpy(new_map + end, old_map + end, width - end);
+   }
+   if (buffer && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) && !replaced && !concurrent_buffer_map) {
+      /* Why a whole-buffer discard waits for the GPU (the first few). */
+      static int logs;
+      if (logs < 12) {
+         logs++;
+         fprintf(stderr, "PowerVR native discard map not renamed: size %u bind 0x%x usage %u flags 0x%x bo.map %d "
+                 "stream %d renamable %d full %d texmaps %u writemaps %u batch %u box %d+%d/%u retired-size-ok %d\n",
+                 resource->width0, resource->bind, resource->usage, resource->flags, res->bo.map != NULL,
+                 res->stream_upload, renamable_buffer, full_upload, res->texture_maps, res->write_maps,
+                 screen->render.batch.count, box->x, box->width, width, res->bo.size <= native_retire_buffer_max);
+      }
+   }
    bool ready = !screen->lost;
    if (ready && !concurrent_buffer_map && !first_texture_upload && !replaced) {
       if (vertex_buffer && (usage & PIPE_MAP_WRITE) &&
@@ -2753,6 +3265,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       /* Linear buffers need no staging after the wait. Publish the write
        * generation and pin its backing before another context can draw. */
       res->revision = ++screen->resource_revision;
+      if (cached)
+         screen->vertex_shadow_revision = res->revision;
       if (!box->x && box->width == resource->width0 && !(usage & PIPE_MAP_FLUSH_EXPLICIT))
          res->cpu_vertex_revision = res->revision;
       res->write_maps++;
@@ -2784,8 +3298,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
                   PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DONTBLOCK)) &&
        resource->target == PIPE_TEXTURE_2D && !level && !resource->last_level && !multisample && !depth &&
        resource->array_size <= 1 && !res->twiddled && !res->compression_header && !res->scanout_fbc &&
-       !res->cpu_cached && res->bo.map && native_blit_rgba8(resource->format) &&
-       (uint64_t)box->width * box->height >= 256 * 256) {
+       !res->cpu_cached && (res->bo.map || native_gpu_only(res)) && native_blit_rgba8(resource->format) &&
+       (native_gpu_only(res) || (uint64_t)box->width * box->height >= 256 * 256)) {
       static int32_t reads[2];
       struct pipe_resource temp = {
          .target = PIPE_TEXTURE_2D, .format = resource->format,
@@ -2992,8 +3506,13 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
    if (buffer_write || mapping->tracks_texture_map) {
       struct native_resource *res = (struct native_resource *)transfer->resource;
       mtx_lock(&screen->mutex);
-      if (buffer_write)
+      if (buffer_write) {
+         if (res->revision && res->revision == screen->vertex_shadow_revision) {
+            const unsigned x = transfer->box.x;
+            memcpy(screen->vertex_shadow + x, (const uint8_t *)res->bo.map + x, transfer->box.width);
+         }
          res->write_maps--;
+      }
       if (mapping->tracks_texture_map)
          res->texture_maps--;
       mtx_unlock(&screen->mutex);
@@ -3079,6 +3598,157 @@ static bool native_blit_clip_axis(int dst_start, int dst_extent, int dst_limit,
 static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_blit_info *blit,
                                     const struct pipe_box *source, bool flip_x, bool flip_y);
 
+static int native_transfer_copy_locked(struct native_screen *screen, struct native_resource *dst,
+                                       struct native_resource *src, const struct pipe_box *source,
+                                       const struct pipe_box *target, const struct pipe_box *clip,
+                                       bool flip_x, bool flip_y, bool linear,
+                                       enum pipe_format src_format, enum pipe_format dst_format,
+                                       const uint8_t swizzle[4]);
+
+/* A buffer seen as a linear BGRA8 image: w x h texels at byte offset off, rows of pitch bytes. */
+static struct native_resource native_buffer_view(const struct native_resource *res, uint64_t off,
+                                                 unsigned w, unsigned h, unsigned pitch)
+{
+   struct native_resource v = *res;
+   v.base.target = PIPE_TEXTURE_2D;
+   v.base.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   v.base.width0 = w;
+   v.base.height0 = h;
+   v.base.depth0 = 1;
+   v.base.array_size = 1;
+   v.base.last_level = 0;
+   v.base.nr_samples = 0;
+   v.base.nr_storage_samples = 0;
+   v.base.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+   v.bo.address += off;
+   v.stride = pitch;
+   v.twiddled = false;
+   v.compression_header = 0;
+   v.depth_compressed = false;
+   v.depth_header = 0;
+   v.scanout_fbc = false;
+   v.compress_on_clear = false;
+   v.pending_clear = false;
+   v.pristine_clear = false;
+   v.texture_maps = 0;
+   v.write_maps = 0;
+#ifdef HAVE_POWERVR
+   v.shared = NULL;
+   v.scanout = false;
+#endif
+   return v;
+}
+
+/*
+ * Buffer to buffer copies on the GPU's transfer engine (D3D11 uploads go
+ * staging -> default buffer with CopySubresourceRegion). The CPU path waited
+ * for all GPU work and read the staging buffer through a write-combined
+ * mapping (~145 MB/s: glmark2 terrain copies ~17 MB a frame and ran at 4 fps).
+ * Large, 64-byte aligned copies only; the rest stays on the CPU. Rows of 16 KiB
+ * (4096 BGRA8 texels), then one partial row.
+ */
+static bool native_copy_buffer_gpu(struct pipe_context *ctx, struct pipe_resource *dst, unsigned dstx,
+                                   struct pipe_resource *src, unsigned srcx, unsigned bytes)
+{
+   const unsigned row_texels = 4096, row_bytes = row_texels * 4;
+   if (bytes < 64 * 1024 || (srcx | dstx | bytes) & 63 || src == dst)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *s = (struct native_resource *)src, *d = (struct native_resource *)dst;
+   static const unsigned char identity[4] = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && s->bo.handle && d->bo.handle && !s->pending_clear && !d->pending_clear;
+   const unsigned rows = bytes / row_bytes, rest = bytes % row_bytes;
+   if (ok && rows) {
+      struct native_resource sv = native_buffer_view(s, srcx, row_texels, rows, row_bytes);
+      struct native_resource dv = native_buffer_view(d, dstx, row_texels, rows, row_bytes);
+      const struct pipe_box box = { .width = (int)row_texels, .height = (int)rows, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &dv, &sv, &box, &box, &box, false, false, false,
+                                        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, identity);
+   }
+   if (ok && rest) {
+      const uint64_t done = (uint64_t)rows * row_bytes;
+      struct native_resource sv = native_buffer_view(s, srcx + done, rest / 4, 1, align(rest, 64));
+      struct native_resource dv = native_buffer_view(d, dstx + done, rest / 4, 1, align(rest, 64));
+      const struct pipe_box box = { .width = (int)(rest / 4), .height = 1, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &dv, &sv, &box, &box, &box, false, false, false,
+                                        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, identity);
+   }
+   if (ok) {
+      d->gpu_accessed = true;
+      /* The transfer writes through a temporary view, without a CPU map
+       * to bump the original buffer's revision. */
+      p_atomic_set(&d->gpu_write_binding, true);
+   }
+   mtx_unlock(&screen->mutex);
+   static int32_t outcomes[2];
+   const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
+   if (n <= 2 || !(n & 1023))
+      fprintf(stderr, "PowerVR native buffer copy of %u bytes on the GPU: %s (#%d)\n", bytes,
+              ok ? "done" : "refused, CPU copy", n);
+   return ok;
+}
+
+/*
+ * Copies between linear 8- and 16-bit images (NV12 and P010 pictures: the
+ * Media Foundation decoders copy each decoded picture out of the decoder's
+ * array) on the GPU's transfer engine, each row seen as BGRA8 texels. The CPU
+ * path read the source through a write-combined mapping: 89 ms for a 4K NV12
+ * picture, 178 ms for P010 (2026-12-14). Rows must start, end and be pitched
+ * on 64 bytes; the rest stays on the CPU.
+ *
+ * The copy is waited for: the decoders write their targets through the BO
+ * (the video engine, or the CPU for HEVC Main 10), not through a map that
+ * would wait for the GPU to have read them.
+ */
+static unsigned native_last_copy_slot(const struct native_screen *screen);
+static bool native_wait_copy_slot(struct native_screen *screen, unsigned slot);
+
+static bool native_copy_linear_gpu(struct pipe_context *ctx, struct pipe_resource *dst, unsigned dst_level,
+                                   unsigned dstx, unsigned dsty, unsigned dstz, struct pipe_resource *src,
+                                   unsigned src_level, const struct pipe_box *source)
+{
+   struct native_resource *s = (struct native_resource *)src, *d = (struct native_resource *)dst;
+   const unsigned cpp = util_format_get_blocksize(src->format);
+   if (src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D || src_level || dst_level || dstz ||
+       source->z || source->depth != 1 || (cpp != 1 && cpp != 2) || cpp != util_format_get_blocksize(dst->format) ||
+       util_format_is_compressed(src->format) || util_format_is_compressed(dst->format) ||
+       src->nr_samples > 1 || dst->nr_samples > 1 || s->twiddled || d->twiddled ||
+       s->compression_header || d->compression_header || s->depth_texture || d->depth_texture ||
+       source->x < 0 || source->y < 0 || source->width <= 0 || source->height <= 0 ||
+       (uint64_t)source->x + source->width > src->width0 || (uint64_t)source->y + source->height > src->height0 ||
+       (uint64_t)dstx + source->width > dst->width0 || (uint64_t)dsty + source->height > dst->height0)
+      return false;
+   const unsigned row_bytes = source->width * cpp;
+   const uint64_t src_off = (uint64_t)source->y * s->stride + (uint64_t)source->x * cpp;
+   const uint64_t dst_off = (uint64_t)dsty * d->stride + (uint64_t)dstx * cpp;
+   if ((uint64_t)row_bytes * source->height < 64 * 1024 || (row_bytes | s->stride | d->stride) & 63 ||
+       (src_off | dst_off) & 63 || row_bytes / 4 > 8192 || source->height > 8192 || s == d)
+      return false;
+
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   static const unsigned char identity[4] = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && s->bo.handle && d->bo.handle && !s->pending_clear && !d->pending_clear;
+   if (ok) {
+      struct native_resource sv = native_buffer_view(s, src_off, row_bytes / 4, source->height, s->stride);
+      struct native_resource dv = native_buffer_view(d, dst_off, row_bytes / 4, source->height, d->stride);
+      const struct pipe_box box = { .width = (int)(row_bytes / 4), .height = source->height, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &dv, &sv, &box, &box, &box, false, false, false,
+                                        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, identity) &&
+           native_wait_copy_slot(screen, native_last_copy_slot(screen));
+   }
+   if (ok)
+      d->gpu_accessed = true;
+   mtx_unlock(&screen->mutex);
+   static int32_t outcomes[2];
+   const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
+   if (n <= 2 || !(n & 1023))
+      fprintf(stderr, "PowerVR native linear copy of %ux%u (%u bytes a texel) on the GPU: %s (#%d)\n",
+              source->width, source->height, cpp, ok ? "done" : "refused, CPU copy", n);
+   return ok;
+}
+
 static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_resource *dst,
                                          unsigned dst_level, unsigned dstx, unsigned dsty, unsigned dstz,
                                          struct pipe_resource *src, unsigned src_level,
@@ -3160,7 +3830,32 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
 #endif
       if (result != -ENOTSUP)
          return;
+      /* The transfer job takes no external destination (a swap chain back
+       * buffer, a shared surface). A whole-image copy into one is drawn
+       * instead of going through the CPU (a read-back into a cached staging
+       * image plus a write through the mapping): the D3D11 presenters of the
+       * WGL ICD and of Vulkan copy every shown frame this way. */
+      if (!src_level && !dst_level && !dstx && !dsty && !dstz && !source->x && !source->y && !source->z &&
+          source->depth == 1 && (unsigned)source->width == src->width0 &&
+          (unsigned)source->height == src->height0 && src->width0 == dst->width0 &&
+          src->height0 == dst->height0 && src->target == PIPE_TEXTURE_2D && dst->target == PIPE_TEXTURE_2D &&
+          src->nr_samples <= 1 && dst->nr_samples <= 1 &&
+          (dst->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+          native_try_copy_color(ctx, dst, src)) {
+         static int32_t drawn;
+         const int32_t n = p_atomic_inc_return(&drawn);
+         if (n <= 4 || !(n & 1023))
+            fprintf(stderr, "PowerVR native copy into an external image drawn (#%d), %ux%u, bind 0x%x -> 0x%x\n",
+                    n, src->width0, src->height0, src->bind, dst->bind);
+         return;
+      }
    }
+
+   if (buffer && source->height == 1 && source->depth == 1 && !source->y && !dsty &&
+       native_copy_buffer_gpu(ctx, dst, dstx, src, source->x, source->width))
+      return;
+   if (!buffer && native_copy_linear_gpu(ctx, dst, dst_level, dstx, dsty, dstz, src, src_level, source))
+      return;
 
    struct pipe_transfer *from, *to;
    /* Stream upload buffers are written by the CPU and only read by the GPU,
@@ -3598,7 +4293,8 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
    dst->pristine_clear = false;
 #ifdef HAVE_POWERVR
    /* A different DMA-BUF consumer must see the pending read before reuse. */
-   if (!native_publish_copy_read(screen, src, completion) && !native_wait_copy_slot(screen, slot))
+   if (!screen->copy_kernel_ordered && !native_publish_copy_read(screen, src, completion) &&
+       !native_wait_copy_slot(screen, slot))
       return -EIO;
 #endif
    return 0;
@@ -3701,7 +4397,11 @@ static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_
        src->bo.handle == dst->bo.handle)
       return -ENOTSUP;
 #ifdef HAVE_POWERVR
-   if (dst->shared && !present_resolve)
+   bool gpu_target = false;
+#ifdef _WIN32
+   gpu_target = dst->gpu_target;
+#endif
+   if (dst->shared && !present_resolve && !gpu_target)
       return -ENOTSUP;
 #endif
 
@@ -3744,7 +4444,7 @@ static int native_try_transfer_copy(struct pipe_context *ctx, const struct pipe_
 #ifdef HAVE_POWERVR
    /* A shared drawable may have been exported with implicit sync. Make the
     * resolve visible before returning it to another owner. */
-   if (!ret && dst->shared && dst->shared->implicit_flush_required &&
+   if (!ret && dst->shared && dst->shared->implicit_flush_required && !gpu_target &&
        !native_wait_copy_slot(screen, native_last_copy_slot(screen)))
       ret = -EIO;
 #endif
@@ -5065,7 +5765,10 @@ static void native_flush(struct pipe_context *base, struct pipe_fence_handle **f
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
 #ifdef HAVE_POWERVR
-   if (fence && !(flags & ~(PIPE_FLUSH_DEFERRED | PIPE_FLUSH_FENCE_FD)) &&
+   /* PIPE_FLUSH_END_OF_FRAME is a hint, not a wait: the WGL frontend flushes
+    * every SwapBuffers with it, and draining the GPU there made each frame
+    * wait for the last one (glmark2 build windowed: ~0.84 ms per frame). */
+   if (fence && !(flags & ~(PIPE_FLUSH_DEFERRED | PIPE_FLUSH_FENCE_FD | PIPE_FLUSH_END_OF_FRAME)) &&
        native_submit_draws_locked(screen)) {
       /* A fence may cover clears that have not been materialized yet. */
       bool needs_clear = false;
@@ -5105,7 +5808,7 @@ static void native_flush(struct pipe_context *base, struct pipe_fence_handle **f
       }
    }
 #ifdef HAVE_POWERVR
-   if (!fence && !(flags & ~PIPE_FLUSH_ASYNC) && native_submit_draws_locked(screen) &&
+   if (!fence && !(flags & ~(PIPE_FLUSH_ASYNC | PIPE_FLUSH_END_OF_FRAME)) && native_submit_draws_locked(screen) &&
        !screen->unpublished_writes) {
       bool needs_clear = false;
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); i++) {
@@ -5117,6 +5820,39 @@ static void native_flush(struct pipe_context *base, struct pipe_fence_handle **f
           * either published their write fence or require the drain below. */
          mtx_unlock(&screen->mutex);
          return;
+      }
+   }
+#endif
+#ifdef _WIN32
+   {
+      /* Stats (C:\ProgramData\sunxi\nativestats): why a flush drains the GPU. */
+      static int32_t why[6], flushes;
+      bool needs_clear = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); i++) {
+         const struct native_resource *color = (const struct native_resource *)ctx->color[i];
+         needs_clear |= color && color->pending_clear;
+      }
+      if (needs_clear && pvr_native_os_switch("nativestats")) {
+         static int32_t told;
+         for (unsigned i = 0; i < ARRAY_SIZE(ctx->color) && p_atomic_inc_return(&told) <= 8; i++) {
+            const struct native_resource *color = (const struct native_resource *)ctx->color[i];
+            if (color && color->pending_clear)
+               fprintf(stderr, "PowerVR native flush with a pending clear: color %u %ux%u bind 0x%x shared %d "
+                       "twiddled %d flags 0x%x fence %d batch draws %u\n", i, color->base.width0,
+                       color->base.height0, color->base.bind, color->shared != NULL, color->twiddled, flags,
+                       fence != NULL, screen->render.batch.count);
+         }
+      }
+      const unsigned reason = needs_clear ? 0 : screen->unpublished_writes ? 1 :
+                              fence ? 2 : (flags & ~(PIPE_FLUSH_ASYNC | PIPE_FLUSH_END_OF_FRAME)) ? 3 : 4;
+      why[reason]++;
+      if (++flushes == 1024) {
+         if (pvr_native_os_switch("nativestats"))
+            fprintf(stderr, "PowerVR native flushes that drained (of the last 1024 drains): pending clear %d, "
+                    "unpublished writes %d, fence + other flags %d, other flags %d (last 0x%x), else %d\n",
+                    why[0], why[1], why[2], why[3], flags, why[4]);
+         memset(why, 0, sizeof(why));
+         flushes = 0;
       }
    }
 #endif
@@ -5134,6 +5870,19 @@ static void native_flush_resource(struct pipe_context *base, struct pipe_resourc
    if (resource && native_owns_resource(base->screen, resource)) {
       mtx_lock(&screen->mutex);
       struct native_resource *res = (struct native_resource *)resource;
+      /* A color image only needs its draws submitted: on Windows only the
+       * WGL frontend calls this (stw, before every SwapBuffers), and its
+       * framebuffer waits for the frame's fence before anything reads the
+       * image. Waiting here (native_finish_draws_locked) made every
+       * SwapBuffers wait for the GPU. An implicitly synchronized share still
+       * waits. */
+      if (!util_format_is_depth_or_stencil(resource->format) &&
+          !(res->shared && res->shared->implicit_flush_required)) {
+         if (native_submit_draws_locked(screen) && res->pending_clear)
+            native_materialize_clear(screen, res);
+         mtx_unlock(&screen->mutex);
+         return;
+      }
       if (native_finish_draws_locked(screen)) {
          if (util_format_is_depth_or_stencil(resource->format))
             native_resolve_depth_range(screen, res, 0, resource->last_level, 0, resource->array_size - 1);
@@ -8311,7 +9060,39 @@ static void native_damage_add(struct native_damage_regions *regions, struct pipe
       regions->boxes[regions->count++] = box;
 }
 
+/* Storage retired while draws were still being recorded (native_retire_unfenced):
+ * the submission that just went out covers those draws, so its fence covers the
+ * storage. Without this, such entries waited for a full GPU drain, which a
+ * steady frame stream never reaches, and the retire slots filled up. */
+static void native_fence_unfenced_retirements_locked(struct native_screen *screen)
+{
+   uint32_t tail = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->retired_textures); i++) {
+      struct native_retired_texture *retired = &screen->retired_textures[i];
+      if (!retired->bo.handle || retired->fence_fd != native_retire_unfenced)
+         continue;
+      if (!tail && !(tail = native_render_tail_sync(screen)))
+         return;
+      int fd = native_export_sync_file(screen, tail);
+      if (fd < 0)
+         return;
+      retired->fence_fd = fd;
+      native_queue_texture_clear_locked(screen, retired);   /* cached textures only */
+   }
+}
+
+static bool native_submit_draws_inner_locked(struct native_screen *screen);
+
 static bool native_submit_draws_locked(struct native_screen *screen)
+{
+   const bool had_draws = screen->render.batch.count != 0;
+   const bool ok = native_submit_draws_inner_locked(screen);
+   if (ok && had_draws && !screen->lost)
+      native_fence_unfenced_retirements_locked(screen);
+   return ok;
+}
+
+static bool native_submit_draws_inner_locked(struct native_screen *screen)
 {
    struct native_render *render = &screen->render;
    struct native_render_batch *batch = &render->batch;
@@ -15641,9 +16422,15 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
    ctx->base.buffer_subdata = u_default_buffer_subdata;
    ctx->base.texture_subdata = u_default_texture_subdata;
 #endif
-   /* Experimental: run the driver in a threaded context (PVR_THREADED=1). */
+   /* Experimental: run the driver in a threaded context (PVR_THREADED=1; on
+    * Windows also C:\ProgramData\sunxi\pvr_threaded, for processes that get
+    * no environment from us). */
    struct native_screen *screen = (struct native_screen *)base;
-   if (!(flags & PIPE_CONTEXT_COMPUTE_ONLY) && debug_get_bool_option("PVR_THREADED", false)) {
+   bool threaded_default = false;
+#ifdef _WIN32
+   threaded_default = pvr_native_os_switch("pvr_threaded");
+#endif
+   if (!(flags & PIPE_CONTEXT_COMPUTE_ONLY) && debug_get_bool_option("PVR_THREADED", threaded_default)) {
       struct pipe_context *threaded =
          threaded_context_create(&ctx->base, &screen->transfer_pool, native_replace_buffer_storage,
                                  &(struct threaded_context_options){
@@ -15659,6 +16446,12 @@ static struct pipe_context *native_context_create(struct pipe_screen *base, void
           debug_get_bool_option("PVR_TC_FAST_CPUS", true))
          util_set_thread_affinity(threaded_context(threaded)->queue.threads[0],
                                   &screen->fast_cpus, NULL, 32);
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         fprintf(stderr, "PowerVR native context: threaded (PVR_THREADED) %s\n",
+                 threaded && threaded != &ctx->base ? "on" : "not created");
+      }
       return threaded;
    }
    return &ctx->base;
@@ -15759,6 +16552,7 @@ static void native_screen_destroy(struct pipe_screen *base)
       screen->ro->destroy(screen->ro);
 #endif
    close(screen->fd);
+   free(screen->vertex_shadow);
    free(screen);
 }
 
@@ -15953,7 +16747,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->max_texture_array_layers = PVR_NATIVE_TEXTURE_ARRAY_LAYERS;
    caps->max_render_targets = PVR_NATIVE_COLOR_ATTACHMENTS;
    caps->glsl_feature_level = 330;
-   caps->glsl_feature_level_compatibility = 150;
+   caps->glsl_feature_level_compatibility = 330;
    caps->query_timestamp = native_get_timestamp(&screen->base) != 0;
    if (caps->query_timestamp)
       screen->base.get_timestamp = native_get_timestamp;
@@ -16006,11 +16800,23 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    screen->base.nir_options[MESA_SHADER_COMPUTE] = &screen->nir_options;
    screen->base.nir_options[MESA_SHADER_TESS_CTRL] = &screen->nir_options;
    screen->base.nir_options[MESA_SHADER_TESS_EVAL] = &screen->nir_options;
+   /* Work group size: the CDM runs up to 16 tasks of 32 instances
+    * (rogue_get_compute_max_work_group_size, 512 with ERN 35421), but every
+    * slot of a group that waits at a barrier must be resident at once; the
+    * PowerVR Vulkan driver reports 256 where the USC slots hold 256
+    * instances (pvr_physical_device.c), 128 otherwise. Same rule here
+    * (BXM-4-64: 256; Direct3D 11 asks for 1024, see d3d10umd cs_split_group).
+    * Shared memory above the 16 KiB of the coefficient store is moved to a
+    * global buffer by pco (pco_nir_lower_shared_io_to_global). */
+   const unsigned usc_slots = PVR_GET_FEATURE_VALUE(&screen->info, usc_slots, 14);
+   const unsigned pds_instances = PVR_GET_FEATURE_VALUE(&screen->info, max_instances_per_pds_task, 32);
+   const unsigned max_threads =
+      rogue_get_compute_max_work_group_size(&screen->info) > 256 && usc_slots * pds_instances >= 256 ? 256 : 128;
    struct pipe_compute_caps *compute = (struct pipe_compute_caps *)&screen->base.compute_caps;
    *compute = (struct pipe_compute_caps){
       .address_bits = 40, .grid_dimension = 3,
-      .max_grid_size = {65535, 65535, 65535}, .max_block_size = {128, 128, 64},
-      .max_threads_per_block = 128, .max_local_size = 16 * 1024,
+      .max_grid_size = {65535, 65535, 65535}, .max_block_size = {max_threads, max_threads, 64},
+      .max_threads_per_block = max_threads, .max_local_size = 16 * 1024,
    };
    struct pipe_shader_caps *cs = (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
    *cs = (struct pipe_shader_caps){
@@ -16087,3 +16893,78 @@ struct pipe_screen *pvr_native_create_screen_renderonly(int fd, struct renderonl
    return base;
 }
 #endif
+
+/* pvr_native_draw_copy() without waiting: recorded and submitted after what
+ * is queued (one submission chain per screen keeps the order); the caller's
+ * next fence covers it. The synchronous copy drained the GPU queue twice for
+ * every shown WGL frame (glmark2 build: GPU 68% busy, 655 fps). */
+bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src)
+{
+   if (!ctx || !dst || !src || !pvr_native_owns_screen(ctx->screen) || dst == src ||
+       dst->target != PIPE_TEXTURE_2D || src->target != PIPE_TEXTURE_2D || dst->nr_samples > 1 ||
+       src->nr_samples > 1 || dst->width0 != src->width0 || dst->height0 != src->height0)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_context copy;
+   if (!native_color_blit_init(ctx, &copy, false))
+      return false;
+   mtx_lock(&screen->mutex);
+   bool copied = !screen->lost && native_submit_draws_locked(screen) &&
+                 native_color_blit_locked(screen, &copy, dst, src, false) && native_submit_draws_locked(screen);
+   mtx_unlock(&screen->mutex);
+   native_color_blit_fini(&copy);
+   return copied;
+}
+
+/*
+ * A view of part of a linear 2D texture's BO as its own linear 2D texture
+ * (D3D11 NV12: the R8 luma plane at 0 and the R8G8 chroma plane at
+ * pitch * height of one R8 texture of 1.5x the height). The view shares the
+ * parent's BO and holds a reference on the parent; it is meant for sampling.
+ * offset and stride must keep the texture unit's 64-byte alignment.
+ */
+struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, size_t offset,
+                                                unsigned format, unsigned width,
+                                                unsigned height, unsigned stride)
+{
+   struct native_resource *p = (struct native_resource *)parent;
+   if (!parent || parent->target != PIPE_TEXTURE_2D || parent->last_level || parent->array_size != 1 ||
+       p->alias_parent || p->twiddled || p->compression_header || !p->stride || !width || !height ||
+       (offset & 63) || (stride & 63) || stride < util_format_get_stride((enum pipe_format)format, width) ||
+       offset + (size_t)stride * height > p->bo.size)
+      return NULL;
+   struct native_resource *res = calloc(1, sizeof(*res));
+   if (!res)
+      return NULL;
+   res->base = *parent;
+   res->base.format = (enum pipe_format)format;
+   res->base.width0 = width;
+   res->base.height0 = height;
+   res->base.bind = PIPE_BIND_SAMPLER_VIEW;
+   res->base.next = NULL;
+   pipe_reference_init(&res->base.reference, 1);
+   res->bo = p->bo;
+   res->bo.address += offset;
+   if (res->bo.map)
+      res->bo.map = (uint8_t *)res->bo.map + offset;
+   res->bo.size = (size_t)stride * height;
+   res->stride = stride;
+   res->cpu_cached = p->cpu_cached;
+   pipe_resource_reference(&res->alias_parent, parent);
+   native_threaded_resource_init(res);
+   return &res->base;
+}
+
+/* The kernel-driver BO behind a native resource (D3D11 video: the Cedar VE
+ * writes decoded pictures into it), with its linear stride. */
+bool pvr_native_resource_bo_info(struct pipe_resource *resource, uint32_t *handle, uint64_t *size,
+                                 unsigned *stride)
+{
+   struct native_resource *res = (struct native_resource *)resource;
+   if (!resource || res->alias_parent || res->twiddled || !res->bo.handle)
+      return false;
+   *handle = res->bo.handle;
+   *size = res->bo.size;
+   *stride = res->stride;
+   return true;
+}
