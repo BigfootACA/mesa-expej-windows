@@ -63,6 +63,14 @@
 #include "zink/zink_public.h"
 #endif
 
+#ifdef GALLIUM_POWERVR
+#include "imagination/gallium/pvr_native_screen.h"
+#include "pvr_wgl_public.h"
+int pvr_native_os_open(void);
+int pvr_native_os_close(int fd);
+static bool use_powervr = false;
+#endif
+
 #ifdef GALLIUM_LLVMPIPE
 static bool use_llvmpipe = false;
 #endif
@@ -80,6 +88,18 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 {
    struct pipe_screen* screen = NULL;
 
+#ifdef GALLIUM_POWERVR
+   /* sunxi_gpu: the PowerVR Gallium driver on the kernel driver's escapes. */
+   if (strcmp(driver, "powervr") == 0) {
+      int fd = pvr_native_os_open();
+      if (fd >= 0) {
+         screen = pvr_native_create_screen(fd);
+         pvr_native_os_close(fd);
+      }
+      if (screen)
+         use_powervr = true;
+   }
+#endif
 #ifdef GALLIUM_LLVMPIPE
    if (strcmp(driver, "llvmpipe") == 0) {
       screen = llvmpipe_create_screen(winsys);
@@ -122,6 +142,9 @@ wgl_screen_create(HDC hDC)
 
    const char *const drivers[] = {
       debug_get_option("GALLIUM_DRIVER", ""),
+#ifdef GALLIUM_POWERVR
+      sw_only ? "" : "powervr",
+#endif
 #ifdef GALLIUM_D3D12
       sw_only ? "" : "d3d12",
 #endif
@@ -198,6 +221,13 @@ wgl_present(struct pipe_screen *screen,
    }
 #endif
 
+#ifdef GALLIUM_POWERVR
+   /* Only for windows without a flip-model framebuffer (GDI pixel formats):
+    * nothing is shown then (no software display target). */
+   if (use_powervr)
+      return;
+#endif
+
 #ifdef GALLIUM_SOFTPIPE
    winsys = softpipe_screen(screen)->winsys,
    dt = softpipe_resource(res)->dt,
@@ -229,6 +259,10 @@ wgl_create_framebuffer(struct pipe_screen *screen,
 #ifdef GALLIUM_D3D12
    if (use_d3d12)
       return d3d12_wgl_create_framebuffer(screen, hWnd, iPixelFormat);
+#endif
+#ifdef GALLIUM_POWERVR
+   if (use_powervr)
+      return pvr_wgl_create_framebuffer(screen, hWnd, iPixelFormat);
 #endif
    return NULL;
 }

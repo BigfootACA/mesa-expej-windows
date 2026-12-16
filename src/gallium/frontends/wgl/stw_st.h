@@ -53,6 +53,9 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
                                HDC hdc,
                                struct pipe_frontend_drawable *drawable);
 
+struct pipe_context *
+stw_st_pipe(struct st_context *st);
+
 struct pipe_resource *
 stw_get_framebuffer_resource(struct pipe_frontend_drawable *drawable,
                              enum st_attachment_type att);

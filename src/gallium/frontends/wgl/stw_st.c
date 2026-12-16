@@ -412,6 +412,22 @@ notify_before_flush_cb(void* _args)
 
    if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
       pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
+
+   /* sunxi_gpu: as dri_flush with __DRI2_FLUSH_INVALIDATE_ANCILLARY (what
+    * EGL passes on a swap): depth/stencil are undefined after a swap, so a
+    * tiler need not store them at the end of the frame (800x600 D24S8: about
+    * 2 MB written per frame otherwise). Only double-buffered swaps through a
+    * winsys framebuffer (the PowerVR flip path). */
+   static int zs_invalidate = -1;   /* C:\ProgramData\sunxi\nozsinval turns it off (A/B) */
+   if (zs_invalidate < 0)
+      zs_invalidate = GetFileAttributesA("C:\\ProgramData\\sunxi\\nozsinval") == INVALID_FILE_ATTRIBUTES;
+   if (zs_invalidate && (args->flags & ST_FLUSH_END_OF_FRAME) && !(args->flags & ST_FLUSH_FRONT) &&
+       args->stwfb->fb->winsys_framebuffer && pipe->invalidate_resource) {
+      if (args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL])
+         pipe->invalidate_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+      if (args->stwfb->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
+         pipe->invalidate_resource(pipe, args->stwfb->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+   }
 }
 
 void
@@ -640,4 +656,13 @@ stw_get_framebuffer_resource(struct pipe_frontend_drawable *drawable,
 {
    struct stw_st_framebuffer *stwfb = stw_st_framebuffer(drawable);
    return stwfb->textures[att];
+}
+
+
+/* The pipe context of a GL context, for winsys framebuffers written in C++
+ * (sunxi_gpu's pvr_wgl_framebuffer.cpp cannot include st_context.h). */
+struct pipe_context *
+stw_st_pipe(struct st_context *st)
+{
+   return st ? st->pipe : NULL;
 }
