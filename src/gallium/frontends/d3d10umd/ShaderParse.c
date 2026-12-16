@@ -216,11 +216,38 @@ parse_operand(const unsigned **curr,
    (*curr)++;
 }
 
+/*
+ * The extended operand tokens after an operand token with bit 31 set, which
+ * chain through their own bit 31. D3D10_SB_EXTENDED_OPERAND_MODIFIER carries
+ * the source modifier and, from the D3D11.1 runtime on, a minimum precision
+ * (bits 14..16) and a non-uniform flag (bit 17), on destination operands
+ * and declarations too: the D3D11.1 DDI passes shaders compiled with
+ * min16float / min10float with them, the D3D10.x DDI does not. Without
+ * consuming them the token was read as the register index (a vertex shader
+ * output "o32769" = 0x8001 = modifier token with min precision 2_8, explorer
+ * on the D3D11 DDI, 2026-12-14). Precision hints are ignored: everything
+ * runs at 32 bits (no D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT).
+ * Returns the source modifier.
+ */
+static D3D10_SB_OPERAND_MODIFIER
+parse_operand_extended(const unsigned **curr, bool extended)
+{
+   D3D10_SB_OPERAND_MODIFIER modifier = D3D10_SB_OPERAND_MODIFIER_NONE;
+   while (extended) {
+      const unsigned token = *(*curr)++;
+      if (DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE(token) == D3D10_SB_EXTENDED_OPERAND_MODIFIER)
+         modifier = DECODE_D3D10_SB_OPERAND_MODIFIER(token);
+      /* NOTE: DECODE_IS_D3D10_SB_OPERAND_DOUBLE_EXTENDED is broken. */
+      extended = (token & D3D10_SB_OPERAND_DOUBLE_EXTENDED_MASK) != 0;
+   }
+   return modifier;
+}
+
 static void
 parse_relative_operand(const unsigned **curr,
                        struct Shader_relative_operand *operand)
 {
-   assert(!DECODE_IS_D3D10_SB_OPERAND_EXTENDED(**curr));
+   const bool extended = DECODE_IS_D3D10_SB_OPERAND_EXTENDED(**curr);
    assert(DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(**curr) == D3D10_SB_OPERAND_4_COMPONENT);
    assert(DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(**curr) == D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE);
 
@@ -232,18 +259,14 @@ parse_relative_operand(const unsigned **curr,
    /* Index dimension. */
    assert(DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, **curr) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32);
 
-   if (DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(**curr) == D3D10_SB_OPERAND_INDEX_1D) {
-      (*curr)++;
-      operand->index[0].imm = **curr;
-   } else {
-      assert(DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(**curr) == D3D10_SB_OPERAND_INDEX_2D);
-      (*curr)++;
-      operand->index[0].imm = **curr;
-      (*curr)++;
-      operand->index[1].imm = **curr;
-
-   }
+   const bool two_d = DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(**curr) == D3D10_SB_OPERAND_INDEX_2D;
+   assert(two_d || DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(**curr) == D3D10_SB_OPERAND_INDEX_1D);
    (*curr)++;
+   /* The index register can carry a minimum precision as well. */
+   parse_operand_extended(curr, extended);
+   operand->index[0].imm = *(*curr)++;
+   if (two_d)
+      operand->index[1].imm = *(*curr)++;
 }
 
 static void
@@ -389,10 +412,13 @@ Shader_parse_opcode(struct Shader_parser *parser,
 
    curr++;
 
-   if (opcode_is_extended) {
+   /* Extended opcode tokens chain through bit 31 (shader model 5 code has
+    * resource dimension and return type tokens after the sample controls);
+    * the ones this parser does not use are skipped. */
+   while (opcode_is_extended) {
       /* NOTE: DECODE_IS_D3D10_SB_OPCODE_DOUBLE_EXTENDED is broken.
        */
-      assert(!((*curr & D3D10_SB_OPERAND_DOUBLE_EXTENDED_MASK) >> D3D10_SB_OPERAND_DOUBLE_EXTENDED_SHIFT));
+      opcode_is_extended = (*curr & D3D10_SB_OPERAND_DOUBLE_EXTENDED_MASK) != 0;
 
       switch (DECODE_D3D10_SB_EXTENDED_OPCODE_TYPE(*curr)) {
       case D3D10_SB_EXTENDED_OPCODE_EMPTY:
@@ -403,7 +429,7 @@ Shader_parse_opcode(struct Shader_parser *parser,
          opcode->imm_texel_offset.w = DECODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_W, *curr);
          break;
       default:
-         assert(0);
+         break;
       }
 
       curr++;
@@ -427,7 +453,8 @@ Shader_parse_opcode(struct Shader_parser *parser,
    for (i = 0; i < info->num_dst; i++) {
       D3D10_SB_OPERAND_NUM_COMPONENTS num_components;
 
-      assert(!DECODE_IS_D3D10_SB_OPERAND_EXTENDED(*curr));
+      /* A minimum precision (D3D11.1 runtime): parse_operand_extended. */
+      const bool extended = DECODE_IS_D3D10_SB_OPERAND_EXTENDED(*curr);
 
       num_components = DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(*curr);
       if (num_components == D3D10_SB_OPERAND_4_COMPONENT) {
@@ -445,6 +472,7 @@ Shader_parse_opcode(struct Shader_parser *parser,
       }
 
       parse_operand(&curr, &opcode->dst[i].base);
+      parse_operand_extended(&curr, extended);
       parse_operand_index(&curr, &opcode->dst[i].base);
    }
 
@@ -505,26 +533,8 @@ Shader_parse_opcode(struct Shader_parser *parser,
 
       parse_operand(&curr, &opcode->src[i].base);
 
-      opcode->src[i].modifier = D3D10_SB_OPERAND_MODIFIER_NONE;
-      if (extended) {
-         /* NOTE: DECODE_IS_D3D10_SB_OPERAND_DOUBLE_EXTENDED is broken.
-          */
-         assert(!((*curr & D3D10_SB_OPERAND_DOUBLE_EXTENDED_MASK) >> D3D10_SB_OPERAND_DOUBLE_EXTENDED_SHIFT));
-
-         switch (DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE(*curr)) {
-         case D3D10_SB_EXTENDED_OPERAND_EMPTY:
-            break;
-
-         case D3D10_SB_EXTENDED_OPERAND_MODIFIER:
-            opcode->src[i].modifier = DECODE_D3D10_SB_OPERAND_MODIFIER(*curr);
-            break;
-
-         default:
-            assert(0);
-         }
-
-         curr++;
-      }
+      /* Source modifier, and a minimum precision that is ignored. */
+      opcode->src[i].modifier = parse_operand_extended(&curr, extended);
 
       parse_operand_index(&curr, &opcode->src[i].base);
 

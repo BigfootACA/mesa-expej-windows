@@ -1,6 +1,12 @@
 ; stdcall calling convention have @number suffix on 32 bits architecture for gcc
 OpenAdapter10@4
 OpenAdapter10_2@4
+SunxiPvrD12CreateContext
+SunxiPvrD12DestroyContext
+SunxiPvrD12CompileShader
+SunxiPvrD12DestroyShader
+SunxiPvrD12Dispatch
+SunxiPvrD12Draw
 D3DKMTAcquireKeyedMutex@4
 ;D3DKMTCheckExclusiveOwnership@0
 ;D3DKMTCheckMonitorPowerState@4

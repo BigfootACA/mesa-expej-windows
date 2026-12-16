@@ -12,10 +12,13 @@
  * or dispatches. Those entries then refuse creation and ignore the (NULL)
  * bindings the runtime makes when it resets state.
  *
- * Feature level 11_0 (SunxiLevel11Supported): offered only when both
- * opt-ins are set -- the D3D11 DDI (SUNXI_D3D_DDI=11 or
- * C:\ProgramData\sunxi\d3d11ddi) and the DXBC -> SPIR-V path
- * (SUNXI_DXBC=spirv or C:\ProgramData\sunxi\dxbcspirv) -- and the Gallium
+ * Feature level 11_0 (SunxiLevel11Supported): offered only when asked for
+ * -- C:\ProgramData\sunxi\fl11 or SUNXI_FL11=1 (which brings the D3D11
+ * DDI along and sends only hull, domain, compute and shader model 5 code
+ * through DXBC -> SPIR-V), or both older opt-ins, the D3D11 DDI
+ * (SUNXI_D3D_DDI=11 or C:\ProgramData\sunxi\d3d11ddi) and the DXBC ->
+ * SPIR-V path for every shader (SUNXI_DXBC=spirv or
+ * C:\ProgramData\sunxi\dxbcspirv) -- and the Gallium
  * driver has tessellation and compute stages that take NIR. A device
  * created at pipeline level 11_0 (Device::level11) then has hull, domain
  * and compute shaders (Shader.cpp CreateShaderSm5, DXBC -> SPIR-V only),
@@ -38,8 +41,8 @@
  * (thirdparty/triton tritonDDI.c, Copyright 2026 Turing Software LLC,
  * SPDX-License-Identifier: MIT); no code was taken from it.
  *
- * The video DDI (D3D11_1DDI_VIDEODEVICEFUNCS through pfnRetrieveSubObject)
- * is not offered yet: see D3D11_1RetrieveSubObject.
+ * The video DDI (D3D11_1DDI_VIDEODEVICEFUNCS through pfnRetrieveSubObject,
+ * D3D11.1 DDI only) is in D3D11Video.cpp: see D3D11_1RetrieveSubObject.
  */
 
 
@@ -72,8 +75,9 @@
 
 #if SUPPORT_D3D11
 
-/* 1 once the video DDI exists: pfnRetrieveSubObject is then installed. */
-#define SUNXI_D3D11_VIDEO 0
+/* The video DDI (D3D11Video.cpp): 1 installs pfnRetrieveSubObject and
+ * reports the video format bits. */
+#define SUNXI_D3D11_VIDEO 1
 
 
 /*
@@ -133,14 +137,17 @@ SunxiIsD3D11Interface(UINT Interface)
 
 
 /*
- * Whether feature level 11_0 is offered: both opt-ins set, and the screen
- * has hull / domain / compute stages that take NIR, compute, shader images
- * and buffers in the compute stage and indirect draws.
+ * Whether feature level 11_0 is offered: the D3D11 DDI, and the fl11
+ * switch (SunxiFl11Wanted: the DXBC -> SPIR-V path for the code only it
+ * takes) or the whole DXBC -> SPIR-V path (dxbcspirv); and the screen has
+ * hull / domain / compute stages that take NIR, compute, shader images and
+ * buffers in the compute stage and indirect draws. What 11_0 asks for and
+ * the GPU cannot do is listed in docs/d3d11-fl11.md.
  */
 bool
 SunxiLevel11Supported(struct pipe_screen *screen)
 {
-   if (!screen || SunxiD3D10DdiOnly() || !dxbc_nir_enabled())
+   if (!screen || SunxiD3D10DdiOnly() || !(dxbc_nir_enabled() || SunxiFl11Wanted()))
       return false;
    static const mesa_shader_stage stages[] = {
       MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE,
@@ -252,6 +259,29 @@ Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
 static void APIENTRY
 CheckFormatSupport11(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pFormatCaps)
 {
+   if (Format == DXGI_FORMAT_NV12) {
+      /* One linear R8 texture with plane views (Resource.cpp CreateResource,
+       * SunxiNv12Plane): sampled through R8 / R8G8 views; the decoder writes
+       * it and the video processor reads it once the video DDI is in. */
+      *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+#if SUNXI_D3D11_VIDEO
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
+                      D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+                      D3D11_1DDI_FORMAT_SUPPORT_VIDEO_ENCODER;
+#endif
+      return;
+   }
+   if (Format == DXGI_FORMAT_P010) {
+      /* The NV12 layout with 16-bit samples (R16 texture, R16 / R16G16
+       * plane views): HEVC Main 10's output, written by the video engine's
+       * secondary output (docs/dxva-d3d12-plan.md §22). */
+      *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+#if SUNXI_D3D11_VIDEO
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
+                      D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
+#endif
+      return;
+   }
    CheckFormatSupport(hDevice, Format, pFormatCaps);
    if (*pFormatCaps == D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED &&
        Format != DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
@@ -299,6 +329,24 @@ CheckFormatSupport11_1(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pForm
    CheckFormatSupport11(hDevice, Format, pFormatCaps);
    if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED)
       return;
+#if SUNXI_D3D11_VIDEO
+   /* The RGB formats of the video processor (D3D11Video.cpp
+    * CheckVideoProcessorFormat): drawn into as render targets, read as
+    * textures. */
+   switch (Format) {
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+      if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
+      FALLTHROUGH;
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+      if (*pFormatCaps & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET)
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
+      break;
+   default:
+      break;
+   }
+#endif
 
    Device *pDevice = CastDevice(hDevice);
    struct pipe_screen *screen = pDevice->pipe->screen;
@@ -607,9 +655,13 @@ SetRenderTargets11(D3D10DDI_HDEVICE hDevice,
          pDevice->ps_uavs[UAVRangeStart + i] = NULL;
       for (UINT i = 0; i < NumUAVs; i++) {
          UnorderedAccessView *v = phUnorderedAccessView ? CastUnorderedAccessView(phUnorderedAccessView[i]) : NULL;
-         if (UAVStartSlot + i < SUNXI_MAX_UAVS)
+         if (UAVStartSlot + i < SUNXI_MAX_UAVS) {
             pDevice->ps_uavs[UAVStartSlot + i] = v;
-         else if (v)
+            if (v && v->counter && pUAVInitialCounts && pUAVInitialCounts[i] != (UINT)-1) {
+               uint32_t init = pUAVInitialCounts[i];
+               pDevice->pipe->buffer_subdata(pDevice->pipe, v->counter, PIPE_MAP_WRITE, 0, sizeof(init), &init);
+            }
+         } else if (v)
             SUNXI_UNEXPECTED();
       }
       if (NumUAVs || UAVRangeSize)
@@ -701,39 +753,16 @@ SetResourceMinLOD11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, FLOA
  */
 
 /* The D3D11.1 blend description is the D3D10.1 one plus a logic op per
- * target. Logic ops are not implemented (D3D11_OPTIONS.OutputMergerLogicOp
- * is FALSE): a description that enables one is refused. */
-static bool
-SunxiBlend11_1To10_1(const D3D11_1_DDI_BLEND_DESC *p11, D3D10_1_DDI_BLEND_DESC *p10)
-{
-   bool ok = true;
-   memset(p10, 0, sizeof *p10);
-   p10->AlphaToCoverageEnable = p11->AlphaToCoverageEnable;
-   p10->IndependentBlendEnable = p11->IndependentBlendEnable;
-   for (unsigned i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-      const D3D11_1_DDI_RENDER_TARGET_BLEND_DESC *s = &p11->RenderTarget[i];
-      D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *d = &p10->RenderTarget[i];
-      d->BlendEnable = s->BlendEnable;
-      d->SrcBlend = s->SrcBlend;
-      d->DestBlend = s->DestBlend;
-      d->BlendOp = s->BlendOp;
-      d->SrcBlendAlpha = s->SrcBlendAlpha;
-      d->DestBlendAlpha = s->DestBlendAlpha;
-      d->BlendOpAlpha = s->BlendOpAlpha;
-      d->RenderTargetWriteMask = s->RenderTargetWriteMask;
-      if (s->LogicOpEnable)
-         ok = false;
-   }
-   return ok;
-}
-
-
+ * target. PowerVR Gallium lowers pipe_blend_state.logicop_enable/logicop_func
+ * in hardware via nir_lower_blend (D3D11.1 guarantees LogicOp applies
+ * uniformly across RTs when IndependentBlendEnable is FALSE, and never
+ * simultaneously with BlendEnable). */
 static SIZE_T APIENTRY
 CalcPrivateBlendStateSize11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *pBlendDesc)
 {
-   D3D10_1_DDI_BLEND_DESC desc;
-   SunxiBlend11_1To10_1(pBlendDesc, &desc);
-   return CalcPrivateBlendStateSize1(hDevice, &desc);
+   (void)hDevice;
+   (void)pBlendDesc;
+   return sizeof(BlendState);
 }
 
 
@@ -741,15 +770,16 @@ static void APIENTRY
 CreateBlendState11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *pBlendDesc,
                      D3D10DDI_HBLENDSTATE hBlendState, D3D10DDI_HRTBLENDSTATE hRTBlendState)
 {
-   D3D10_1_DDI_BLEND_DESC desc;
-   if (!SunxiBlend11_1To10_1(pBlendDesc, &desc)) {
-      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateBlendState11_1 refused: logic op\n",
+   (void)hRTBlendState;
+   if (pBlendDesc->RenderTarget[0].LogicOpEnable &&
+       (pBlendDesc->IndependentBlendEnable || pBlendDesc->RenderTarget[0].BlendEnable)) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateBlendState11_1 refused: invalid logic op combination\n",
                          GetCurrentProcessId());
       memset(CastBlendState(hBlendState), 0, sizeof(BlendState));
       SetError(hDevice, E_INVALIDARG);
       return;
    }
-   CreateBlendState1(hDevice, &desc, hBlendState, hRTBlendState);
+   CreateBlendStateWithLogicOp(hDevice, pBlendDesc, hBlendState);
 }
 
 
@@ -762,14 +792,16 @@ CalcPrivateRasterizerStateSize11_1(D3D10DDI_HDEVICE hDevice,
 }
 
 
-/* ForcedSampleCount (target-independent rasterization) belongs to feature
- * level 11_1: anything but 0 is refused. */
+/* ForcedSampleCount (target-independent rasterization): 1 rasterizes with one
+ * sample, which is what every non-MSAA target does anyway (DWM's Direct2D
+ * asks for it on the D3D11 DDI and lost its device over the refusal: the
+ * desktop restarted DWM every few seconds). Larger counts are refused. */
 static void APIENTRY
 CreateRasterizerState11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_RASTERIZER_DESC *pRasterizerDesc,
                           D3D10DDI_HRASTERIZERSTATE hRasterizerState,
                           D3D10DDI_HRTRASTERIZERSTATE hRTRasterizerState)
 {
-   if (pRasterizerDesc->ForcedSampleCount) {
+   if (pRasterizerDesc->ForcedSampleCount > 1) {
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateRasterizerState11_1 refused: forced sample count %u\n",
                          GetCurrentProcessId(), pRasterizerDesc->ForcedSampleCount);
       memset(CastRasterizerState(hRasterizerState), 0, sizeof(RasterizerState));
@@ -1340,10 +1372,7 @@ CreateUnorderedAccessView11(D3D10DDI_HDEVICE hDevice,
    case D3D10DDIRESOURCE_BUFFER:
    case D3D11DDIRESOURCE_BUFFEREX: {
       const D3D11DDIARG_BUFFER_UNORDEREDACCESSVIEW *b = &pCreateUAV->Buffer;
-      if (b->Flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND | D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) {
-         SunxiRefuseUav(hDevice, v, "append / counter buffer");
-         return;
-      }
+      const bool need_counter = (b->Flags & (D3D11_DDI_BUFFER_UAV_FLAG_APPEND | D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) != 0;
       unsigned stride;
       if (b->Flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW)
          stride = 4;
@@ -1368,6 +1397,29 @@ CreateUnorderedAccessView11(D3D10DDI_HDEVICE hDevice,
          v->buffer.buffer_offset = (unsigned)offset;
          v->buffer.buffer_size = range;
          pipe_resource_reference(&v->buffer.buffer, resource);
+      }
+      if (need_counter) {
+         Device *pDevice = CastDevice(hDevice);
+         struct pipe_screen *screen = pDevice->pipe->screen;
+         struct pipe_resource templ;
+         memset(&templ, 0, sizeof templ);
+         templ.target = PIPE_BUFFER;
+         templ.format = PIPE_FORMAT_R8_UNORM;
+         templ.width0 = 64;
+         templ.height0 = 1;
+         templ.depth0 = 1;
+         templ.array_size = 1;
+         templ.bind = PIPE_BIND_SHADER_BUFFER;
+         templ.usage = PIPE_USAGE_DEFAULT;
+         v->counter = screen->resource_create(screen, &templ);
+         if (!v->counter) {
+            pipe_resource_reference(&v->image.resource, NULL);
+            pipe_resource_reference(&v->buffer.buffer, NULL);
+            SunxiRefuseUav(hDevice, v, "counter buffer allocation failed");
+            return;
+         }
+         uint32_t zero = 0;
+         pDevice->pipe->buffer_subdata(pDevice->pipe, v->counter, PIPE_MAP_WRITE, 0, sizeof(zero), &zero);
       }
       return;
    }
@@ -1442,6 +1494,7 @@ DestroyUnorderedAccessView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESS
       BindStorage(pDevice, MESA_SHADER_FRAGMENT);
    pipe_resource_reference(&v->image.resource, NULL);
    pipe_resource_reference(&v->buffer.buffer, NULL);
+   pipe_resource_reference(&v->counter, NULL);
    memset(v, 0, sizeof *v);
 }
 
@@ -1575,8 +1628,16 @@ CsSetUnorderedAccessViews11(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumVi
          SUNXI_UNEXPECTED();
       return;
    }
-   /* No counters (refused at creation): pInitialCounts has nothing to set. */
    SunxiSetUavs(pDevice, pDevice->cs_uavs, StartSlot, NumViews, phUAVs);
+   if (pInitialCounts && phUAVs) {
+      for (UINT i = 0; i < NumViews; i++) {
+         UnorderedAccessView *v = CastUnorderedAccessView(phUAVs[i]);
+         if (v && v->counter && pInitialCounts[i] != (UINT)-1) {
+            uint32_t init = pInitialCounts[i];
+            pDevice->pipe->buffer_subdata(pDevice->pipe, v->counter, PIPE_MAP_WRITE, 0, sizeof(init), &init);
+         }
+      }
+   }
    BindStorage(pDevice, MESA_SHADER_COMPUTE);
 }
 
@@ -1712,12 +1773,18 @@ DrawIndexedInstancedIndirect11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuf
 }
 
 
-/* No UAV counters (append / consume views are refused). */
 static void APIENTRY
 CopyStructureCount11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDstBuffer, UINT DstOffset,
                      D3D11DDI_HUNORDEREDACCESSVIEW hSrcView)
 {
-   SUNXI_UNEXPECTED();
+   Device *pDevice = CastDevice(hDevice);
+   UnorderedAccessView *v = CastUnorderedAccessView(hSrcView);
+   struct pipe_resource *dst = CastPipeResource(hDstBuffer);
+   if (!pDevice->level11 || !v || !v->counter || !dst || DstOffset + 4 > dst->width0)
+      return;
+   struct pipe_box box;
+   u_box_1d(0, 4, &box);
+   pDevice->pipe->resource_copy_region(pDevice->pipe, dst, 0, DstOffset, 0, 0, v->counter, 0, &box);
 }
 
 
@@ -2072,8 +2139,9 @@ FillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p)
 /*
  * pfnRetrieveSubObject (D3D11.1): the sub-objects of the device, of which
  * the D3D11.1 video DDI (D3D11_1DDI_VIDEO_FUNCTIONS: in D3D11_1DDI_VIDEO_INPUT,
- * out D3D11_1DDI_VIDEO_OUTPUT) is the one to come. Not installed while
- * SUNXI_D3D11_VIDEO is 0, so the runtime sees no video device.
+ * out D3D11_1DDI_VIDEO_OUTPUT, D3D11Video.cpp) is the only one. Not
+ * installed while SUNXI_D3D11_VIDEO is 0, so the runtime sees no video
+ * device then.
  */
 HRESULT APIENTRY
 D3D11_1RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T ParamSize,
@@ -2088,9 +2156,13 @@ D3D11_1RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T Pa
       if (pInput->Relocate)
          return S_OK;   /* no pointer to the table is kept */
 #if SUNXI_D3D11_VIDEO
-      /* Fill pInput->p11VideoDeviceFuncs here. */
-#endif
+      if (!pInput->p11VideoDeviceFuncs)
+         return E_INVALIDARG;
+      D3D11FillVideoFuncs(pInput->p11VideoDeviceFuncs);
+      return S_OK;
+#else
       return E_NOTIMPL;
+#endif
    }
    default:
       return E_NOTIMPL;

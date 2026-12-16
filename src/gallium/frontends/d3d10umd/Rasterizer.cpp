@@ -89,6 +89,9 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
       memset(states + NumViewports, 0,
              sizeof(struct pipe_viewport_state) * ClearViewports);
    }
+   /* Viewport 0 is the one the video processor (D3D11Video.cpp) changes. */
+   if (NumViewports + ClearViewports)
+      CastDevice(hDevice)->viewport0 = states[0];
    /* The runtime always sets all 16; a screen with fewer gets its own. */
    pipe->set_viewport_states(pipe, 0,
                              MIN2(NumViewports + ClearViewports,
@@ -283,6 +286,8 @@ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
 
+   if (CastDevice(hDevice)->rast_current == pRasterizerState->handle)
+      CastDevice(hDevice)->rast_current = NULL;
    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
 }
 
@@ -308,4 +313,5 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
 
    SunxiDrawLog("SetRasterizerState %p\n", state);
    pipe->bind_rasterizer_state(pipe, state);
+   CastDevice(hDevice)->rast_current = state;
 }

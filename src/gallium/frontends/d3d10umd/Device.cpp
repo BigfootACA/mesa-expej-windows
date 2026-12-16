@@ -45,6 +45,7 @@
 #include "Debug.h"
 
 #include "util/sunxi_trace.h"
+#include "imagination/vulkan/winsys/wddm/gpu/sunxi_gpu_uapi.h"   /* SUNXI_GPU_TRACK_CMD */
 #include "util/u_sampler.h"
 #include "util/u_framebuffer.h"
 #include "util/format/u_format.h"
@@ -181,8 +182,9 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       const D3D11DDI_3DPIPELINELEVEL level =
          D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags);
       const Adapter *pLevelAdapter = CastAdapter(hAdapter);
-      const bool level11 = level == D3D11DDI_3DPIPELINELEVEL_11_0 && pLevelAdapter &&
-                           SunxiLevel11Supported(pLevelAdapter->screen);
+      const bool level11 =
+         (level == D3D11DDI_3DPIPELINELEVEL_11_0 || level == D3D11_1DDI_3DPIPELINELEVEL_11_1) &&
+         pLevelAdapter && SunxiLevel11Supported(pLevelAdapter->screen);
       if (SunxiD3D10DdiOnly() ||
           (level != D3D11DDI_3DPIPELINELEVEL_10_0 && level != D3D11DDI_3DPIPELINELEVEL_10_1 && !level11)) {
          DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice: interface 0x%08x pipeline level %u refused\n",
@@ -264,6 +266,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    pDevice->nir_shaders = !(screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs &
                             (1 << PIPE_SHADER_IR_TGSI));
    pDevice->velems_changed = true;   /* bind an (empty) vertex element state before the first draw */
+   pDevice->sample_mask = ~0u;       /* the Gallium default, until SetBlendState */
 
    pDevice->max_dual_source_render_targets =
          screen->caps.max_dual_source_render_targets;
@@ -299,6 +302,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
           ctxCb.hContext != NULL) {
          pDevice->hContext = ctxCb.hContext;
          pDevice->has_wddm_context = true;
+         /* Node 0 tracking packets use this context (SunxiTrackGpuWork). */
+         pDevice->track[0].hContext = ctxCb.hContext;
+         pDevice->track[0].pCommandBuffer = ctxCb.pCommandBuffer;
+         pDevice->track[0].CommandBufferSize = ctxCb.CommandBufferSize;
+         pDevice->track[0].AllocationListSize = ctxCb.AllocationListSize;
+         pDevice->track[0].PatchLocationListSize = ctxCb.PatchLocationListSize;
       }
    }
 
@@ -527,6 +536,9 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
 
    pipe->bind_fs_state(pipe, NULL);
    pipe->bind_vs_state(pipe, NULL);
+#if SUPPORT_D3D11
+   SunxiVideoDestroyDevice(pDevice);   /* the video processor's shaders and states */
+#endif
    cso_destroy_context(pDevice->cso);
 
    DeleteEmptyShader(pDevice, MESA_SHADER_FRAGMENT, pDevice->empty_fs);
@@ -560,6 +572,7 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
 
    pipe->destroy(pipe);
 
+   SunxiTrackDestroy(pDevice);
    if (pDevice->has_wddm_context && pDevice->hContext &&
        pDevice->KTCallbacks.pfnDestroyContextCb) {
       D3DDDICB_DESTROYCONTEXT dctx;
@@ -656,6 +669,135 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
             SunxiWddmSyncResourceToAlloc(pDevice, rt);
          }
       }
+      /* Shared surfaces written since the last present that are no longer bound:
+       * a DirectComposition client (D2D, e.g. Notepad's text) draws into its
+       * surface, unbinds it, flushes and commits without ever presenting, and
+       * DWM composes from it right after. Without this they were published only
+       * at a present that never came, and DWM kept an empty text area. */
+      if (pDevice->sunxi_num_dirty_shared)
+         SunxiWddmPublishDirtyShared(pDevice, NULL);
+   }
+   SunxiTrackGpuWork(pDevice);
+}
+
+
+/*
+ * GPU engine time for the OS (sunxi_gpu_uapi.h SUNXI_GPU_TRACK_CMD).
+ * DXGKRNL measures an engine's busy time from the DMA packets it sees, and
+ * the GPU jobs go to sunxi_gpu.sys by escape, so Task Manager showed the GPU
+ * idle. After a flush, one tracking packet per node goes through pfnRenderCb
+ * (16 bytes, no allocations) for the newest job sequence submitted on that
+ * node; the kernel driver completes the packet when that job is done, and
+ * DXGKRNL charges the time to this process. Only when the kernel driver says
+ * it holds them (SUNXI_GPU_DEV_CAP_TRACK) and C:\ProgramData\sunxi\notrack
+ * does not exist (read once per process, for A/B tests).
+ */
+extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
+extern "C" bool pvr_native_os_track_supported(void);
+extern "C" uint64_t pvr_native_os_track_seq(unsigned node);
+
+static void
+SunxiTrackLog(const char *what, unsigned node, HRESULT hr)
+{
+   static volatile LONG s_log;
+   if (InterlockedIncrement(&s_log) <= 8)
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: tracking packets for node %u: %s (0x%08lx)\n",
+                         GetCurrentProcessId(), node, what, (unsigned long)hr);
+}
+
+/* A context of its own on node (compute), with its first command buffer. */
+static bool
+SunxiTrackContext(Device *pDevice, unsigned node)
+{
+   if (!pDevice->KTCallbacks.pfnCreateContextCb)
+      return false;
+   D3DDDICB_CREATECONTEXT ctxCb;
+   memset(&ctxCb, 0, sizeof(ctxCb));
+   ctxCb.NodeOrdinal = node;
+   ctxCb.EngineAffinity = 1;
+   const HRESULT hr = pDevice->KTCallbacks.pfnCreateContextCb(pDevice->hDevice, &ctxCb);
+   if (FAILED(hr) || !ctxCb.hContext) {
+      SunxiTrackLog("no context", node, hr);
+      return false;
+   }
+   pDevice->track[node].hContext = ctxCb.hContext;
+   pDevice->track[node].pCommandBuffer = ctxCb.pCommandBuffer;
+   pDevice->track[node].CommandBufferSize = ctxCb.CommandBufferSize;
+   pDevice->track[node].AllocationListSize = ctxCb.AllocationListSize;
+   pDevice->track[node].PatchLocationListSize = ctxCb.PatchLocationListSize;
+   pDevice->track[node].own_context = true;
+   return true;
+}
+
+void
+SunxiTrackGpuWork(Device *pDevice)
+{
+   if (!pDevice || !pDevice->has_wddm_context || !pDevice->KTCallbacks.pfnRenderCb || !pDevice->pipe)
+      return;
+   if (pDevice->track_state == 0) {
+      pDevice->track_state =
+         pvr_native_owns_screen(pDevice->pipe->screen) && pvr_native_os_track_supported() ? 1 : -1;
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: tracking packets %s\n", GetCurrentProcessId(),
+                         pDevice->track_state > 0 ? "on" : "off");
+   }
+   if (pDevice->track_state < 0)
+      return;
+
+   for (unsigned node = 0; node < ARRAY_SIZE(pDevice->track); node++) {
+      auto &t = pDevice->track[node];
+      const uint64_t seq = pvr_native_os_track_seq(node);
+      if (seq < t.seq)
+         t.seq = 0;   /* a new adapter: its sequences start again */
+      if (!seq || seq == t.seq || t.failed)
+         continue;
+      if (!t.hContext && !SunxiTrackContext(pDevice, node)) {
+         t.failed = true;
+         continue;
+      }
+      if (!t.pCommandBuffer || t.CommandBufferSize < sizeof(SUNXI_GPU_TRACK_CMD)) {
+         SunxiTrackLog("no command buffer", node, E_FAIL);
+         t.failed = true;
+         continue;
+      }
+      const SUNXI_GPU_TRACK_CMD cmd = { SUNXI_GPU_TRACK_MAGIC, 0u, seq };
+      memcpy(t.pCommandBuffer, &cmd, sizeof(cmd));
+      D3DDDICB_RENDER render;
+      memset(&render, 0, sizeof(render));
+      render.CommandLength = sizeof(cmd);
+      render.CommandOffset = 0;
+      render.NewCommandBufferSize = t.CommandBufferSize;
+      render.NewAllocationListSize = t.AllocationListSize;
+      render.NewPatchLocationListSize = t.PatchLocationListSize;
+      render.hContext = t.hContext;
+      const HRESULT hr = pDevice->KTCallbacks.pfnRenderCb(pDevice->hDevice, &render);
+      if (FAILED(hr)) {
+         /* Once refused, never again on this device (the job itself is unaffected). */
+         SunxiTrackLog("pfnRenderCb failed, off for this device", node, hr);
+         t.failed = true;
+         continue;
+      }
+      t.pCommandBuffer = render.pNewCommandBuffer;
+      t.CommandBufferSize = render.NewCommandBufferSize;
+      t.AllocationListSize = render.NewAllocationListSize;
+      t.PatchLocationListSize = render.NewPatchLocationListSize;
+      t.seq = seq;
+   }
+}
+
+void
+SunxiTrackDestroy(Device *pDevice)
+{
+   if (!pDevice || !pDevice->KTCallbacks.pfnDestroyContextCb)
+      return;
+   for (unsigned node = 0; node < ARRAY_SIZE(pDevice->track); node++) {
+      auto &t = pDevice->track[node];
+      if (t.own_context && t.hContext) {
+         D3DDDICB_DESTROYCONTEXT dctx;
+         memset(&dctx, 0, sizeof(dctx));
+         dctx.hContext = t.hContext;
+         pDevice->KTCallbacks.pfnDestroyContextCb(pDevice->hDevice, &dctx);
+      }
+      memset(&t, 0, sizeof(t));
    }
 }
 
@@ -859,6 +1001,9 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
       if (SunxiMsaaFamily4x(screen, Format))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+   } else if (SunxiBcEmulated(screen, format)) {
+      /* BCn the GPU cannot sample, kept decoded (Resource.cpp SunxiBc*). */
+      *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
    }
 
    /* The D3D10 DDI has no separate depth-stencil caps: multisampled depth

@@ -306,3 +306,22 @@ SunxiFrameTimePresent(void)
    }
    memcpy(s_lastStats, stats, sizeof(stats));
 }
+
+
+/* See LOG_ENTRYPOINT in Debug.h. */
+void
+SunxiLogEntry(const char *func)
+{
+   static volatile LONG s_on = -1;
+   static volatile LONG s_count;
+   LONG on = s_on;
+   if (on < 0) {
+      on = GetFileAttributesA("C:\\ProgramData\\sunxi\\ddilog") != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+      InterlockedExchange(&s_on, on);
+   }
+   if (!on || InterlockedIncrement(&s_count) > 600)
+      return;
+   char buf[128];
+   snprintf(buf, sizeof(buf), "SUNXI_DDI[%lu]: %s\n", GetCurrentProcessId(), func);
+   sunxi_trace_write(buf);
+}

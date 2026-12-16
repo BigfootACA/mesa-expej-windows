@@ -38,6 +38,7 @@
 #include "util/sunxi_trace.h"
 #include "Query.h"
 #include "sunxi_wddm_alloc_priv.h"
+#include "sunxi_bc_emul.h"
 
 #include "Debug.h"
 
@@ -46,6 +47,7 @@
 #include "util/u_rect.h"
 #include "util/u_surface.h"
 #include "util/format/u_format.h"
+#include "util/os_time.h"
 
 static void SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
                                  const uint8_t *p, uint32_t stride, unsigned w, unsigned h);
@@ -175,10 +177,13 @@ SunxiAliasGet(uint64_t token, struct pipe_screen *screen)
 static volatile LONG s_shareBltFromStore = -1;
 
 static HRESULT
-SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
-                 const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
-                 uint32_t *pGeneration)
+SunxiShareEscapeEx(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
+                   const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
+                   uint32_t *pGeneration, uint32_t *pReply)
 {
+   if (pReply) {
+      *pReply = 0u;
+   }
    if (!pDevice->KTCallbacks.pfnEscapeCb || !pDevice->hRTAdapter || !pResource->share_token) {
       return E_NOTIMPL;
    }
@@ -203,6 +208,9 @@ SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pRe
    if (pGeneration) {
       *pGeneration = esc.generation;
    }
+   if (pReply && SUCCEEDED(hr)) {
+      *pReply = esc.reserved;
+   }
    if (SUCCEEDED(hr)) {
       const LONG fromStore = (esc.reserved & SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE) ? 1 : 0;
       if (InterlockedExchange(&s_shareBltFromStore, fromStore) != fromStore) {
@@ -216,6 +224,240 @@ SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pRe
       hr = (HRESULT)(esc.status | 0x10000000u);   /* HRESULT_FROM_NT */
    }
    return hr;
+}
+
+static HRESULT
+SunxiShareEscape(struct Device *pDevice, uint32_t op, const struct Resource *pResource,
+                 const void *ptr, uint32_t pitch, uint32_t rowBytes, uint32_t height,
+                 uint32_t *pGeneration)
+{
+   return SunxiShareEscapeEx(pDevice, op, pResource, ptr, pitch, rowBytes, height, pGeneration, NULL);
+}
+
+static bool SunxiZeroCopyWanted(struct pipe_screen *screen);
+extern "C" bool pvr_native_scanout_capable(const struct pipe_resource *resource);
+extern "C" bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token);
+extern "C" bool pvr_native_share_present(struct pipe_context *ctx, struct pipe_resource *resource);
+extern "C" bool pvr_native_share_flush(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token,
+                                       uint64_t *seq);
+extern "C" bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *resource);
+
+/* A share escape about a token (not a resource): SUNXI_WDDM_SHARE_ESC_WAITCOPY. */
+static void
+SunxiShareEscapeToken(struct Device *pDevice, uint32_t op, uint64_t token)
+{
+   if (!pDevice->KTCallbacks.pfnEscapeCb || !pDevice->hRTAdapter || !token)
+      return;
+   SUNXI_WDDM_SHARE_ESC esc;
+   memset(&esc, 0, sizeof(esc));
+   esc.magic = SUNXI_WDDM_SHARE_ESC_MAGIC;
+   esc.version = SUNXI_WDDM_SHARE_ESC_VERSION;
+   esc.op = op;
+   esc.payload_bytes = (uint32_t)(sizeof(esc) - 6u * sizeof(uint32_t));
+   esc.share_token = token;
+   D3DDDICB_ESCAPE cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.hDevice = pDevice->hDevice;
+   cb.pPrivateDriverData = &esc;
+   cb.PrivateDriverDataSize = sizeof(esc);
+   (void)pDevice->KTCallbacks.pfnEscapeCb(pDevice->hRTAdapter, &cb);
+}
+
+extern "C" struct pipe_resource *pvr_native_gpu_target_import(struct pipe_screen *screen,
+                                                              const struct pipe_resource *templ, uint64_t token,
+                                                              unsigned stride);
+extern "C" bool pvr_native_gpu_target_copy(struct pipe_context *ctx, struct pipe_resource *resource, unsigned dst_x, unsigned dst_y,
+                                           struct pipe_resource *target, uint64_t *seq);
+
+/*
+ * GPU-written presents (SUNXI_WDDM_SHARE_ESC_GPUDST, kernel driver 1.0.0.208):
+ * import the OS surface this back buffer is presented to. Same size only;
+ * after a few refusals the resource stops asking.
+ */
+static void
+SunxiGpuDstAcquire(struct Device *pDevice, struct Resource *pResource)
+{
+   pipe_resource_reference(&pResource->gpu_dst, NULL);
+   pResource->gpu_dst_id = 0u;
+   if (pResource->gpu_dst_fail >= 4u || !pDevice->KTCallbacks.pfnEscapeCb || !pDevice->hRTAdapter)
+      return;
+   SUNXI_WDDM_SHARE_ESC esc;
+   memset(&esc, 0, sizeof(esc));
+   esc.magic = SUNXI_WDDM_SHARE_ESC_MAGIC;
+   esc.version = SUNXI_WDDM_SHARE_ESC_VERSION;
+   esc.op = SUNXI_WDDM_SHARE_ESC_GPUDST;
+   esc.payload_bytes = (uint32_t)(sizeof(esc) - 6u * sizeof(uint32_t));
+   esc.share_token = pResource->share_token;
+   D3DDDICB_ESCAPE cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.hDevice = pDevice->hDevice;
+   cb.pPrivateDriverData = &esc;
+   cb.PrivateDriverDataSize = sizeof(esc);
+   const HRESULT hr = pDevice->KTCallbacks.pfnEscapeCb(pDevice->hRTAdapter, &cb);
+   const struct pipe_resource *src = pResource->resource;
+   /* The target can be larger (a window's redirection surface, frame included):
+    * reserved = where the back buffer goes in it, x | y << 16. */
+   const uint32_t dx = esc.reserved & 0xFFFFu, dy = esc.reserved >> 16;
+   const uint32_t dw = esc.row_bytes / 4u;
+   bool ok = SUCCEEDED(hr) && esc.status == 0u && esc.user_ptr && src && esc.generation &&
+             (uint64_t)dx + src->width0 <= dw && (uint64_t)dy + src->height0 <= esc.height;
+   struct pipe_resource *dst = NULL;
+   if (ok) {
+      struct pipe_resource templ;
+      memset(&templ, 0, sizeof(templ));
+      templ.target = PIPE_TEXTURE_2D;
+      templ.format = esc.payload_bytes == 22u ? PIPE_FORMAT_B8G8R8X8_UNORM   /* D3DDDIFMT_X8R8G8B8 */
+                                              : PIPE_FORMAT_B8G8R8A8_UNORM;  /* D3DDDIFMT_A8R8G8B8 */
+      templ.width0 = dw;
+      templ.height0 = esc.height;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.bind = PIPE_BIND_RENDER_TARGET;
+      templ.usage = PIPE_USAGE_DEFAULT;
+      dst = pvr_native_gpu_target_import(pDevice->pipe->screen, &templ, esc.user_ptr, esc.pitch);
+   }
+   if (dst) {
+      pResource->gpu_dst = dst;
+      pResource->gpu_dst_id = esc.generation;
+      pResource->gpu_dst_fail = 0u;
+      pResource->gpu_dst_x = dx;
+      pResource->gpu_dst_y = dy;
+   } else {
+      pResource->gpu_dst_fail++;
+   }
+   static volatile LONG s_logs = 0;
+   if (InterlockedIncrement(&s_logs) <= 16)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: GPU-written presents of token 0x%llx: target 0x%llx %ux%u pitch %u fmt %u "
+                  "(hr 0x%08lx st 0x%08x): %s\n",
+                  GetCurrentProcessId(), (unsigned long long)pResource->share_token,
+                  (unsigned long long)esc.user_ptr, esc.row_bytes / 4u, esc.height, esc.pitch, esc.payload_bytes,
+                  (unsigned long)hr, esc.status, dst ? "imported" : "not used");
+}
+
+/*
+ * Zero-copy present blt (docs/bringup/zero-copy-surfaces.md, P3). A
+ * blt-model back buffer in a CONTIGUOUS BO is offered under its token at
+ * every present (the chain may have rotated images since), which also lets
+ * the GPU finish it (sync v1). The kernel driver then copies it BO to BO on
+ * the G2D; while it says it did (SUNXI_WDDM_SHARE_REPLY_ZC_BLT, about the
+ * previous present) nothing is published to the share store. TRUE: skip the
+ * store. The first present of a surface, and any present after the kernel
+ * driver fell back, still publishes.
+ */
+static bool
+SunxiZeroCopyBltPresent(struct Device *pDevice, struct Resource *pResource)
+{
+   struct pipe_screen *screen = pDevice->pipe->screen;
+   if (!pResource->wddm_present || pResource->wddm_primary || pResource->wddm_opened ||
+       pResource->zc_exported || pResource->zc_imported || !pResource->share_token ||
+       !SunxiZeroCopyWanted(screen) || !pvr_native_scanout_capable(pResource->resource))
+      return false;
+   /* Pipelined (1.0.0.203): flush and submit without waiting; the kernel
+    * driver's G2D job waits for the GPU sequence the frame ends with, so the
+    * GPU renders the next frame while this one is copied. */
+   uint64_t seq = 0u;
+   /* Where a GPU-written present spends its time (us, every 512th present to ETW). */
+   static LONG64 s_zt[4];
+   static LONG s_zn;
+   LARGE_INTEGER zq0, zq1, zq2, zfreq;
+   QueryPerformanceCounter(&zq0);
+   const bool flushed = pvr_native_share_flush(pDevice->pipe, pResource->resource, pResource->share_token, &seq);
+   QueryPerformanceCounter(&zq1);
+   zq2 = zq1;
+   bool piped = flushed;
+   /* GPU-written (1.0.0.208): once the frame is submitted, the GPU copies it
+    * into the OS surface (RGBA to BGRA); the kernel driver only waits for the
+    * sequence that copy ends with. A copy that cannot be done ends it. */
+   bool gpuMode = false;
+   if (piped && pResource->gpu_dst) {
+      uint64_t copySeq = 0u;
+      gpuMode = pvr_native_gpu_target_copy(pDevice->pipe, pResource->resource, pResource->gpu_dst_x,
+                                           pResource->gpu_dst_y, pResource->gpu_dst, &copySeq);
+      QueryPerformanceCounter(&zq2);
+      if (gpuMode) {
+         seq = copySeq;
+      } else {
+         pipe_resource_reference(&pResource->gpu_dst, NULL);
+         pResource->gpu_dst_id = 0u;
+         pResource->gpu_dst_fail = 4u;   /* not again for this back buffer */
+         DebugPrintf("SUNXI_UMD[pid=%lu]: GPU copy into the OS surface of token 0x%llx failed: back to kernel copies\n",
+                     GetCurrentProcessId(), (unsigned long long)pResource->share_token);
+      }
+   }
+   /* The next frame goes into the other pages of this back buffer (1.0.0.205:
+    * applications present one buffer again and again): their previous copy
+    * must be done first; without a second set of pages, no pipelining.
+    * Not when the GPU wrote the frame: nothing reads the back buffer later. */
+   bool rotated = false;
+   if (piped && !gpuMode) {
+      SunxiShareEscapeToken(pDevice, SUNXI_WDDM_SHARE_ESC_WAITCOPY, pResource->share_token);
+      rotated = pvr_native_share_rotate(pDevice->pipe, pResource->resource);
+      if (!rotated) {
+         piped = false;
+         if (!pvr_native_share_present(pDevice->pipe, pResource->resource))
+            return false;
+      }
+   }
+   {
+      /* Which presents are pipelined (the first few changes of state). */
+      static volatile LONG s_pipeState = -1, s_pipeLogs = 0;
+      const LONG now = piped ? 1 : 0;
+      if (InterlockedExchange(&s_pipeState, now) != now && InterlockedIncrement(&s_pipeLogs) <= 12)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy present of token 0x%llx: %s\n", GetCurrentProcessId(),
+                     (unsigned long long)pResource->share_token,
+                     piped ? "pipelined (the G2D waits for the GPU, the next frame uses the other pages)" :
+                     "waiting path");
+   }
+   /* Otherwise export under the token it has now (the chain may have
+    * rotated), flush the threaded context and wait for the GPU: export alone
+    * finishes only what reached the driver, and the copy must not run before
+    * the frame is drawn (a black scene under the overlay, 1.0.0.198). */
+   /* (Flushed but not rotated: exported and waited for above already.) */
+   if (!flushed && (!pvr_native_share_export(pDevice->pipe, pResource->resource, pResource->share_token) ||
+                    !pvr_native_share_present(pDevice->pipe, pResource->resource)))
+      return false;
+   uint32_t reply = 0u;
+   const bool gpuWrote = gpuMode && piped;
+   const HRESULT hr = SunxiShareEscapeEx(pDevice, SUNXI_WDDM_SHARE_ESC_QUERY, pResource,
+                                         piped ? (const void *)(uintptr_t)seq : NULL, gpuWrote ? 2u : piped ? 1u : 0u,
+                                         0u, gpuWrote ? pResource->gpu_dst_id : 0u, NULL, &reply);
+   {
+      LARGE_INTEGER zq3;
+      QueryPerformanceCounter(&zq3);
+      QueryPerformanceFrequency(&zfreq);
+      if (zfreq.QuadPart) {
+         s_zt[0] += (zq1.QuadPart - zq0.QuadPart) * 1000000 / zfreq.QuadPart;
+         s_zt[1] += (zq2.QuadPart - zq1.QuadPart) * 1000000 / zfreq.QuadPart;
+         s_zt[2] += (zq3.QuadPart - zq2.QuadPart) * 1000000 / zfreq.QuadPart;
+         if (++s_zn == 512) {
+            sunxi_trace_printf("ZCPRESENT pid=%lu us/present: flush %lld, GPU copy %lld, rest+QUERY %lld (gpu %d)\n",
+                               GetCurrentProcessId(), s_zt[0] / 512, s_zt[1] / 512, s_zt[2] / 512, gpuMode ? 1 : 0);
+            s_zt[0] = s_zt[1] = s_zt[2] = 0;
+            s_zn = 0;
+         }
+      }
+   }
+   pDevice->zc_prev_token = pResource->share_token;
+   /* The target to draw into from the next frame on (new, moved or gone). */
+   if (SUCCEEDED(hr) && piped && (reply & SUNXI_WDDM_SHARE_REPLY_GPU_DST))
+      SunxiGpuDstAcquire(pDevice, pResource);
+   {
+      static volatile LONG s_gpuState = -1;
+      const LONG now = gpuWrote ? 1 : 0;
+      if (InterlockedExchange(&s_gpuState, now) != now)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: present of token 0x%llx: %s\n", GetCurrentProcessId(),
+                     (unsigned long long)pResource->share_token,
+                     gpuWrote ? "GPU-written into the OS surface (no copy)" : "copied by the kernel driver");
+   }
+   const bool zc = SUCCEEDED(hr) && (reply & SUNXI_WDDM_SHARE_REPLY_ZC_BLT) &&
+                   !(reply & SUNXI_WDDM_SHARE_REPLY_STORE_READERS);
+   static volatile LONG s_state = -1;
+   if (InterlockedExchange(&s_state, zc ? 1 : 0) != (zc ? 1 : 0)) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy present blt of token 0x%llx: %s\n",
+                  GetCurrentProcessId(), (unsigned long long)pResource->share_token,
+                  zc ? "G2D BO to BO, the share store is skipped" : "not (yet) taken, publishing to the store");
+   }
+   return zc;
 }
 
 /*
@@ -301,6 +543,9 @@ SunxiDiagColored(const void *base, size_t pitch, unsigned w, unsigned h, uint32_
 static void
 SunxiShareRefresh(struct Device *pDevice, struct Resource *pResource)
 {
+   /* Zero-copy: the creator's pages are mapped, nothing to pull. */
+   if (pResource->zc_imported)
+      return;
    static volatile LONG s_diag;
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_resource *res = pResource->resource;
@@ -457,10 +702,41 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
  */
 #define SUNXI_RESOURCE_FLAG_SCANOUT PIPE_RESOURCE_FLAG_DRV_PRIV   /* PVR_NATIVE_RESOURCE_FLAG_SCANOUT */
 #define SUNXI_RESOURCE_FLAG_SCANOUT_ONLY (PIPE_RESOURCE_FLAG_DRV_PRIV << 1)   /* ..._SCANOUT_ONLY */
+#define SUNXI_RESOURCE_FLAG_VE_INPUT (PIPE_RESOURCE_FLAG_DRV_PRIV << 3)
+#define SUNXI_RESOURCE_FLAG_ENGINE (PIPE_RESOURCE_FLAG_DRV_PRIV << 2)   /* PVR_NATIVE_RESOURCE_FLAG_ENGINE */
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
 extern "C" bool pvr_native_scanout_capable(const struct pipe_resource *resource);
 extern "C" bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
 extern "C" int pvr_native_scanout_release(uint64_t key);
+/* Zero-copy surfaces (win32/pvr_native_win32.h of the PowerVR driver). */
+extern "C" bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token);
+extern "C" bool pvr_native_share_present(struct pipe_context *ctx, struct pipe_resource *resource);
+extern "C" struct pipe_resource *pvr_native_share_import(struct pipe_screen *screen,
+                                                         const struct pipe_resource *templ,
+                                                         uint64_t token, unsigned stride);
+
+/*
+ * Zero-copy shared surfaces (docs/bringup/zero-copy-surfaces.md): on while
+ * C:\ProgramData\sunxi\zerocopy exists (read once per process), and only on
+ * the PowerVR screen. Off: the share store, as before.
+ */
+static bool
+SunxiZeroCopyWanted(struct pipe_screen *screen)
+{
+   /* On by default (zero-copy is required, faster or not); the file
+    * C:\ProgramData\sunxi\nozerocopy turns it off, for debugging only. A
+    * process that cannot look (an AppContainer: error 5) stays on. */
+   static volatile LONG s_on = -1;
+   if (s_on < 0) {
+      const DWORD attr = GetFileAttributesA("C:\\ProgramData\\sunxi\\nozerocopy");
+      const LONG on = attr == INVALID_FILE_ATTRIBUTES ? 1 : 0;
+      if (InterlockedExchange(&s_on, on) < 0 && !on) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy turned off by C:\\ProgramData\\sunxi\\nozerocopy\n",
+                     GetCurrentProcessId());
+      }
+   }
+   return s_on == 1 && pvr_native_owns_screen(screen);
+}
 
 static bool
 SunxiScanoutWanted(struct pipe_screen *screen)
@@ -618,6 +894,65 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
    if (pResource->scanout_direct) {
       pResource->wddm_dirty = false;
       return;
+   }
+   /* An importer that drew into the creator's pages: they are the shared
+    * image already; only let the GPU finish (sync v1). */
+   if (pResource->zc_imported) {
+      struct pipe_fence_handle *fence = NULL;
+      pDevice->pipe->flush(pDevice->pipe, &fence, 0);
+      if (fence) {
+         pDevice->pipe->screen->fence_finish(pDevice->pipe->screen, pDevice->pipe, fence, OS_TIMEOUT_INFINITE);
+         pDevice->pipe->screen->fence_reference(pDevice->pipe->screen, &fence, NULL);
+      }
+      pResource->wddm_dirty = false;
+      return;
+   }
+   /* A blt-model back buffer the kernel driver copies BO to BO (P3). */
+   if (SunxiZeroCopyBltPresent(pDevice, pResource)) {
+      pResource->wddm_dirty = false;
+      return;
+   }
+   /* Zero-copy: the other processes map these very pages; they only have to
+    * be complete (sync v1: the GPU is done when this returns). */
+   if (pResource->zc_exported) {
+      const bool ok = pvr_native_share_present(pDevice->pipe, pResource->resource);
+      if (!ok) {
+         static volatile LONG s_log;
+         if (InterlockedIncrement(&s_log) <= 8)
+            DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy present of token 0x%llx FAILED\n",
+                        GetCurrentProcessId(), (unsigned long long)pResource->share_token);
+      }
+      /* A presentable one (DWM's composition surface) is also the source of
+       * present blts whose destination has no export (GDI / scan-out
+       * shadows): those still read the store, so it is published until the
+       * kernel driver reports that its last present blt went BO to BO. */
+      /* Readers that did not import it (another kind of process, or a
+       * present blt that fell back) read the store: published once always,
+       * then while the kernel driver saw store reads in the last second. */
+      bool skipStore = ok && pResource->zc_published;
+      if (skipStore) {
+         uint32_t reply = 0u;
+         const HRESULT hr = SunxiShareEscapeEx(pDevice, SUNXI_WDDM_SHARE_ESC_QUERY, pResource, NULL, 0u, 0u, 0u,
+                                               NULL, &reply);
+         /* SUNXI_WDDM_SHARE_REPLY_NO_BLT: a flip-model back buffer (no present
+          * blt reads it; DWM composes from the imported BO) skips the store
+          * too. The readback cost 1.8 ms per vkmark present (vkmark 249 -> 347
+          * fps, 1.0.0.249). C:\ProgramData\sunxi\noflipskip turns it off. (The
+          * "transparent window" seen with 1.0.0.247 was a capture taken before
+          * the first frame.) */
+         static volatile LONG s_flipSkip = -1;
+         if (s_flipSkip < 0)
+            InterlockedExchange(&s_flipSkip,
+               GetFileAttributesA("C:\\ProgramData\\sunxi\\noflipskip") != INVALID_FILE_ATTRIBUTES ? 0 : 1);
+         skipStore = SUCCEEDED(hr) && !(reply & SUNXI_WDDM_SHARE_REPLY_STORE_READERS) &&
+                     (!pResource->wddm_present || (reply & SUNXI_WDDM_SHARE_REPLY_ZC_BLT) ||
+                      (s_flipSkip == 1 && (reply & SUNXI_WDDM_SHARE_REPLY_NO_BLT) && !pResource->wddm_primary));
+      }
+      if (skipStore) {
+         pResource->wddm_dirty = false;
+         return;
+      }
+      pResource->zc_published = true;   /* the store path below publishes it */
    }
 
    struct pipe_context *pipe = pDevice->pipe;
@@ -957,6 +1292,53 @@ SunxiWddmRefreshBoundShared(struct Device *pDevice)
    }
 }
 
+/*
+ * GDI is about to read a zero-copy exported surface (IDXGISurface1::GetDC of
+ * a GDI-compatible texture: the runtime resolves it first). GDI reads the
+ * allocation's own pages (with GDI hardware acceleration the kernel driver's
+ * DxgkDdiRenderKm source, else the locked allocation), but a zero-copy
+ * surface lives in its BO and SunxiWddmSyncResourceToAlloc stops copying it
+ * once it was published and no store readers remain. Notepad's D2D text
+ * (RichEdit) reached GDI only as its first, empty frame.
+ */
+void
+SunxiWddmSyncResourceForGdi(struct Device *pDevice, struct Resource *pResource)
+{
+   if (!pDevice || !pResource || !pDevice->has_wddm_context || !pResource->hAllocation ||
+       !pResource->resource || !pResource->wddm_pitch)
+      return;
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_resource *res = pResource->resource;
+   if (res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_RECT)
+      return;
+   struct pipe_box box;
+   u_box_2d(0, 0, res->width0, res->height0, &box);
+   struct pipe_transfer *transfer = NULL;
+   void *src = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!src || !transfer)
+      return;
+   D3DDDICB_LOCK lockCb;
+   memset(&lockCb, 0, sizeof(lockCb));
+   lockCb.hAllocation = pResource->hAllocation;
+   lockCb.Flags.WriteOnly = 1;
+   const HRESULT hr = pDevice->KTCallbacks.pfnLockCb(pDevice->hDevice, &lockCb);
+   if (SUCCEEDED(hr) && lockCb.pData) {
+      util_copy_rect((uint8_t *)lockCb.pData, res->format, pResource->wddm_pitch, 0, 0, box.width, box.height,
+                     (const uint8_t *)src, transfer->stride, 0, 0);
+      D3DDDICB_UNLOCK unlockCb;
+      memset(&unlockCb, 0, sizeof(unlockCb));
+      unlockCb.NumAllocations = 1;
+      unlockCb.phAllocations = &pResource->hAllocation;
+      pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
+   }
+   pipe->texture_unmap(pipe, transfer);
+   static volatile LONG s_log;
+   if (InterlockedIncrement(&s_log) <= 8)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: GDI resolve %ux%u token=0x%llx: allocation copy hr 0x%08lx\n",
+                  GetCurrentProcessId(), box.width, box.height, (unsigned long long)pResource->share_token,
+                  (unsigned long)hr);
+}
+
 /* A draw or clear of this device wrote a shared surface (see State.h). */
 void
 SunxiWddmNoteDirtyShared(struct Device *pDevice, struct Resource *pResource)
@@ -1140,6 +1522,283 @@ subResourceBox(struct pipe_resource *resource, // IN
 }
 
 
+/* NV12/P010 arrays are one linear 2D image. D3D addresses each
+ * Y + interleaved UV pair by subresource, Gallium by its row offset. */
+static void
+SunxiSubresourceBox(Resource *res, UINT sub, unsigned *level, struct pipe_box *box)
+{
+   if (!res->nv12) {
+      subResourceBox(res->resource, sub, level, box);
+      return;
+   }
+   const unsigned rows = res->nv12_height + res->nv12_height / 2;
+   *level = 0;
+   u_box_2d(0, sub * rows, res->resource->width0, rows, box);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * Block-compressed textures the GPU cannot sample --
+ *
+ *    BC1-BC7 on the PowerVR GPU, whose texture unit has no BCn format
+ *    (before this every BCn texture failed creation with E_OUTOFMEMORY,
+ *    BC1-BC5 at feature level 10_x as well). Such a texture is created as
+ *    the decoded format (sunxi_bc_decoded_format); Resource::bc holds the
+ *    compressed bytes. Writes go to the shadow and the blocks they touch
+ *    are decoded into the texture; maps return the shadow. Copies between
+ *    two such textures copy blocks, copies from an uncompressed texture
+ *    whose texels are as large as a block (the D3D10.1 reinterpreting
+ *    copy, e.g. R32G32B32A32_UINT -> BC7) read it back with a CPU map.
+ *    Staging textures only keep the shadow up to date (their texture is
+ *    never read). C:\ProgramData\sunxi\nobcemul turns it off.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+static bool
+SunxiBcKilled(void)
+{
+   static volatile LONG s_killed = -1;
+   if (s_killed < 0) {
+      InterlockedExchange(&s_killed,
+         GetFileAttributesA("C:\\ProgramData\\sunxi\\nobcemul") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+   }
+   return s_killed != 0;
+}
+
+
+bool
+SunxiBcEmulated(struct pipe_screen *screen, enum pipe_format format)
+{
+   const enum pipe_format decoded = sunxi_bc_decoded_format(format);
+   return decoded != PIPE_FORMAT_NONE && !SunxiBcKilled() &&
+          !screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_SAMPLER_VIEW) &&
+          screen->is_format_supported(screen, decoded, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_SAMPLER_VIEW);
+}
+
+
+/* Decode the blocks of a texel box of subresource sub from the shadow into the texture. */
+static void
+SunxiBcUpload(struct pipe_context *pipe, Resource *pResource, unsigned sub,
+              unsigned x, unsigned y, unsigned z, unsigned w, unsigned h, unsigned d)
+{
+   struct sunxi_bc *bc = pResource->bc;
+   struct pipe_resource *res = pResource->resource;
+   if (!bc || !res || res->usage == PIPE_USAGE_STAGING ||
+       !sunxi_bc_block_box(bc, sub, &x, &y, &z, &w, &h, &d))
+      return;
+   const unsigned level = sub % bc->levels;
+   const unsigned layer = sub / bc->levels;
+   struct pipe_box box;
+   if (res->target == PIPE_TEXTURE_3D)
+      u_box_3d(x, y, z, w, h, d, &box);
+   else
+      u_box_3d(x, y, layer, w, h, 1, &box);
+   struct pipe_transfer *transfer = NULL;
+   void *map = pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &transfer);
+   if (!map) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: BC emulation: map of %s level %u failed\n",
+                         GetCurrentProcessId(), util_format_short_name(res->format), level);
+      return;
+   }
+   if (!sunxi_bc_decode(bc, sub, x, y, z, w, h, box.depth, map, transfer->stride, transfer->layer_stride))
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: BC emulation: %s cannot be decoded to %s\n",
+                         GetCurrentProcessId(), util_format_short_name(bc->decode),
+                         util_format_short_name(res->format));
+   pipe_texture_unmap(pipe, transfer);
+}
+
+
+/* Decode every subresource again (after the decode format changed). */
+static void
+SunxiBcUploadAll(struct pipe_context *pipe, Resource *pResource)
+{
+   const struct sunxi_bc *bc = pResource->bc;
+   for (unsigned sub = 0; bc && sub < bc->subresources; sub++)
+      SunxiBcUpload(pipe, pResource, sub, 0, 0, 0, bc->sub[sub].width, bc->sub[sub].height,
+                    bc->sub[sub].depth);
+}
+
+
+/* Application memory (D3D BCn pitches, src pointing at the box's first
+ * block) into a texel box of subresource sub. */
+static void
+SunxiBcWrite(struct pipe_context *pipe, Resource *pResource, unsigned sub,
+             unsigned x, unsigned y, unsigned z, unsigned w, unsigned h, unsigned d,
+             const void *src, size_t row_pitch, size_t slice_pitch)
+{
+   struct sunxi_bc *bc = pResource->bc;
+   if (!src || !sunxi_bc_block_box(bc, sub, &x, &y, &z, &w, &h, &d))
+      return;
+   sunxi_bc_copy_blocks(bc, sub, x, y, z, w, h, d, const_cast<void *>(src), row_pitch, slice_pitch, true);
+   SunxiBcUpload(pipe, pResource, sub, x, y, z, w, h, d);
+}
+
+
+enum pipe_format
+SunxiBcViewFormat(struct pipe_context *pipe, Resource *pResource, enum pipe_format view)
+{
+   struct sunxi_bc *bc = pResource->bc;
+   if (!bc || !pResource->resource)
+      return view;
+   const enum pipe_format decoded = sunxi_bc_decoded_format(view);
+   if (decoded == PIPE_FORMAT_NONE)
+      return pResource->resource->format;
+   const enum pipe_format decode = sunxi_bc_view_decode(bc->format, view);
+   if (decode != bc->decode) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: BC emulation: %s texture now decoded as %s (view)\n",
+                         GetCurrentProcessId(), util_format_short_name(bc->format),
+                         util_format_short_name(decode));
+      bc->decode = decode;
+      SunxiBcUploadAll(pipe, pResource);
+   }
+   return decoded;
+}
+
+
+/* The level, and the pipe box of a texel box, of subresource sub of an
+ * uncompressed texture. */
+static void
+SunxiBcPlainBox(const struct pipe_resource *res, unsigned sub, unsigned x, unsigned y, unsigned z,
+                unsigned w, unsigned h, unsigned d, unsigned *level, struct pipe_box *box)
+{
+   *level = sub % (res->last_level + 1);
+   const unsigned layer = sub / (res->last_level + 1);
+   if (res->target == PIPE_TEXTURE_3D)
+      u_box_3d(x, y, z, w, h, d, box);
+   else
+      u_box_3d(x, y, layer, w, h, 1, box);
+}
+
+
+/*
+ * CopySubresourceRegion with a block-compressed texture at one end or both.
+ * The source box is in source texels (pSrcBox NULL: the whole subresource),
+ * the destination position in destination texels; between a BCn texture
+ * and an uncompressed one, one uncompressed texel is one block.
+ */
+static void
+SunxiBcCopyRegion(struct pipe_context *pipe, Resource *pDst, unsigned dstSub,
+                  unsigned dstX, unsigned dstY, unsigned dstZ,
+                  Resource *pSrc, unsigned srcSub, const D3D10_DDI_BOX *pSrcBox)
+{
+   struct sunxi_bc *dbc = pDst->bc;
+   struct sunxi_bc *sbc = pSrc->bc;
+   struct pipe_resource *dres = pDst->resource;
+   struct pipe_resource *sres = pSrc->resource;
+   const unsigned blockBytes = dbc ? dbc->block_bytes : sbc ? sbc->block_bytes : 0;
+   if (!blockBytes || pSrc->buffer || pDst->buffer || !sres || !dres ||
+       srcSub >= (sbc ? sbc->subresources : pSrc->NumSubResources) ||
+       dstSub >= (dbc ? dbc->subresources : pDst->NumSubResources) ||
+       (dbc && sbc && dbc->block_bytes != sbc->block_bytes) ||
+       (!dbc && util_format_get_blocksize(dres->format) != blockBytes) ||
+       (!sbc && util_format_get_blocksize(sres->format) != blockBytes)) {
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: BC emulation: copy dxgi %u sub %u -> dxgi %u sub %u not supported\n",
+                         GetCurrentProcessId(), (unsigned)pSrc->Format, srcSub, (unsigned)pDst->Format, dstSub);
+      return;
+   }
+
+   /* The source box in source texels. */
+   unsigned sx, sy, sz, sw, sh, sd;
+   if (pSrcBox) {
+      if (pSrcBox->right <= pSrcBox->left || pSrcBox->bottom <= pSrcBox->top || pSrcBox->back <= pSrcBox->front)
+         return;
+      sx = pSrcBox->left;
+      sy = pSrcBox->top;
+      sz = pSrcBox->front;
+      sw = pSrcBox->right - pSrcBox->left;
+      sh = pSrcBox->bottom - pSrcBox->top;
+      sd = pSrcBox->back - pSrcBox->front;
+   } else if (sbc) {
+      sx = sy = sz = 0;
+      sw = sbc->sub[srcSub].width;
+      sh = sbc->sub[srcSub].height;
+      sd = sbc->sub[srcSub].depth;
+   } else {
+      const unsigned level = srcSub % (sres->last_level + 1);
+      sx = sy = sz = 0;
+      sw = u_minify(sres->width0, level);
+      sh = u_minify(sres->height0, level);
+      sd = sres->target == PIPE_TEXTURE_3D ? u_minify(sres->depth0, level) : 1;
+   }
+
+   /* The blocks: bw x bh x sd. */
+   unsigned bw, bh;
+   if (sbc) {
+      if (!sunxi_bc_block_box(sbc, srcSub, &sx, &sy, &sz, &sw, &sh, &sd))
+         return;
+      bw = (sw + 3) / 4;
+      bh = (sh + 3) / 4;
+   } else {
+      bw = sw;
+      bh = sh;
+   }
+   const size_t rowBytes = (size_t)bw * blockBytes;
+   const size_t sliceBytes = rowBytes * bh;
+   uint8_t *tmp = (uint8_t *)malloc(sliceBytes * sd);
+   if (!tmp)
+      return;
+
+   /* Source blocks into tmp. */
+   bool ok = true;
+   if (sbc) {
+      sunxi_bc_copy_blocks(sbc, srcSub, sx, sy, sz, bw * 4, bh * 4, sd, tmp, rowBytes, sliceBytes, false);
+   } else {
+      unsigned level;
+      struct pipe_box box;
+      SunxiBcPlainBox(sres, srcSub, sx, sy, sz, bw, bh, sd, &level, &box);
+      struct pipe_transfer *transfer = NULL;
+      const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, sres, level, PIPE_MAP_READ, &box, &transfer);
+      if (map) {
+         for (unsigned k = 0; k < (unsigned)box.depth; k++)
+            for (unsigned r = 0; r < bh; r++)
+               memcpy(tmp + k * sliceBytes + r * rowBytes, map + k * transfer->layer_stride + r * transfer->stride, rowBytes);
+         pipe_texture_unmap(pipe, transfer);
+      } else {
+         ok = false;
+      }
+   }
+
+   /* tmp into the destination. */
+   if (ok && dbc) {
+      unsigned x = dstX, y = dstY, z = dstZ, w = bw * 4, h = bh * 4, d = sd;
+      if (sunxi_bc_block_box(dbc, dstSub, &x, &y, &z, &w, &h, &d)) {
+         /* Clipped at the level's edge: whole blocks of tmp, its own pitches. */
+         sunxi_bc_copy_blocks(dbc, dstSub, x, y, z, w, h, d, tmp, rowBytes, sliceBytes, true);
+         SunxiBcUpload(pipe, pDst, dstSub, x, y, z, w, h, d);
+      }
+   } else if (ok) {
+      const unsigned level = dstSub % (dres->last_level + 1);
+      const unsigned lw = u_minify(dres->width0, level), lh = u_minify(dres->height0, level);
+      const unsigned w = dstX < lw ? MIN2(bw, lw - dstX) : 0;
+      const unsigned h = dstY < lh ? MIN2(bh, lh - dstY) : 0;
+      if (w && h) {
+         unsigned lvl;
+         struct pipe_box box;
+         SunxiBcPlainBox(dres, dstSub, dstX, dstY, dstZ, w, h, sd, &lvl, &box);
+         struct pipe_transfer *transfer = NULL;
+         uint8_t *map = (uint8_t *)pipe->texture_map(pipe, dres, lvl, PIPE_MAP_WRITE, &box, &transfer);
+         if (map) {
+            for (unsigned k = 0; k < (unsigned)box.depth; k++)
+               for (unsigned r = 0; r < h; r++)
+                  memcpy(map + k * transfer->layer_stride + r * transfer->stride, tmp + k * sliceBytes + r * rowBytes,
+                         (size_t)w * blockBytes);
+            pipe_texture_unmap(pipe, transfer);
+         } else {
+            ok = false;
+         }
+      }
+   }
+   free(tmp);
+   if (!ok)
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: BC emulation: copy %s -> %s: map failed\n",
+                         GetCurrentProcessId(), util_format_short_name(sres->format),
+                         util_format_short_name(dres->format));
+}
+
+
 /*
  * New textures without initial data start out as zeros, like the zeroed
  * pages other drivers hand out. zink recycles freed memory inside a process,
@@ -1318,17 +1977,53 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
    templat.bind       = translate_resource_flags(pCreateResource->BindFlags) | extra_bind;
    templat.usage      = translate_resource_usage(pCreateResource->Usage);
 
+   /* D3D11 video decoder buffers (BIND_DECODER on a buffer: the picture
+    * parameters, slice control and bitstream buffers the runtime makes for
+    * a decoder): only the CPU touches them. The application fills them
+    * through ResourceMap, D3D11Video.cpp reads them at SubmitDecoderBuffers
+    * and hands them to the video engine's escape. The bind flag has no
+    * Gallium equivalent and is dropped; NV12 textures with it are handled
+    * below. */
+   if (templat.target == PIPE_BUFFER && (pCreateResource->BindFlags & D3D11_DDI_BIND_DECODER))
+      templat.usage = PIPE_USAGE_STAGING;
+
    /* Direct3D lets any DEFAULT texture be the destination of a copy or of a
     * multisample resolve. The PowerVR Gallium driver does those on the GPU
     * only into an image it can render to, and loses the device otherwise. */
    if (!(screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs & (1 << PIPE_SHADER_IR_TGSI)) &&
        templat.target != PIPE_BUFFER && templat.usage == PIPE_USAGE_DEFAULT &&
+       templat.width0 <= 8192 && templat.height0 <= 8192 &&
        templat.nr_samples <= 1 && !(templat.bind & PIPE_BIND_DEPTH_STENCIL) &&
        !util_format_is_depth_or_stencil(templat.format) &&
        screen->is_format_supported(screen, templat.format, templat.target,
                                    templat.nr_samples, templat.nr_storage_samples,
                                    templat.bind | PIPE_BIND_RENDER_TARGET))
       templat.bind |= PIPE_BIND_RENDER_TARGET;
+
+   /* A BCn format the GPU cannot sample: the texture holds the decoded
+    * texels, Resource::bc the compressed bytes (SunxiBc*). After the render
+    * target promotion above, which a BCn format never gets: the texture is
+    * only ever written by the CPU. */
+   if (templat.target != PIPE_BUFFER && templat.nr_samples <= 1 &&
+       SunxiBcEmulated(screen, templat.format)) {
+      pResource->bc = (struct sunxi_bc *)calloc(1, sizeof(*pResource->bc));
+      if (!pResource->bc ||
+          !sunxi_bc_init(pResource->bc, templat.format, templat.width0, templat.height0,
+                         templat.target == PIPE_TEXTURE_3D ? templat.depth0 : 1,
+                         templat.last_level + 1, templat.array_size ? templat.array_size : 1)) {
+         free(pResource->bc);
+         pResource->bc = NULL;
+         SetError(hDevice, E_OUTOFMEMORY);
+         return;
+      }
+      static volatile LONG s_bcLog;
+      if (InterlockedIncrement(&s_bcLog) <= 8)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: BC emulation: %s %ux%ux%u levels %u layers %u kept as %s\n",
+                     GetCurrentProcessId(), util_format_short_name(templat.format), templat.width0,
+                     templat.height0, templat.depth0, templat.last_level + 1u, templat.array_size,
+                     util_format_short_name(sunxi_bc_decoded_format(templat.format)));
+      templat.format = sunxi_bc_decoded_format(templat.format);
+   }
 
    /* A screen without A8_UNORM (the PowerVR one) stores it as R8_UNORM:
     * the same bytes; shader resource views read it as (0, 0, 0, R)
@@ -1340,6 +2035,39 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
        screen->is_format_supported(screen, PIPE_FORMAT_R8_UNORM, templat.target, templat.nr_samples,
                                    templat.nr_storage_samples, templat.bind))
       templat.format = PIPE_FORMAT_R8_UNORM;
+
+   /* NV12 (decoder output, video processor input): one linear R8 texture of
+    * the luma rows followed by the interleaved CbCr rows, both at the
+    * texture's pitch, which is the NV12 memory layout; the Cedar VE writes
+    * it and the planes are sampled through views of its BO (SunxiNv12Plane). */
+   if (pCreateResource->Format == DXGI_FORMAT_NV12 || pCreateResource->Format == DXGI_FORMAT_P010) {
+      const bool p010 = pCreateResource->Format == DXGI_FORMAT_P010;
+      /* An array (the decoder MFTs allocate one) is one texture with the
+       * slices stacked, so that every plane of every slice is linear. */
+      if ((templat.target != PIPE_TEXTURE_2D && templat.target != PIPE_TEXTURE_2D_ARRAY) ||
+          templat.last_level || !templat.array_size || templat.array_size > 64 ||
+          templat.nr_samples > 1 || !templat.width0 || !templat.height0 ||
+          (templat.width0 & 1) || (templat.height0 & 1)) {
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      if (!p010 && (pCreateResource->BindFlags & D3D11_DDI_BIND_VIDEO_ENCODER))
+         templat.flags |= SUNXI_RESOURCE_FLAG_VE_INPUT;
+      pResource->nv12 = true;
+      pResource->nv12_bpc = p010 ? 2u : 1u;
+      pResource->nv12_height = templat.height0;
+      pResource->nv12_slices = templat.array_size;
+      pResource->plane = (struct pipe_resource **)calloc(2u * templat.array_size, sizeof(*pResource->plane));
+      if (!pResource->plane) {
+         SetError(hDevice, E_OUTOFMEMORY);
+         return;
+      }
+      templat.target = PIPE_TEXTURE_2D;
+      templat.format = p010 ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM;
+      templat.height0 = templat.height0 * 3 / 2 * templat.array_size;
+      templat.array_size = 1;
+      templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
+   }
 
    if (templat.target != PIPE_BUFFER) {
       if (!screen->is_format_supported(screen,
@@ -1355,10 +2083,51 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
                             templat.nr_samples, templat.width0, templat.height0, templat.depth0,
                             templat.array_size, templat.last_level + 1u,
                             (unsigned)pCreateResource->MiscFlags);
+         if (pResource->bc) {
+            sunxi_bc_fini(pResource->bc);
+            free(pResource->bc);
+            pResource->bc = NULL;
+         }
          SetError(hDevice, E_OUTOFMEMORY);
          return;
       }
    }
+
+   /* A zero-copy shared surface: linear, so its stride is the pitch of its
+    * WDDM allocation ((w * 4 + 63) & ~63 for 32 bpp), which an importer
+    * reads from the private data. Not swap-chain buffers or primaries: they
+    * exchange WDDM identities (SunxiWddmRotateIdentities). */
+   /* DWM's redirection surfaces are shared and carry BIND_PRESENT (bind 0xa8):
+    * they are the destination of every blt-model present, so they qualify. */
+   const bool zeroCopy = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+      !pCreateResource->pPrimaryDesc &&
+      templat.target == PIPE_TEXTURE_2D && templat.nr_samples <= 1 && !templat.last_level &&
+      templat.array_size <= 1 && util_format_get_blocksize(templat.format) == 4 &&
+      SunxiZeroCopyWanted(screen);
+   /* Which shared surfaces stay on the share store, and why (the first few). */
+   if ((pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) && !zeroCopy && SunxiZeroCopyWanted(screen)) {
+      static volatile LONG s_notZc = 0;
+      if (InterlockedIncrement(&s_notZc) <= 16)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: shared resource not zero-copy: bind=0x%x misc=0x%x primary=%d "
+                     "target=%d samples=%u levels=%u array=%u bpp=%u %ux%u\n",
+                     GetCurrentProcessId(), pCreateResource->BindFlags, pCreateResource->MiscFlags,
+                     pCreateResource->pPrimaryDesc != NULL, (int)templat.target, templat.nr_samples,
+                     templat.last_level + 1u, templat.array_size, util_format_get_blocksize(templat.format),
+                     templat.width0, templat.height0);
+   }
+   /* A blt-model back buffer the kernel driver may copy on the G2D (P3). */
+   const bool zcBlt = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) && !pCreateResource->pPrimaryDesc &&
+      !(pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+      templat.target == PIPE_TEXTURE_2D && templat.nr_samples <= 1 && !templat.last_level &&
+      templat.array_size <= 1 && util_format_get_blocksize(templat.format) == 4 &&
+      SunxiZeroCopyWanted(screen);
+   if (zeroCopy)
+      templat.bind |= PIPE_BIND_SHARED;
+   /* The G2D needs one run of pages at both ends of a present blt; it
+    * translates through the IOMMU, so scattered pages at an IOVA do, and the
+    * physical runs stay for the primaries the display engine scans out. */
+   if (zeroCopy || zcBlt)
+      templat.flags |= SUNXI_RESOURCE_FLAG_ENGINE;
 
    /* A primary of this process: ask for an image the display engine can
     * show itself (see SunxiScanoutPresent). Only a hint to the driver. */
@@ -1375,6 +2144,11 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
                          GetCurrentProcessId(), util_format_name(templat.format), (unsigned)templat.target,
                          templat.bind, templat.width0, templat.height0, templat.depth0, templat.array_size,
                          templat.last_level + 1u);
+      if (pResource->bc) {
+         sunxi_bc_fini(pResource->bc);
+         free(pResource->bc);
+         pResource->bc = NULL;
+      }
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
@@ -1475,6 +2249,18 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
             pResource->sunxi_alias_registered = true;
          }
          SunxiWddmMakeResident(pDevice, allocInfo.hAllocation);
+         /* After the allocation: the kernel driver lets only its creator and
+          * openers export or import under its token. */
+         if (zeroCopy && pResource->share_token) {
+            pResource->zc_exported = pvr_native_share_export(pDevice->pipe, pResource->resource,
+                                                             pResource->share_token);
+            static volatile LONG s_zcLog;
+            if (!pResource->zc_exported || InterlockedIncrement(&s_zcLog) <= 16) {
+               DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy export %ux%u token=0x%llx: %s\n",
+                           GetCurrentProcessId(), w, h, (unsigned long long)pResource->share_token,
+                           pResource->zc_exported ? "offered" : "FAILED, share store");
+            }
+         }
          static volatile LONG s_createLog;
          if (InterlockedIncrement(&s_createLog) <= 48) {
             DebugPrintf("SUNXI_UMD[pid=%lu]: CreateAlloc %ux%u dxgi=%u bind=0x%x misc=0x%x usage=%u primary=%u token=0x%llx alloc=0x%x\n",
@@ -1523,9 +2309,18 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
             const D3D10_DDIARG_SUBRESOURCE_UP* pInitialDataUP =
                   &pCreateResource->pInitialDataUP[SubResource];
 
+            if (pResource->bc) {
+               /* Compressed blocks into the shadow, decoded into the texture. */
+               const struct sunxi_bc_sub *s = &pResource->bc->sub[SubResource];
+               SunxiBcWrite(pipe, pResource, SubResource, 0, 0, 0, s->width, s->height, s->depth,
+                            pInitialDataUP->pSysMem, pInitialDataUP->SysMemPitch,
+                            pInitialDataUP->SysMemSlicePitch);
+               continue;
+            }
+
             unsigned level;
             struct pipe_box box;
-            subResourceBox(pResource->resource, SubResource, &level, &box);
+            SunxiSubresourceBox(pResource, SubResource, &level, &box);
 
             struct pipe_transfer *transfer;
             void *map;
@@ -1708,13 +2503,86 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
       return;
    }
 
-   pResource->resource = screen->resource_create(screen, &templat);
+   /* GDIPAGES needs the aperture MDL at import time. A later residency
+    * request cannot repair an already opened, empty fallback texture. */
+   const bool gdiAllocation = (priv->flags & SUNXI_WDDM_ALLOC_GDI) != 0;
+   if (gdiAllocation)
+      SunxiWddmMakeResident(pDevice, info->hAllocation);
+
+   /* A GDI surface (GDI hardware acceleration): DWM's redirection surface,
+    * drawn by the kernel driver and by GPU-written presents. Sample its pages. */
+   if ((priv->flags & SUNXI_WDDM_ALLOC_GDI) && !templat.last_level && templat.array_size == 1 &&
+       priv->pitch && !(priv->pitch % 64u) && pvr_native_owns_screen(screen) &&
+       pDevice->KTCallbacks.pfnEscapeCb && pDevice->hRTAdapter) {
+      switch (priv->d3dddi_format) {
+      case 22u: templat.format = PIPE_FORMAT_B8G8R8X8_UNORM; break;   /* D3DDDIFMT_X8R8G8B8 */
+      case 32u: templat.format = PIPE_FORMAT_R8G8B8A8_UNORM; break;   /* D3DDDIFMT_A8B8G8R8 */
+      case 33u: templat.format = PIPE_FORMAT_R8G8B8X8_UNORM; break;   /* D3DDDIFMT_X8B8G8R8 */
+      default: templat.format = PIPE_FORMAT_B8G8R8A8_UNORM; break;    /* D3DDDIFMT_A8R8G8B8 */
+      }
+      SUNXI_WDDM_SHARE_ESC esc;
+      memset(&esc, 0, sizeof(esc));
+      esc.magic = SUNXI_WDDM_SHARE_ESC_MAGIC;
+      esc.version = SUNXI_WDDM_SHARE_ESC_VERSION;
+      esc.op = SUNXI_WDDM_SHARE_ESC_GDIPAGES;
+      esc.payload_bytes = (uint32_t)(sizeof(esc) - 6u * sizeof(uint32_t));
+      esc.share_token = shareToken;
+      D3DDDICB_ESCAPE cb;
+      memset(&cb, 0, sizeof(cb));
+      cb.hDevice = pDevice->hDevice;
+      cb.pPrivateDriverData = &esc;
+      cb.PrivateDriverDataSize = sizeof(esc);
+      const HRESULT hr = pDevice->KTCallbacks.pfnEscapeCb(pDevice->hRTAdapter, &cb);
+      if (SUCCEEDED(hr) && esc.status == 0u && esc.user_ptr && esc.height == priv->height &&
+          esc.pitch == priv->pitch) {
+         struct pipe_resource zt = templat;
+         zt.bind = (zt.bind & ~PIPE_BIND_LINEAR) | PIPE_BIND_SHARED;
+         pResource->resource = pvr_native_share_import(screen, &zt, esc.user_ptr, esc.pitch);
+         pResource->zc_imported = pResource->resource != NULL;
+         pResource->gdi_surface = pResource->zc_imported;
+      }
+      static volatile LONG s_gdiLog;
+      if (!pResource->zc_imported || InterlockedIncrement(&s_gdiLog) <= 16) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: GDI surface %ux%u type %u token=0x%llx pages 0x%llx (hr 0x%08lx st 0x%08x): %s\n",
+                     GetCurrentProcessId(), priv->width, priv->height, priv->bind_flags,
+                     (unsigned long long)shareToken, (unsigned long long)esc.user_ptr, (unsigned long)hr,
+                     esc.status, pResource->zc_imported ? "mapped" : "not mapped, share store");
+      }
+   }
+
+   /* Zero-copy: map the pages the creator offered under the token (it does
+    * for the same kind of surface, see zeroCopy in CreateResourceBind); the
+    * share store otherwise. */
+   /* Any process imports what was offered, switch or not (an AppContainer
+    * cannot read the switch file): only the creator decides to export. */
+   /* SHADOW / STAGING: DXGKRNL's redirection surfaces, offered by the kernel
+    * driver itself when its Parameters\ZeroCopy is set. */
+   const bool zcCandidate =
+      (priv->flags & (SUNXI_WDDM_ALLOC_SHARED | SUNXI_WDDM_ALLOC_SHADOW | SUNXI_WDDM_ALLOC_STAGING)) &&
+      !(priv->flags & SUNXI_WDDM_ALLOC_PRIMARY) &&
+      !templat.last_level && templat.array_size == 1 && priv->pitch &&
+      util_format_get_blocksize(templat.format) == 4 && pvr_native_owns_screen(screen);
+   if (zcCandidate && !pResource->resource) {
+      struct pipe_resource zt = templat;
+      zt.bind |= PIPE_BIND_SHARED;
+      pResource->resource = pvr_native_share_import(screen, &zt, shareToken, priv->pitch);
+      pResource->zc_imported = pResource->resource != NULL;
+      static volatile LONG s_zcLog;
+      if (!pResource->zc_imported || InterlockedIncrement(&s_zcLog) <= 16) {
+         DebugPrintf("SUNXI_UMD[pid=%lu]: zero-copy import %ux%u token=0x%llx: %s\n",
+                     GetCurrentProcessId(), priv->width, priv->height, (unsigned long long)shareToken,
+                     pResource->zc_imported ? "mapped" : "not offered, share store");
+      }
+   }
+   if (!pResource->resource)
+      pResource->resource = screen->resource_create(screen, &templat);
    if (!pResource->resource) {
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
    /* Transparent until the creator's first frame reaches the share store. */
-   SunxiZeroTexture(pipe, pResource->resource);
+   if (!pResource->zc_imported)
+      SunxiZeroTexture(pipe, pResource->resource);
 
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
@@ -1729,8 +2597,10 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
    pResource->share_token = shareToken;
    pResource->share_generation = 0;
 
-   SunxiWddmMakeResident(pDevice, pResource->hAllocation);
-   SunxiWddmSyncResourceFromAlloc(pDevice, pResource);
+   if (!gdiAllocation)
+      SunxiWddmMakeResident(pDevice, pResource->hAllocation);
+   if (!pResource->zc_imported)
+      SunxiWddmSyncResourceFromAlloc(pDevice, pResource);
 }
 
 
@@ -1763,6 +2633,24 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
    /* Never leave a dangling pointer for SunxiWddmRefreshBoundShared. */
    SunxiWddmForgetDirtyShared(CastDevice(hDevice), pResource);
    Device *pDevice = CastDevice(hDevice);
+   /* A pipelined back buffer: the kernel driver's G2D may still read its pages. */
+   if (pResource->wddm_present && pResource->share_token && pDevice->zc_prev_token)
+      SunxiShareEscapeToken(pDevice, SUNXI_WDDM_SHARE_ESC_WAITCOPY, pResource->share_token);
+   /* The imported OS surface it was drawn into (GPU-written presents). */
+   pipe_resource_reference(&pResource->gpu_dst, NULL);
+   /* NV12 plane views (SunxiNv12Plane). */
+   if (pResource->plane) {
+      for (UINT i = 0; i < pResource->nv12_slices * 2u; ++i)
+         pipe_resource_reference(&pResource->plane[i], NULL);
+      free(pResource->plane);
+      pResource->plane = NULL;
+   }
+   /* The compressed shadow of a BCn texture (SunxiBc*). */
+   if (pResource->bc) {
+      sunxi_bc_fini(pResource->bc);
+      free(pResource->bc);
+      pResource->bc = NULL;
+   }
    for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
       for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
          if (pDevice->srv_owner[s][i] == pResource) {
@@ -1804,7 +2692,12 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
          deallocCb.NumAllocations = 1;
          deallocCb.HandleList = &pResource->hAllocation;
       }
-      pDevice->KTCallbacks.pfnDeallocateCb(pDevice->hDevice, &deallocCb);
+      const HRESULT hr = pDevice->KTCallbacks.pfnDeallocateCb(pDevice->hDevice, &deallocCb);
+      /* #47 (shared images kept): did the destroy of a published image reach the kernel? */
+      if (pResource->share_token || FAILED(hr))
+         DebugPrintf("SUNXI_UMD[pid=%lu]: deallocate token 0x%llx hRTResource %p hAllocation 0x%x: hr 0x%08lx\n",
+                     GetCurrentProcessId(), (unsigned long long)pResource->share_token,
+                     (void *)pResource->hRTResource.handle, (unsigned)pResource->hAllocation, (unsigned long)hr);
       pResource->hAllocation = 0;
       pResource->hKMResource = 0;
    }
@@ -1849,6 +2742,26 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       return;
    }
 
+   /* A BCn texture kept decoded: the application maps the compressed
+    * shadow, which is always current (the GPU never writes it); a write
+    * map is decoded at Unmap. */
+   if (pResource->bc) {
+      struct sunxi_bc *bc = pResource->bc;
+      if (SubResource >= bc->subresources) {
+         pMappedSubResource->pData = NULL;
+         pMappedSubResource->RowPitch = 0;
+         pMappedSubResource->DepthPitch = 0;
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      const struct sunxi_bc_sub *s = &bc->sub[SubResource];
+      bc->mapped_write[SubResource] = DDIMap != D3D10_DDI_MAP_READ;
+      pMappedSubResource->pData = bc->data + s->offset;
+      pMappedSubResource->RowPitch = s->row_pitch;
+      pMappedSubResource->DepthPitch = s->slice_pitch;
+      return;
+   }
+
    unsigned usage;
    switch (DDIMap) {
    case D3D10_DDI_MAP_READ:
@@ -1868,7 +2781,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       break;
    case D3D10_DDI_MAP_WRITE_DISCARD:
       usage = PIPE_MAP_WRITE;
-      if (resource->last_level == 0 && resource->array_size == 1) {
+      if (pResource->NumSubResources == 1 && resource->last_level == 0 && resource->array_size == 1) {
          usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
       } else {
          usage |= PIPE_MAP_DISCARD_RANGE;
@@ -1898,7 +2811,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
 
    unsigned level;
    struct pipe_box box;
-   subResourceBox(resource, SubResource, &level, &box);
+   SunxiSubresourceBox(pResource, SubResource, &level, &box);
 
    assert(!pResource->transfers[SubResource]);
 
@@ -1906,6 +2819,8 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
                 (void *)resource, pResource->buffer ? 1u : 0u, resource->width0,
                 resource->bind, (unsigned)resource->usage, (unsigned)DDIMap, SubResource);
    void *map;
+   LARGE_INTEGER mapT0, mapT1, mapFreq;
+   QueryPerformanceCounter(&mapT0);
    if (pResource->buffer) {
       map = pipe->buffer_map(pipe,
                              resource,
@@ -1921,6 +2836,17 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
                               &box,
                               &pResource->transfers[SubResource]);
    }
+   QueryPerformanceCounter(&mapT1);
+   QueryPerformanceFrequency(&mapFreq);
+   {
+      /* Slow maps (a CPU wait for the GPU is the usual reason): which ones. */
+      const LONG64 us = (mapT1.QuadPart - mapT0.QuadPart) * 1000000 / mapFreq.QuadPart;
+      static volatile LONG s_slowMaps = 0;
+      if (us >= 200 && InterlockedIncrement(&s_slowMaps) <= 24)
+         DebugPrintf("SUNXI_UMD[pid=%lu]: slow map %lld us: %s size %u bind 0x%x usage %u ddimap %u pipe-usage 0x%x\n",
+                     GetCurrentProcessId(), us, pResource->buffer ? "buffer" : "texture", resource->width0,
+                     resource->bind, (unsigned)resource->usage, (unsigned)DDIMap, usage);
+   }
    if (!map) {
       DebugPrintf("%s: failed to map resource\n", __func__);
       SetError(hDevice, E_FAIL);
@@ -1929,7 +2855,8 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
 
    pMappedSubResource->pData = map;
    pMappedSubResource->RowPitch = pResource->transfers[SubResource]->stride;
-   pMappedSubResource->DepthPitch = pResource->transfers[SubResource]->layer_stride;
+   pMappedSubResource->DepthPitch = pResource->nv12 ?
+      pMappedSubResource->RowPitch * box.height : pResource->transfers[SubResource]->layer_stride;
 }
 
 
@@ -1954,6 +2881,17 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
    Resource *pResource = CastResource(hResource);
 
    assert(SubResource < pResource->NumSubResources);
+
+   /* A BCn texture kept decoded (see ResourceMap): decode what was written. */
+   if (pResource->bc) {
+      struct sunxi_bc *bc = pResource->bc;
+      if (SubResource < bc->subresources && bc->mapped_write[SubResource]) {
+         bc->mapped_write[SubResource] = 0;
+         const struct sunxi_bc_sub *s = &bc->sub[SubResource];
+         SunxiBcUpload(pipe, pResource, SubResource, 0, 0, 0, s->width, s->height, s->depth);
+      }
+      return;
+   }
 
    if (pResource->transfers[SubResource]) {
       const bool wrote = (pResource->transfers[SubResource]->usage & PIPE_MAP_WRITE) != 0;
@@ -2083,6 +3021,13 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
       SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
    }
+   /* BCn textures kept decoded: subresource by subresource (SunxiBcCopyRegion). */
+   if (pDstResource->bc || pSrcResource->bc) {
+      for (UINT sub = 0; sub < pDstResource->NumSubResources; ++sub)
+         SunxiBcCopyRegion(pipe, pDstResource, sub, 0, 0, 0, pSrcResource, sub, NULL);
+      SunxiWddmWroteByCopy(pDevice, pDstResource);
+      return;
+   }
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
    SunxiDrawLog("Copy dst=%p src=%p %ux%u dfmt=%u sfmt=%u\n", (void *)dst_resource,
@@ -2170,8 +3115,59 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    if (pDevice->has_wddm_context && pSrcResource && pSrcResource->wddm_opened && pSrcResource->hAllocation) {
       SunxiWddmSyncResourceFromAlloc(pDevice, pSrcResource);
    }
+   /* BCn textures kept decoded (SunxiBcCopyRegion). */
+   if (pDstResource->bc || pSrcResource->bc) {
+      SunxiBcCopyRegion(pipe, pDstResource, DstSubResource, DstX, DstY, DstZ,
+                        pSrcResource, SrcSubResource, pSrcBox);
+      SunxiWddmWroteByCopy(pDevice, pDstResource);
+      return;
+   }
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
+
+   /* NV12 (CreateResource): one R8 texture with the slices stacked, luma
+    * rows then CbCr rows per slice. A D3D11 subresource of an NV12 texture
+    * is a whole slice (both planes); the box is in luma pixels. Decoder
+    * output read back by an MFT or an app lands here. */
+   if (pDstResource->nv12 && pSrcResource->nv12) {
+      if (pDstResource->nv12_bpc != pSrcResource->nv12_bpc)
+         return;   /* NV12 <-> P010 is not a copy */
+      const unsigned sh = pSrcResource->nv12_height, dh = pDstResource->nv12_height;
+      const unsigned ss = SrcSubResource % pSrcResource->nv12_slices;
+      const unsigned ds = DstSubResource % pDstResource->nv12_slices;
+      unsigned x0 = 0, y0 = 0, w = src_resource->width0, h = sh;
+      if (pSrcBox) {
+         x0 = pSrcBox->left;
+         y0 = pSrcBox->top;
+         w = pSrcBox->right - pSrcBox->left;
+         h = pSrcBox->bottom - pSrcBox->top;
+      }
+      x0 &= ~1u;
+      y0 &= ~1u;
+      DstX &= ~1u;
+      DstY &= ~1u;
+      if (!w || !h || x0 + w > src_resource->width0 || y0 + h > sh ||
+          DstX + w > dst_resource->width0 || DstY + h > dh)
+         return;
+      struct pipe_box b;
+      const int64_t c0 = os_time_get_nano();
+      u_box_2d(x0, ss * sh * 3 / 2 + y0, w, h, &b);
+      pipe->resource_copy_region(pipe, dst_resource, 0, DstX, ds * dh * 3 / 2 + DstY, 0, src_resource, 0, &b);
+      u_box_2d(x0, ss * sh * 3 / 2 + sh + y0 / 2, w, h / 2, &b);
+      pipe->resource_copy_region(pipe, dst_resource, 0, DstX, ds * dh * 3 / 2 + dh + DstY / 2, 0,
+                                 src_resource, 0, &b);
+      SunxiWddmWroteByCopy(pDevice, pDstResource);
+      /* How long a copy of a decoded picture takes (copies 1, 2, 4, 8, ...). */
+      static LONG nv12_copies;
+      const LONG n = InterlockedIncrement(&nv12_copies);
+      if (!(n & (n - 1)))
+         DebugPrintf("SUNXI_UMD[pid=%lu]: NV12 copy #%d (%u bits, %ux%u, slice %u -> %u, format %u, "
+                    "destination bind 0x%x usage %u): %.2f ms\n",
+                    GetCurrentProcessId(), (int)n, pSrcResource->nv12_bpc * 8u, w, h, ss, ds,
+                    (unsigned)src_resource->format, dst_resource->bind, (unsigned)dst_resource->usage,
+                    (os_time_get_nano() - c0) / 1e6);
+      return;
+   }
 
    unsigned dst_level = DstSubResource % (dst_resource->last_level + 1);
    unsigned dst_layer = DstSubResource / (dst_resource->last_level + 1);
@@ -2246,8 +3242,10 @@ ResourceCopyRegion11_1(D3D10DDI_HDEVICE hDevice,
 
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
+   /* A BCn texture kept decoded copies through a temporary in
+    * SunxiBcCopyRegion, overlapping boxes included. */
    if (pDstResource != pSrcResource || DstSubResource != SrcSubResource ||
-       !pDstResource || !pDstResource->resource) {
+       !pDstResource || !pDstResource->resource || pDstResource->bc) {
       ResourceCopyRegion(hDevice, hDstResource, DstSubResource, DstX, DstY, DstZ,
                          hSrcResource, SrcSubResource, pSrcBox);
       return;
@@ -2592,6 +3590,67 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    Resource *pDstResource = CastResource(hDstResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
 
+   if (pDstResource->nv12) {
+      const unsigned h = pDstResource->nv12_height;
+      const unsigned x = pDstBox ? pDstBox->left : 0;
+      const unsigned y = pDstBox ? pDstBox->top : 0;
+      const unsigned right = pDstBox ? pDstBox->right : dst_resource->width0;
+      const unsigned bottom = pDstBox ? pDstBox->bottom : h;
+      if (DstSubResource >= pDstResource->nv12_slices || !pSysMemUP ||
+          (pDstBox && (pDstBox->front || pDstBox->back != 1)) ||
+          ((x | y | right | bottom) & 1u) || right <= x || bottom <= y ||
+          right > dst_resource->width0 || bottom > h ||
+          RowPitch < (right - x) * pDstResource->nv12_bpc) {
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      /* A partial box covers two disjoint groups of rows. Map only
+       * these rows so that all other texels and slices survive. */
+      const unsigned base = DstSubResource * (h + h / 2);
+      const unsigned rows = bottom - y;
+      const bool contiguous = !y && bottom == h;
+      for (unsigned plane = 0; plane < (contiguous ? 1u : 2u); ++plane) {
+         struct pipe_box region;
+         const unsigned offset = plane ? h + y / 2 : y;
+         const unsigned count = contiguous ? rows + rows / 2 : (rows >> plane);
+         u_box_2d(x, base + offset, right - x, count, &region);
+         struct pipe_transfer *transfer;
+         void *ptr = pipe->texture_map(pipe, dst_resource, 0,
+                                      PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                      &region, &transfer);
+         if (!ptr) {
+            SetError(hDevice, E_FAIL);
+            return;
+         }
+         const uint8_t *src = (const uint8_t *)pSysMemUP + (plane ? (size_t)rows * RowPitch : 0);
+         util_copy_rect((uint8_t *)ptr, dst_resource->format, transfer->stride, 0, 0,
+                        right - x, count, src, RowPitch, 0, 0);
+         pipe_texture_unmap(pipe, transfer);
+      }
+      SunxiWddmSyncResourceToAlloc(pDevice, pDstResource);
+      return;
+   }
+
+   /* A BCn texture kept decoded: blocks into the shadow, then decoded. */
+   if (pDstResource->bc) {
+      const struct sunxi_bc *bc = pDstResource->bc;
+      if (DstSubResource >= bc->subresources)
+         return;
+      const struct sunxi_bc_sub *s = &bc->sub[DstSubResource];
+      if (pDstBox) {
+         if (pDstBox->right <= pDstBox->left || pDstBox->bottom <= pDstBox->top ||
+             pDstBox->back <= pDstBox->front)
+            return;
+         SunxiBcWrite(pipe, pDstResource, DstSubResource, pDstBox->left, pDstBox->top, pDstBox->front,
+                      pDstBox->right - pDstBox->left, pDstBox->bottom - pDstBox->top,
+                      pDstBox->back - pDstBox->front, pSysMemUP, RowPitch, DepthPitch);
+      } else {
+         SunxiBcWrite(pipe, pDstResource, DstSubResource, 0, 0, 0, s->width, s->height, s->depth,
+                      pSysMemUP, RowPitch, DepthPitch);
+      }
+      return;
+   }
+
    unsigned level;
    struct pipe_box box;
 
@@ -2781,4 +3840,47 @@ SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count)
                   GetCurrentProcessId(), count, resources[0]->hAllocation,
                   (unsigned long long)resources[0]->share_token);
    }
+}
+
+
+/*
+ * NV12: the plane views of an NV12 resource (CreateResource), made on first
+ * use and kept until the resource is destroyed. Plane 0 is the luma as
+ * R8_UNORM (W x H), plane 1 the chroma as R8G8_UNORM (W/2 x H/2), both at the
+ * R8 texture's pitch. NULL when the native driver cannot alias its BO.
+ */
+extern "C" struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, size_t offset,
+                                                           unsigned format, unsigned width,
+                                                           unsigned height, unsigned stride);
+extern "C" bool pvr_native_resource_bo_info(struct pipe_resource *resource, uint32_t *handle,
+                                            uint64_t *size, unsigned *stride);
+
+struct pipe_resource *
+SunxiNv12Plane(Resource *pResource, unsigned slice, unsigned plane)
+{
+   if (!pResource || !pResource->nv12 || plane > 1 || slice >= pResource->nv12_slices ||
+       !pResource->resource || !pResource->plane)
+      return NULL;
+   struct pipe_resource **cached = &pResource->plane[slice * 2u + plane];
+   if (!*cached) {
+      struct pipe_resource *r = pResource->resource;
+      uint32_t handle = 0;
+      uint64_t size = 0;
+      unsigned stride = 0;
+      if (!pvr_native_resource_bo_info(r, &handle, &size, &stride))
+         return NULL;
+      const unsigned h = pResource->nv12_height;
+      const bool p010 = pResource->nv12_bpc == 2u;
+      const size_t base = (size_t)stride * h * 3 / 2 * slice;
+      *cached = plane == 0 ?
+         pvr_native_resource_alias(r, base, p010 ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM, r->width0, h,
+                                   stride) :
+         pvr_native_resource_alias(r, base + (size_t)stride * h,
+                                   p010 ? PIPE_FORMAT_R16G16_UNORM : PIPE_FORMAT_R8G8_UNORM, r->width0 / 2, h / 2,
+                                   stride);
+      if (!*cached)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: NV12 slice %u plane %u view failed (%ux%u, stride %u)\n",
+                            GetCurrentProcessId(), slice, plane, r->width0, h, stride);
+   }
+   return *cached;
 }

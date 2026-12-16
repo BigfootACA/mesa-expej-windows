@@ -92,6 +92,9 @@ struct UnorderedAccessView;
 struct Device
 {
    struct pipe_context *pipe;
+   /* Pipelined zero-copy presents: the token of the back buffer presented
+    * last, whose kernel-driver copy may still run (SunxiZeroCopyBltPresent). */
+   uint64_t zc_prev_token;
 
    struct cso_context *cso;
    struct pipe_framebuffer_state fb;
@@ -132,6 +135,22 @@ struct Device
    HANDLE hDevice;
    HANDLE hContext;
    bool has_wddm_context;
+   /* GPU engine time for the OS (Device.cpp SunxiTrackGpuWork): per WDDM node
+    * (0 = 3D, 1 = compute), the context the tracking packets go to (node 0:
+    * hContext, node 1 made at its first compute job), its command buffer and
+    * lists as the runtime last handed them out, and the newest job sequence
+    * already tracked. track_state: 0 = not decided, 1 = on, -1 = off. */
+   struct {
+      HANDLE hContext;
+      void *pCommandBuffer;
+      UINT CommandBufferSize;
+      UINT AllocationListSize;
+      UINT PatchLocationListSize;
+      uint64_t seq;
+      bool own_context;   /* made for tracking: destroyed with the device */
+      bool failed;
+   } track[2];
+   int track_state;
    struct Resource *rt_resources[PIPE_MAX_COLOR_BUFS];
    /* Resource behind each bound shader resource view, to refresh resources
     * opened from another process (DWM sampling app/LogonUI surfaces) at
@@ -197,6 +216,18 @@ struct Device
    void *bound_tes;                                    /* the domain shader variant bound */
    UnorderedAccessView *cs_uavs[SUNXI_MAX_UAVS];       /* CsSetUnorderedAccessViews */
    UnorderedAccessView *ps_uavs[SUNXI_MAX_UAVS];       /* OMSetRenderTargetsAndUnorderedAccessViews */
+
+   /* The driver state the application bound last, which the frontend
+    * otherwise only passes through: the D3D11 video processor
+    * (D3D11Video.cpp) draws with its own and binds these again after. */
+   void *rast_current;                     /* SetRasterizerState */
+   void *dsa_current;                      /* SetDepthStencilState */
+   void *gs_current;                       /* the geometry shader state bound in the driver */
+   unsigned sample_mask;                   /* SetBlendState; ~0 until then */
+   struct pipe_viewport_state viewport0;   /* SetViewports: viewport 0 */
+   /* D3D11 video processor: its shaders and states, made on first use
+    * (D3D11Video.cpp); NULL until then. */
+   struct SunxiVideoDevice *video;
 };
 
 
@@ -220,6 +251,11 @@ CastDevice(D3D10DDI_HDEVICE hDevice)
 bool SunxiDeviceLost(Device *pDevice);          /* true once the gallium context is lost */
 void SunxiReportDeviceLost(Device *pDevice);    /* DDI thread: pfnSetErrorCb(DEVICEREMOVED), once */
 void SunxiNoteScreenLost(void);                 /* Adapter.cpp: next OpenAdapter gets a new screen */
+
+/* Device.cpp, DDI thread, after a flush: one tracking packet per node for the
+ * GPU jobs submitted since the last one (Task Manager engine time). */
+void SunxiTrackGpuWork(Device *pDevice);
+void SunxiTrackDestroy(Device *pDevice);        /* DestroyDevice: the contexts made for tracking */
 
 
 static inline struct pipe_context *
@@ -269,6 +305,8 @@ SunxiSetError(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *func, int line)
 }
 
 
+struct sunxi_bc;   /* sunxi_bc_emul.h */
+
 struct Resource
 {
    DXGI_FORMAT Format;
@@ -276,6 +314,16 @@ struct Resource
    UINT NumSubResources;
    bool buffer;
    struct pipe_resource *resource;
+   /* DXGI_FORMAT_NV12: resource is one linear R8 texture of the luma rows
+    * then the CbCr rows (nv12_height * 3 / 2 rows); plane[0] (R8, luma) and
+    * plane[1] (R8G8, chroma) are views of its BO, made on first use
+    * (SunxiNv12Plane). DXGI_FORMAT_P010 is the same layout with 16-bit
+    * samples: an R16 texture, planes R16 / R16G16 (nv12_bpc 2). */
+   bool nv12;
+   UINT nv12_bpc;                   /* bytes a component: 1 NV12, 2 P010 */
+   UINT nv12_height;
+   UINT nv12_slices;                /* array slices, stacked: slice k at k * pitch * nv12_height * 3 / 2 */
+   struct pipe_resource **plane;    /* [nv12_slices * 2]: slice k plane p at [k * 2 + p] */
    struct pipe_transfer **transfers;
    struct pipe_stream_output_target *so_target;
 
@@ -309,6 +357,27 @@ struct Resource
    /* Buffer of a swap chain that rotates by exchanging images: never drawn
     * into while it is the one on screen. Stays with the Resource. */
    bool scanout_swap;
+   /* Zero-copy surface (docs/bringup/zero-copy-surfaces.md): this process
+    * offers the image's pages under share_token (exported), or maps the
+    * pages another process offered (imported). Neither goes through the
+    * share store. Only shared resources that are not swap-chain buffers or
+    * primaries (those rotate their WDDM identities). */
+   bool zc_exported;
+   bool zc_imported;
+   /* An exported surface was published to the store at least once: a
+    * reader that never imported it has something to show. */
+   bool zc_published;
+   /* GPU-written presents (SUNXI_WDDM_SHARE_ESC_GPUDST): the OS surface this
+    * blt-model back buffer is presented to, imported; each present draws the
+    * frame into it on the GPU. gpu_dst_id names it to the kernel driver;
+    * gpu_dst_fail counts refusals (no more asking after a few). */
+   struct pipe_resource *gpu_dst;
+   uint32_t gpu_dst_id;
+   uint32_t gpu_dst_fail;
+   uint32_t gpu_dst_x, gpu_dst_y;   /* where the back buffer goes in it (a window: the client area) */
+   /* A GDI surface opened by its pages (a window's redirection surface): presents
+    * to it are done by the kernel driver, at the right place in it. */
+   bool gdi_surface;
    /* Pipe content changed since the last SyncToAlloc (draw, clear, CPU map). */
    bool wddm_dirty;
    /* Swap chain buffer (BIND_PRESENT): published at Present only, never mid-frame. */
@@ -319,6 +388,11 @@ struct Resource
    unsigned char sunxi_big_uploads;
    /* D3D11 structured buffers: the structure size (StructureByteStride). */
    UINT byte_stride;
+   /* A block-compressed texture the GPU cannot sample (BC1-BC7 on the
+    * PowerVR GPU): resource holds the decoded texels, bc the compressed
+    * bytes the application writes and maps (Resource.cpp SunxiBc*,
+    * sunxi_bc_emul.h). NULL for every other resource. */
+   struct sunxi_bc *bc;
 };
 
 
@@ -576,6 +650,7 @@ struct UnorderedAccessView
    Resource *owner_resource;
    struct pipe_image_view image;     /* image.resource NULL: no typed view */
    struct pipe_shader_buffer buffer; /* buffer.buffer NULL: not a buffer view */
+   struct pipe_resource *counter;    /* hidden 32-bit atomic counter for APPEND/COUNTER UAVs */
 };
 
 

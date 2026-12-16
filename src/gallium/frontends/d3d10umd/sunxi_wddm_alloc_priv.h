@@ -28,6 +28,14 @@ typedef UINT64 sunxi_u64_t;
  * together with SUNXI_WDDM_ALLOC_SHARED.
  */
 #define SUNXI_WDDM_ALLOC_SCANOUT_KEY (1u << 5)
+/*
+ * A GDI surface (D3DKMDT_STANDARDALLOCATION_GDISURFACE, GDI hardware
+ * acceleration): drawn by the kernel driver (DxgkDdiRenderKm) and, for the
+ * TEXTURE type, the window's redirection surface DWM samples. share_token is
+ * the kernel's (bit 63); bind_flags = its D3DKMDT_GDISURFACETYPE. Opened with
+ * SUNXI_WDDM_SHARE_ESC_GDIPAGES for a zero-copy import of its pages.
+ */
+#define SUNXI_WDDM_ALLOC_GDI         (1u << 6)
 
 typedef struct SUNXI_WDDM_ALLOC_PRIV {
     sunxi_u32_t magic;
@@ -74,10 +82,56 @@ typedef struct SUNXI_WDDM_ALLOC_PRIV {
  * as well.
  */
 #define SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE (1u << 0)
+/* Zero-copy (docs/bringup/zero-copy-surfaces.md, P3): the last present blt
+ * from this surface went BO to BO on the G2D. Its producer may stop
+ * publishing it to the store while this stays set. */
+#define SUNXI_WDDM_SHARE_REPLY_ZC_BLT (1u << 1)
+/* Someone read this token from the store in the last second (a process that
+ * did not import it, or a present blt that fell back to the store): its
+ * producer must keep publishing even though it exported the surface. */
+#define SUNXI_WDDM_SHARE_REPLY_STORE_READERS (1u << 2)
+/* QUERY (1.0.0.208): the surface this token was last presented to (a DXGKRNL
+ * staging surface) can be written by the GPU, under a target other than the
+ * one the caller named (QUERY pitch 2, height): ask SUNXI_WDDM_SHARE_ESC_GPUDST. */
+#define SUNXI_WDDM_SHARE_REPLY_GPU_DST (1u << 3)
+/* QUERY (1.0.0.247): the token was queried for at least a second and no present
+ * blt read it in the last one (flip-model presents: DWM composes from the
+ * imported BO). A producer of a non-primary surface may skip the store. */
+#define SUNXI_WDDM_SHARE_REPLY_NO_BLT (1u << 4)
 #define SUNXI_WDDM_SHARE_ESC_MAGIC   0x53584750u /* == SUNXI_GPU_UAPI_MAGIC 'SXGP' */
 #define SUNXI_WDDM_SHARE_ESC_VERSION 1u
 #define SUNXI_WDDM_SHARE_ESC_WRITE   22u
 #define SUNXI_WDDM_SHARE_ESC_READ    23u
+/* Only the reply bits for share_token; no size fields, nothing copied.
+ * With pitch = 1 (1.0.0.203): the present of this surface that follows is
+ * pipelined: user_ptr is the GPU submit sequence its frame ends with (0 =
+ * done already); the kernel driver's G2D job waits for it, not the caller. */
+#define SUNXI_WDDM_SHARE_ESC_QUERY   37u /* 24 is SunxiGpuEscDebugStall */
+/* Returns once no pipelined present copy of share_token is pending (or
+ * after about a quarter second): before the surface is rendered again. */
+#define SUNXI_WDDM_SHARE_ESC_WAITCOPY 38u
+/*
+ * GPU-written presents (1.0.0.208). The surface share_token was last
+ * presented to, offered for SunxiGpuEscBoImport: out user_ptr = its import
+ * token, pitch, height, row_bytes (= width * 4), payload_bytes = its
+ * D3DDDIFORMAT, generation = its target id. The caller imports it, draws
+ * each frame into it on the GPU (RGBA to BGRA), and presents with QUERY
+ * pitch = 2, user_ptr = the GPU sequence that frame ends with, height = the
+ * target id: the kernel driver then only waits for the GPU and completes the
+ * present, no copy. A target that has moved or gone points at a dummy page
+ * (its writes are lost) and QUERY answers SUNXI_WDDM_SHARE_REPLY_GPU_DST.
+ */
+#define SUNXI_WDDM_SHARE_ESC_GPUDST  39u
+/*
+ * GDI hardware acceleration (1.0.0.221). The pages of the GDI surface named
+ * share_token (SUNXI_WDDM_ALLOC_GDI, its own kernel token), offered for
+ * SunxiGpuEscBoImport like a GPU-written target: out user_ptr = the import
+ * token, pitch, height, row_bytes, payload_bytes = D3DDDIFORMAT, generation =
+ * the target id. A process that opened the surface (DWM) samples it with no
+ * copy. Pages that move afterwards are replaced by a dummy page (black until
+ * the surface is opened again).
+ */
+#define SUNXI_WDDM_SHARE_ESC_GDIPAGES 40u
 
 typedef struct SUNXI_WDDM_SHARE_ESC {
     sunxi_u32_t magic;

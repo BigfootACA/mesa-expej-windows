@@ -723,9 +723,13 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       case MESA_SHADER_VERTEX:
          pipe->delete_vs_state(pipe, pShader->handle);
          break;
-      case MESA_SHADER_GEOMETRY:
+      case MESA_SHADER_GEOMETRY: {
+         Device *pDevice = CastDevice(hDevice);
+         if (pDevice->gs_current == pShader->handle)
+            pDevice->gs_current = NULL;
          pipe->delete_gs_state(pipe, pShader->handle);
          break;
+      }
       default:
          assert(0);
       }
@@ -994,10 +998,15 @@ ShaderTranslateDxbc(Device *pDevice,
    /* A stage the driver also takes as TGSI stays on the TGSI path, unless
     * there is none (the compute stage of the PowerVR driver takes TGSI too:
     * until 1.0.0.185 compute shaders were refused here without a word). */
-   if (!pCode || !dxbc_nir_enabled() ||
+   /* With only the feature level 11_0 switch (SunxiFl11Wanted, no
+    * dxbcspirv) the DXBC -> SPIR-V path takes just the code the TGSI path
+    * cannot (no_tgsi); a device at level 11_0 exists only with one of the
+    * two switches. */
+   if (!pCode || !(dxbc_nir_enabled() || (no_tgsi && pDevice->level11)) ||
        (!no_tgsi && (screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI))))
       return;
-   if (no_tgsi ? !pDevice->level11 || stage == MESA_SHADER_GEOMETRY
+   if (no_tgsi ? !pDevice->level11 ||
+                 (stage == MESA_SHADER_GEOMETRY && (((pCode[0] >> 16) & 0xffffu) != 2u))
                : tgsi_get_processor_type(pShader->state.tokens) != (unsigned)stage)
       return;
 
@@ -1082,7 +1091,8 @@ ShaderTranslateDxbc(Device *pDevice,
 static bool
 SunxiNeedsSm5(const Device *pDevice, const UINT *pCode)
 {
-   if (!pDevice->level11 || !pCode || !dxbc_nir_enabled() ||
+   /* level11 implies dxbcspirv or the fl11 switch (SunxiLevel11Supported). */
+   if (!pDevice->level11 || !pCode ||
        DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION(pCode[0]) < 5)
       return false;
    const UINT length = pCode[1];
@@ -1344,7 +1354,14 @@ BindStorage(Device *pDevice, mesa_shader_stage stage)
       unsigned writable = 0;
       for (unsigned k = 0; shader && k < shader->bindings.num_ssbos && k < num_buffers; k++) {
          const unsigned reg = shader->bindings.ssbo_reg[k];
-         if (shader->bindings.ssbo_srv[k]) {
+         if (shader->bindings.ssbo_counter[k]) {
+            if (uavs && reg < SUNXI_MAX_UAVS && uavs[reg] && uavs[reg]->counter) {
+               buffers[k].buffer = uavs[reg]->counter;
+               buffers[k].buffer_offset = 0;
+               buffers[k].buffer_size = 4;
+               writable |= 1u << k;
+            }
+         } else if (shader->bindings.ssbo_srv[k]) {
             const ShaderResourceView *srv = reg < PIPE_MAX_SHADER_SAMPLER_VIEWS ?
                pDevice->srv_bound[stage][reg] : NULL;
             if (srv && srv->shader_buffer && srv->owner_resource && srv->owner_resource->resource) {
@@ -1572,19 +1589,9 @@ CreateGeometryShaderSig(D3D10DDI_HDEVICE hDevice,
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   /* Feature level 11_0: shader model 5 geometry shader code the TGSI path
-    * cannot parse is refused (a geometry shader without TGSI means one
-    * without code here, see GsSetShader). */
-   if (SunxiNeedsSm5(CastDevice(hDevice), pShaderCode)) {
-      memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
-      memset(&pShader->bindings, 0, sizeof pShader->bindings);
-      pShader->dxbc_nir = NULL;
-      pShader->handle = NULL;
-      sunxi_trace_printf("SUNXI_UMD: gs shader with shader model 5 instructions refused\n");
-      SetError(hDevice, E_INVALIDARG);
-      return;
-   }
-   pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping, &pShader->tex_slots);
+   memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
+   if (!SunxiNeedsSm5(CastDevice(hDevice), pShaderCode))
+      pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping, &pShader->tex_slots);
    ShaderTranslateDxbc(CastDevice(hDevice), pShader, MESA_SHADER_GEOMETRY, pShaderCode, pSigs, NULL);
 
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state,
@@ -1618,13 +1625,15 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
 
    assert(pipe->bind_gs_state);
 
-   if (pShader && !pShader->state.tokens) {
+   const bool has_code = pShader && (pShader->state.tokens || pShader->dxbc_nir);
+   if (pShader && !has_code) {
       pDevice->bound_empty_gs = pShader;
    } else {
       pDevice->bound_empty_gs = NULL;
       pipe->bind_gs_state(pipe, state);
+      pDevice->gs_current = state;
    }
-   SetStageShader(pDevice, MESA_SHADER_GEOMETRY, pShader && pShader->state.tokens ? pShader : NULL);
+   SetStageShader(pDevice, MESA_SHADER_GEOMETRY, has_code ? pShader : NULL);
 }
 
 
@@ -1763,16 +1772,9 @@ CreateGeometryShaderWithStreamOutputCommon(
 
    memset(&pShader->state, 0, sizeof pShader->state);
    memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
-   /* Feature level 11_0: code the TGSI parser cannot take, refused. */
-   if (SunxiNeedsSm5(CastDevice(hDevice), pShaderCode)) {
-      memset(&pShader->bindings, 0, sizeof pShader->bindings);
-      pShader->dxbc_nir = NULL;
-      pShader->handle = NULL;
-      sunxi_trace_printf("SUNXI_UMD: stream output shader with shader model 5 instructions refused\n");
-      SetError(hDevice, E_INVALIDARG);
-      return;
-   }
-   if (pShaderCode) {
+   const bool is_sm5 = pShaderCode && SunxiNeedsSm5(CastDevice(hDevice), pShaderCode);
+   const bool is_gs_code = pShaderCode && (((pShaderCode[0] >> 16) & 0xffffu) == 2u /* D3D10_SB_GEOMETRY_SHADER */);
+   if (pShaderCode && !is_sm5) {
       pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
                                                     pShader->output_mapping,
                                                     &pShader->tex_slots);
@@ -1789,7 +1791,7 @@ CreateGeometryShaderWithStreamOutputCommon(
          memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
       }
    }
-   pShader->output_resolved = (pShader->state.tokens != NULL);
+   pShader->output_resolved = (pShader->state.tokens != NULL) || (is_sm5 && is_gs_code);
 
    for (unsigned i = 0; i < NumEntries; ++i) {
       CONST D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY* pOutputStreamDecl =
@@ -1846,7 +1848,7 @@ CreateGeometryShaderWithStreamOutputCommon(
       }
    }
 
-   {
+   if (!is_sm5 || is_gs_code) {
       struct pipe_stream_output_info so = pShader->state.stream_output;
       for (unsigned i = 0; i < so.num_outputs && i < PIPE_MAX_SO_OUTPUTS; ++i)
          so.output[i].register_index = d3d_register[i];
@@ -1857,7 +1859,7 @@ CreateGeometryShaderWithStreamOutputCommon(
    pShader->handle = CreateShaderState(CastDevice(hDevice), MESA_SHADER_GEOMETRY, &pShader->state,
                                        false, pShader->dxbc_nir);
    /* Without code there is no shader state to make (see GsSetShader). */
-   if (pShader->state.tokens && !pShader->handle)
+   if ((pShader->state.tokens || pShader->dxbc_nir) && !pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
 }
 
@@ -2299,6 +2301,27 @@ CreateShaderResourceView(
    pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
+   /* A BCn texture kept decoded (Resource.cpp SunxiBc*): the decoded format. */
+   if (pSRView->owner_resource && pSRView->owner_resource->bc)
+      format = SunxiBcViewFormat(pipe, pSRView->owner_resource, format);
+   /* NV12: an R8_UNORM view is the luma plane, an R8G8_UNORM view the
+    * chroma plane (the D3D11 convention for planar formats); P010: R16_UNORM
+    * and R16G16_UNORM. */
+   if (pSRView->owner_resource && pSRView->owner_resource->nv12) {
+      const bool p010 = pSRView->owner_resource->nv12_bpc == 2u;
+      const DXGI_FORMAT lumaFmt = p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+      const DXGI_FORMAT chromaFmt = p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+      const unsigned plane = pCreateSRView->Format == chromaFmt ? 1u : 0u;
+      const unsigned slice = pCreateSRView->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D ?
+                             pCreateSRView->Tex2D.FirstArraySlice : 0u;
+      struct pipe_resource *view = SunxiNv12Plane(pSRView->owner_resource, slice, plane);
+      if (!view || (pCreateSRView->Format != lumaFmt && pCreateSRView->Format != chromaFmt)) {
+         memset(pSRView, 0, sizeof *pSRView);
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      resource = view;
+   }
 
    u_sampler_view_default_template(&desc,
                                    resource,
@@ -2384,6 +2407,27 @@ CreateShaderResourceView1(
    pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
+   /* A BCn texture kept decoded (Resource.cpp SunxiBc*): the decoded format. */
+   if (pSRView->owner_resource && pSRView->owner_resource->bc)
+      format = SunxiBcViewFormat(pipe, pSRView->owner_resource, format);
+   /* NV12: an R8_UNORM view is the luma plane, an R8G8_UNORM view the
+    * chroma plane (the D3D11 convention for planar formats); P010: R16_UNORM
+    * and R16G16_UNORM. */
+   if (pSRView->owner_resource && pSRView->owner_resource->nv12) {
+      const bool p010 = pSRView->owner_resource->nv12_bpc == 2u;
+      const DXGI_FORMAT lumaFmt = p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+      const DXGI_FORMAT chromaFmt = p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+      const unsigned plane = pCreateSRView->Format == chromaFmt ? 1u : 0u;
+      const unsigned slice = pCreateSRView->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D ?
+                             pCreateSRView->Tex2D.FirstArraySlice : 0u;
+      struct pipe_resource *view = SunxiNv12Plane(pSRView->owner_resource, slice, plane);
+      if (!view || (pCreateSRView->Format != lumaFmt && pCreateSRView->Format != chromaFmt)) {
+         memset(pSRView, 0, sizeof *pSRView);
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      resource = view;
+   }
 
    u_sampler_view_default_template(&desc,
                                    resource,

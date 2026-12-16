@@ -553,7 +553,7 @@ lower_descriptors(nir_shader *nir, const struct dxbc_nir_input *in, const TexPla
                    nir_intrinsic_desc_type(intr) == nir_descriptor_type_uniform_buffer) {
                   index = binding;
                   use.num_ubos = MAX2(use.num_ubos, binding + 1);
-               } else if ((set == SET_SRV || set == SET_UAV) &&
+               } else if ((set == SET_SRV || set == SET_UAV || set == SET_UAV_COUNTER) &&
                           nir_intrinsic_desc_type(intr) == nir_descriptor_type_storage_buffer) {
                   const auto key = std::make_pair(uint32_t(set), uint32_t(binding));
                   auto it = std::find(use.ssbos.begin(), use.ssbos.end(), key);
@@ -562,16 +562,13 @@ lower_descriptors(nir_shader *nir, const struct dxbc_nir_input *in, const TexPla
                      if (use.ssbos.size() >= MIN2(in->max_ssbos, DXBC_NIR_MAX_SSBOS) ||
                          binding > 255) {
                         fail.set("raw or structured %c%u: more shader buffers than the stage has (%u)",
-                                 set == SET_UAV ? 'u' : 't', binding, in->max_ssbos);
+                                 set == SET_SRV ? 't' : 'u', binding, in->max_ssbos);
                         return false;
                      }
                      use.ssbos.push_back(key);
                   }
-                  if (set == SET_UAV)
+                  if (set == SET_UAV || set == SET_UAV_COUNTER)
                      use.uavs |= binding < 32 ? 1u << binding : 0;
-               } else if (set == SET_UAV_COUNTER) {
-                  fail.set("UAV counter (append / consume) on u%u", binding);
-                  return false;
                } else {
                   fail.set("descriptor set %u type %u", set, (unsigned)nir_intrinsic_desc_type(intr));
                   return false;
@@ -1112,6 +1109,70 @@ optimize(nir_shader *nir)
 
 static bool cs_split_group(nir_shader *nir, unsigned max_threads, struct dxbc_nir_bindings *out_split);
 
+
+/*
+ * pow2 tessellator partitioning. SPIR-V has no such spacing: dxbc-spirv
+ * declares it as integer, and the tessellator under Gallium (src/poly, the
+ * D3D11 reference tessellator without its pow2 mode) then rounds a factor
+ * up to the next integer. D3D11 rounds a pow2 factor up to the next power of
+ * two in [1, 64]. The hull shader's factors are rounded that way here, so
+ * that integer partitioning below sees only powers of two; a factor that is
+ * not greater than 0 (or NaN) culls the patch and stays as it is.
+ */
+static bool
+dxbc_tess_pow2(const uint32_t *code)
+{
+   if (!code)
+      return false;
+   const uint32_t length = code[1];
+   for (uint32_t i = 2; i < length;) {
+      const uint32_t token = code[i];
+      const uint32_t opcode = token & 0x7ffu;   /* DECODE_D3D10_SB_OPCODE_TYPE */
+      uint32_t size = (token >> 24) & 0x7fu;    /* DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH */
+      if (opcode == 53u)                        /* D3D10_SB_OPCODE_CUSTOMDATA: length in the next DWORD */
+         size = i + 1 < length ? code[i + 1] : 0;
+      if (opcode == 150u)                       /* D3D11_SB_OPCODE_DCL_TESS_PARTITIONING */
+         return ((token >> 11) & 7u) == 2u;     /* D3D11_SB_TESSELLATOR_PARTITIONING_POW2 */
+      if (!size)
+         return false;
+      i += size;
+   }
+   return false;
+}
+
+/* One factor: v > 0 ? 2^ceil(log2(ceil(clamp(v, 1, 64)))) : v, in integers. */
+static nir_def *
+round_pow2_factor(nir_builder *b, nir_def *v)
+{
+   nir_def *f = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, 1.0f)), nir_imm_float(b, 64.0f));
+   nir_def *i = nir_f2u32(b, nir_fceil(b, f));
+   /* ufind_msb(0) = -1: a factor of 1 stays 1. */
+   nir_def *shift = nir_iadd_imm(b, nir_ufind_msb(b, nir_iadd_imm(b, i, -1)), 1);
+   nir_def *p = nir_u2f32(b, nir_ishl(b, nir_imm_int(b, 1), shift));
+   return nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), v), p, v);
+}
+
+static bool
+round_pow2_tess_level(nir_builder *b, nir_intrinsic_instr *intr, void *)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+   if (!var || var->data.mode != nir_var_shader_out ||
+       (var->data.location != VARYING_SLOT_TESS_LEVEL_OUTER &&
+        var->data.location != VARYING_SLOT_TESS_LEVEL_INNER))
+      return false;
+   nir_def *value = intr->src[1].ssa;
+   if (value->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < value->num_components; c++)
+      comps[c] = round_pow2_factor(b, nir_channel(b, value, c));
+   nir_src_rewrite(&intr->src[1], nir_vec(b, comps, value->num_components));
+   return true;
+}
+
 static nir_shader *
 spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage,
                      const struct dxbc_nir_input *in, Failure &fail)
@@ -1236,6 +1297,8 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
 
    if (nir->options->lower_int64_options)
       NIR_PASS(_, nir, nir_lower_int64);
+   if (stage == MESA_SHADER_TESS_CTRL && dxbc_tess_pow2(in->code))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, round_pow2_tess_level, nir_metadata_control_flow, nullptr);
    optimize(nir);
 
    if (stage == MESA_SHADER_FRAGMENT)
@@ -1262,13 +1325,21 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    if (stage == MESA_SHADER_COMPUTE) {
       const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                                nir->info.workgroup_size[2];
-      if (nir->info.workgroup_size_variable || !threads ||
-          !cs_split_group(nir, in->max_threads_per_group, &split)) {
-         fail.set("thread group %ux%ux%u: the driver runs at most %u threads per group",
+      if (nir->info.workgroup_size_variable || !threads) {
+         fail.set("thread group %ux%ux%u: variable or empty workgroup unsupported",
                   nir->info.workgroup_size[0], nir->info.workgroup_size[1],
-                  nir->info.workgroup_size[2], in->max_threads_per_group);
+                  nir->info.workgroup_size[2]);
          ralloc_free(nir);
          return NULL;
+      }
+      if (in->max_threads_per_group && threads > in->max_threads_per_group &&
+          !cs_split_group(nir, in->max_threads_per_group, &split)) {
+         /* Barrier / groupshared shader exceeding HW workgroup limit (e.g. 1024 on 256-thread BXM):
+          * lower to max_threads_per_group logical-subgroup coarsened threads via Mesa NIR. */
+         NIR_PASS(_, nir, nir_lower_workgroup_size, in->max_threads_per_group);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         optimize(nir);
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       }
    }
 
@@ -1284,6 +1355,7 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
       for (unsigned k = 0; k < out->num_ssbos; k++) {
          out->ssbo_reg[k] = (unsigned char)use.ssbos[k].second;
          out->ssbo_srv[k] = use.ssbos[k].first == SET_SRV;
+         out->ssbo_counter[k] = use.ssbos[k].first == SET_UAV_COUNTER;
       }
       out->cs_split_dim = split.cs_split_dim;
       out->cs_split_factor = split.cs_split_factor;
@@ -1300,7 +1372,7 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
 
 /*
  * Thread groups larger than the driver runs (compute_caps.max_threads_per_block,
- * 128 on this GPU; feature level 11_0 asks for 1024). A shader without
+ * 256 on the BXM-4-64; feature level 11_0 asks for 1024). A shader without
  * groupshared memory and without group barriers cannot tell one group of
  * S threads from f groups of S/f run one after another, so the group is
  * cut along one dimension and the IDs it reads are those of the original

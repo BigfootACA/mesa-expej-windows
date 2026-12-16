@@ -85,6 +85,12 @@ void APIENTRY CreateBlendState1(D3D10DDI_HDEVICE hDevice,
                       D3D10DDI_HBLENDSTATE hBlendState,
                       D3D10DDI_HRTBLENDSTATE hRTBlendState);
 
+#ifdef D3D11_1_DDI_INTERFACE_VERSION
+void CreateBlendStateWithLogicOp(D3D10DDI_HDEVICE hDevice,
+                                 const D3D11_1_DDI_BLEND_DESC *pBlendDesc,
+                                 D3D10DDI_HBLENDSTATE hBlendState);
+#endif
+
 void APIENTRY DestroyBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hBlendState);
 
 void APIENTRY SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,

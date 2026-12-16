@@ -194,7 +194,10 @@ SunxiClearView(Device *pDevice, struct pipe_surface *surface, unsigned buffers,
    }
 
    pipe->set_framebuffer_state(pipe, &fb);
-   pipe->clear(pipe, buffers, ~0u, 0xff, NULL, color, depth, stencil);
+   /* A depth/stencil clear passes no color, but a threaded context (PVR_THREADED)
+    * copies *color whatever the buffers: give it zeros, never NULL. */
+   static const union pipe_color_union no_color = {};
+   pipe->clear(pipe, buffers, ~0u, 0xff, NULL, color ? color : &no_color, depth, stencil);
    pipe->set_framebuffer_state(pipe, &pDevice->fb);
 }
 
@@ -858,6 +861,83 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 
+#if SUPPORT_D3D11
+static unsigned
+translateLogicOp(D3D11_1_DDI_LOGIC_OP op)
+{
+   switch (op) {
+   case D3D11_1_DDI_LOGIC_OP_CLEAR:         return PIPE_LOGICOP_CLEAR;
+   case D3D11_1_DDI_LOGIC_OP_SET:           return PIPE_LOGICOP_SET;
+   case D3D11_1_DDI_LOGIC_OP_COPY:          return PIPE_LOGICOP_COPY;
+   case D3D11_1_DDI_LOGIC_OP_COPY_INVERTED: return PIPE_LOGICOP_COPY_INVERTED;
+   case D3D11_1_DDI_LOGIC_OP_NOOP:          return PIPE_LOGICOP_NOOP;
+   case D3D11_1_DDI_LOGIC_OP_INVERT:        return PIPE_LOGICOP_INVERT;
+   case D3D11_1_DDI_LOGIC_OP_AND:           return PIPE_LOGICOP_AND;
+   case D3D11_1_DDI_LOGIC_OP_NAND:          return PIPE_LOGICOP_NAND;
+   case D3D11_1_DDI_LOGIC_OP_OR:            return PIPE_LOGICOP_OR;
+   case D3D11_1_DDI_LOGIC_OP_NOR:           return PIPE_LOGICOP_NOR;
+   case D3D11_1_DDI_LOGIC_OP_XOR:           return PIPE_LOGICOP_XOR;
+   case D3D11_1_DDI_LOGIC_OP_EQUIV:         return PIPE_LOGICOP_EQUIV;
+   case D3D11_1_DDI_LOGIC_OP_AND_REVERSE:   return PIPE_LOGICOP_AND_REVERSE;
+   case D3D11_1_DDI_LOGIC_OP_AND_INVERTED:  return PIPE_LOGICOP_AND_INVERTED;
+   case D3D11_1_DDI_LOGIC_OP_OR_REVERSE:    return PIPE_LOGICOP_OR_REVERSE;
+   case D3D11_1_DDI_LOGIC_OP_OR_INVERTED:   return PIPE_LOGICOP_OR_INVERTED;
+   default:                                 return PIPE_LOGICOP_COPY;
+   }
+}
+
+void
+CreateBlendStateWithLogicOp(D3D10DDI_HDEVICE hDevice,
+                            const D3D11_1_DDI_BLEND_DESC *pBlendDesc,
+                            D3D10DDI_HBLENDSTATE hBlendState)
+{
+   LOG_ENTRYPOINT();
+
+   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   BlendState *pBlendState = CastBlendState(hBlendState);
+
+   struct pipe_blend_state state;
+   memset(&state, 0, sizeof state);
+
+   state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
+   state.independent_blend_enable = pBlendDesc->IndependentBlendEnable;
+   if (pBlendDesc->RenderTarget[0].LogicOpEnable) {
+      state.logicop_enable = 1;
+      state.logicop_func = translateLogicOp(pBlendDesc->RenderTarget[0].LogicOp);
+   }
+
+   for (unsigned i = 0; i < MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT); ++i) {
+      const D3D11_1_DDI_RENDER_TARGET_BLEND_DESC &rt = pBlendDesc->RenderTarget[i];
+      state.rt[i].blend_enable = rt.BlendEnable;
+      state.rt[i].colormask = rt.RenderTargetWriteMask;
+
+      state.rt[i].rgb_func = translateBlendOp(rt.BlendOp);
+      if (rt.BlendOp == D3D10_DDI_BLEND_OP_MIN ||
+          rt.BlendOp == D3D10_DDI_BLEND_OP_MAX) {
+         state.rt[i].rgb_src_factor = PIPE_BLENDFACTOR_ONE;
+         state.rt[i].rgb_dst_factor = PIPE_BLENDFACTOR_ONE;
+      } else {
+         state.rt[i].rgb_src_factor = translateBlend(pDevice, rt.SrcBlend);
+         state.rt[i].rgb_dst_factor = translateBlend(pDevice, rt.DestBlend);
+      }
+
+      state.rt[i].alpha_func = translateBlendOp(rt.BlendOpAlpha);
+      if (rt.BlendOpAlpha == D3D10_DDI_BLEND_OP_MIN ||
+          rt.BlendOpAlpha == D3D10_DDI_BLEND_OP_MAX) {
+         state.rt[i].alpha_src_factor = PIPE_BLENDFACTOR_ONE;
+         state.rt[i].alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
+      } else {
+         state.rt[i].alpha_src_factor = translateBlend(pDevice, rt.SrcBlendAlpha);
+         state.rt[i].alpha_dst_factor = translateBlend(pDevice, rt.DestBlendAlpha);
+      }
+   }
+
+   pBlendState->sunxi_desc = state;
+   pBlendState->handle = pipe->create_blend_state(pipe, &state);
+}
+#endif
+
 
 /*
  * ----------------------------------------------------------------------
@@ -923,6 +1003,7 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    pipe->set_blend_color(pipe, &color);
 
    pipe->set_sample_mask(pipe, SampleMask);
+   pDevice->sample_mask = SampleMask;
 
    if (pDevice->sunxi_blend) {
       const struct pipe_blend_state *b = &pDevice->sunxi_blend->sunxi_desc;
@@ -1202,6 +1283,8 @@ DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,                         // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    DepthStencilState *pDepthStencilState = CastDepthStencilState(hDepthStencilState);
 
+   if (CastDevice(hDevice)->dsa_current == pDepthStencilState->handle)
+      CastDevice(hDevice)->dsa_current = NULL;
    pipe->delete_depth_stencil_alpha_state(pipe, pDepthStencilState->handle);
 }
 
@@ -1232,5 +1315,6 @@ SetDepthStencilState(D3D10DDI_HDEVICE hDevice,           // IN
 
    pipe->bind_depth_stencil_alpha_state(pipe, state);
    pipe->set_stencil_ref(pipe, psr);
+   CastDevice(hDevice)->dsa_current = state;
    SunxiDrawLog("SetDSA %p ref=%u\n", state, StencilRef);
 }

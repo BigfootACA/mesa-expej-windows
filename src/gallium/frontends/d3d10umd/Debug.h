@@ -125,11 +125,10 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
 #endif
 
 
-#if 0 && !defined(NDEBUG)
-#define LOG_ENTRYPOINT() DebugPrintf("%s\n", __func__)
-#else
-#define LOG_ENTRYPOINT() (void)0
-#endif
+/* C:\ProgramData\sunxi\ddilog (checked once per process): the first 600
+ * DDI entry points each process calls go to the trace. */
+void SunxiLogEntry(const char *func);
+#define LOG_ENTRYPOINT() SunxiLogEntry(__func__)
 
 #if !defined(NDEBUG)
 #define LOG_UNSUPPORTED_ENTRYPOINT() DebugPrintf("%s XXX\n", __func__)

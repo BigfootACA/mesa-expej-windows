@@ -536,6 +536,7 @@ ResolveState(Device *pDevice)
          gs->output_resolved = true;
       }
       pipe->bind_gs_state(pipe, gs->handle);
+      pDevice->gs_current = gs->handle;
    }
    update_velems(pDevice);
 

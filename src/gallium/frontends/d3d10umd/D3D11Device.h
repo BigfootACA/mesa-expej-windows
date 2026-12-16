@@ -15,11 +15,14 @@
 
 /* Adapter.cpp: C:\ProgramData\sunxi\d3d10ddi exists (the D3D11 DDI is off). */
 bool SunxiD3D10DdiOnly(void);
+/* Adapter.cpp: C:\ProgramData\sunxi\fl11 exists or SUNXI_FL11=1 (report
+ * feature level 11_0; implies the D3D11 DDI). */
+bool SunxiFl11Wanted(void);
 
 /* D3D11Device.cpp */
 bool SunxiIsD3D11Interface(UINT Interface);
-/* Feature level 11_0 offered: both opt-ins (the D3D11 DDI and
- * SUNXI_DXBC=spirv) and a screen with the stages it needs. */
+/* Feature level 11_0 offered: the D3D11 DDI, either the fl11 switch or
+ * SUNXI_DXBC=spirv, and a screen with the stages it needs. */
 bool SunxiLevel11Supported(struct pipe_screen *screen);
 void D3D11FillDeviceFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData);
 void D3D11FillDxgiFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData);
@@ -64,6 +67,10 @@ void ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
                                 D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
                                 const FLOAT Color[4],
                                 const D3D10_DDI_RECT *pRects, UINT NumRects);
+
+/* D3D11Video.cpp: the D3D11.1 video DDI (decoder, video processor). */
+void D3D11FillVideoFuncs(D3D11_1DDI_VIDEODEVICEFUNCS *p);
+void SunxiVideoDestroyDevice(struct Device *pDevice);
 
 /* DxgiFns.cpp: DXGI 1.2 */
 HRESULT APIENTRY _Blt1(DXGI_DDI_ARG_BLT1 *Blt1);

@@ -165,8 +165,14 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    sunxi_trace_printf("SHPRESENT pid=%lu serial=%u\n", GetCurrentProcessId(), device->present_serial);
    /* Other shared surfaces this device wrote this frame (e.g. DWM's own
     * glyph atlas, which it never presents): publish them now too. */
+   /* Where the publish stage goes (us, every 512th present to ETW). */
+   static LONG64 s_pt[3];
+   static LONG s_pn;
+   const LONG64 pt0 = SunxiFrameTicks();
    if (device->has_wddm_context)
       SunxiWddmPublishDirtyShared(device, pSrcResource);
+   const LONG64 pt1 = SunxiFrameTicks();
+   LONG64 pt2 = pt1, pt3 = pt1;
 
    if (device->has_wddm_context && device->pDXGIBaseCallbacks &&
        device->pDXGIBaseCallbacks->pfnPresentCb && pSrcResource && pSrcResource->hAllocation) {
@@ -176,8 +182,35 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       if (pSrcResource->scanout_key && !pDstResource)
          SunxiScanoutPresent(device, pSrcResource);
       SunxiWddmSyncResourceToAlloc(device, pSrcResource);
+      pt2 = SunxiFrameTicks();
       SunxiDebugDumpPresent(device, pSrcResource);
-      if (pDstResource && pDstResource->resource && pSrcResource->resource) {
+      pt3 = SunxiFrameTicks();
+      {
+         LARGE_INTEGER fq;
+         QueryPerformanceFrequency(&fq);
+         s_pt[0] += pt1 - pt0;
+         s_pt[1] += pt2 - pt1;
+         s_pt[2] += pt3 - pt2;
+         if (++s_pn == 512 && fq.QuadPart) {
+            sunxi_trace_printf("PUBTIME pid=%lu us/present: dirty-shared %lld, sync-to-alloc %lld, dump %lld\n",
+                               GetCurrentProcessId(), s_pt[0] * 1000000 / fq.QuadPart / 512,
+                               s_pt[1] * 1000000 / fq.QuadPart / 512, s_pt[2] * 1000000 / fq.QuadPart / 512);
+            s_pt[0] = s_pt[1] = s_pt[2] = 0;
+            s_pn = 0;
+         }
+      }
+      /* A window's redirection surface (GDI hardware acceleration): the kernel
+       * driver's present blt puts the frame at the client area's place in it
+       * (GPU-written or G2D). A copy here would land at (0,0) and wait for the GPU. */
+      if (pDstResource && pDstResource->resource && pSrcResource->resource && !pDstResource->gdi_surface) {
+         static volatile LONG s_dstLog;
+         if (InterlockedIncrement(&s_dstLog) <= 6)
+            DebugPrintf("SUNXI_UMD[pid=%lu]: Present with a destination resource: src %ux%u -> dst %ux%u "
+                        "(opened %d zc_imported %d token 0x%llx alloc 0x%llx)\n",
+                        GetCurrentProcessId(), pSrcResource->resource->width0, pSrcResource->resource->height0,
+                        pDstResource->resource->width0, pDstResource->resource->height0,
+                        pDstResource->wddm_opened ? 1 : 0, pDstResource->zc_imported ? 1 : 0,
+                        (unsigned long long)pDstResource->share_token, (unsigned long long)pDstResource->hAllocation);
          struct pipe_box box;
          box.x = 0;
          box.y = 0;
@@ -202,6 +235,8 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       presentCb.hDstAllocation = pDstResource ? pDstResource->hAllocation : 0;
       presentCb.pDXGIContext = pPresentData->pDXGIContext;
       presentCb.hContext = device->hContext;
+      /* Engine time for the frame's jobs, ahead of the present on node 0. */
+      SunxiTrackGpuWork(device);
       SunxiFrameTimeAdd(SUNXI_FT_PRESENT_PUBLISH, SunxiFrameTicks() - frameAt);
       frameAt = SunxiFrameTicks();
       HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &presentCb);
@@ -776,6 +811,11 @@ _ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pData)
          if (device->has_wddm_context && pRes && pRes->hAllocation && pRes->wddm_dirty) {
             SunxiWddmSyncResourceToAlloc(device, pRes);
          }
+         /* A zero-copy surface's allocation pages are not kept current (its
+          * readers map the BO); GDI, which this resolve is for, reads them. */
+         if (device->has_wddm_context && pRes && pRes->hAllocation && pRes->zc_exported &&
+             !pRes->wddm_opened)
+            SunxiWddmSyncResourceForGdi(device, pRes);
       }
    }
    return S_OK;

@@ -264,16 +264,32 @@ SupportedDDIInterfaceVersions[] = {
 
 #if SUPPORT_D3D11
 /*
- * Which DDI the adapter offers, looked at once per process. For now the
- * D3D11 DDI has to be asked for, so that it can be tried in one process
- * while the desktop stays on the D3D10.x DDI it has always used (the
- * D3D11 runtime drives that one too):
+ * Which DDI the adapter offers, looked at once per process. The D3D11 DDI
+ * is offered by default; the switches below are kept for tests:
  *   environment SUNXI_D3D_DDI=11             this process gets the D3D11 DDI
  *   C:\ProgramData\sunxi\d3d11ddi present    every process started from then on
  *   C:\ProgramData\sunxi\d3d10ddi present    D3D10.x only, whatever else is set
- * TODO: offer it by default once it has run on the machine; d3d10ddi then
- * remains as the way to back it out without reinstalling.
+ *   C:\ProgramData\sunxi\fl11 present        feature level 11_0 (SunxiFl11Wanted), which
+ *   or SUNXI_FL11=1                          needs this DDI: offered as well
+ * d3d10ddi is the way to back it out without reinstalling.
  */
+bool
+SunxiFl11Wanted(void)
+{
+   static volatile LONG s_wanted = -1;
+   LONG wanted = InterlockedCompareExchange(&s_wanted, -1, -1);
+   if (wanted < 0) {
+      char env[4];
+      const DWORD len = GetEnvironmentVariableA("SUNXI_FL11", env, sizeof(env));
+      if (len == 1)
+         wanted = env[0] == '1';
+      else
+         wanted = GetFileAttributesA("C:\\ProgramData\\sunxi\\fl11") != INVALID_FILE_ATTRIBUTES;
+      InterlockedCompareExchange(&s_wanted, wanted, -1);
+   }
+   return wanted != 0;
+}
+
 bool
 SunxiD3D10DdiOnly(void)
 {
@@ -282,9 +298,12 @@ SunxiD3D10DdiOnly(void)
    if (only < 0) {
       char env[8];
       const DWORD len = GetEnvironmentVariableA("SUNXI_D3D_DDI", env, sizeof(env));
-      const char *why = "not asked for, offering D3D10.x only";
-      only = 1;
+      /* Offered by default since 1.0.0.306 (desktop, DWM and the shell ran
+       * on it on the A7Z; DXVA needs it for every app). */
+      const char *why = "offered (default)";
+      only = 0;
       if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d10ddi") != INVALID_FILE_ATTRIBUTES) {
+         only = 1;
          why = "disabled by d3d10ddi, offering D3D10.x only";
       } else if (len == 2 && env[0] == '1' && env[1] == '1') {
          only = 0;
@@ -292,6 +311,9 @@ SunxiD3D10DdiOnly(void)
       } else if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d11ddi") != INVALID_FILE_ATTRIBUTES) {
          only = 0;
          why = "offered (d3d11ddi)";
+      } else if (SunxiFl11Wanted()) {
+         only = 0;
+         why = "offered (feature level 11_0 switch fl11 / SUNXI_FL11)";
       }
       if (InterlockedCompareExchange(&s_only, only, -1) == -1)
          DebugPrintf("SUNXI_UMD[pid=%lu]: D3D11 DDI %s\n", GetCurrentProcessId(), why);
@@ -402,25 +424,32 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
       }
       break;
    case D3D11DDICAPS_3DPIPELINESUPPORT:
-      /* Feature levels 10_0 and 10_1 (8192 textures, 256 layers, no
-       * BC6H/BC7, 128 threads per group are below 11_0). 11_0 only with
-       * the DXBC -> SPIR-V path asked for as well (SunxiLevel11Supported):
-       * hull, domain and compute shaders and UAVs exist only there, and the
-       * limits above stay (larger thread groups are refused at shader
-       * creation). The mask has to be contiguous from 10_0 up. */
+      /* Feature levels 10_0 and 10_1 (8192 textures, 256 layers, 4x MSAA,
+       * 256 threads per group are below 11_0; BC6H/BC7 are decoded on the
+       * CPU, Resource.cpp SunxiBc*). 11_0 only when asked for
+       * (SunxiLevel11Supported: the fl11 switch, or d3d11ddi + dxbcspirv):
+       * hull, domain and compute shaders and UAVs exist only on the DXBC ->
+       * SPIR-V path, and the limits above stay (larger thread groups with
+       * barriers are refused at shader creation). docs/d3d11-fl11.md lists
+       * the deviations. The mask has to be contiguous from 10_0 up. */
       if (pData->DataSize >= sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) {
          D3D11DDI_3DPIPELINESUPPORT_CAPS *caps = (D3D11DDI_3DPIPELINESUPPORT_CAPS *)pData->pData;
          caps->Caps = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
                       D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
          Adapter *pAdapter = CastAdapter(hAdapter);
-         if (pAdapter && SunxiLevel11Supported(pAdapter->screen))
-            caps->Caps |= D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
+         if (pAdapter && SunxiLevel11Supported(pAdapter->screen)) {
+            caps->Caps |= D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
+                          D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+         }
       }
       break;
    case D3D11_1DDICAPS_D3D11_OPTIONS:
-      /* OutputMergerLogicOp FALSE: logic ops are not implemented (it is
-       * required of feature level 11_1 devices only); no debug binaries.
-       * Both FALSE (zeroed). */
+      if (pData->DataSize >= sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) {
+         D3D11_1DDI_D3D11_OPTIONS_DATA *opts = (D3D11_1DDI_D3D11_OPTIONS_DATA *)pData->pData;
+         /* PowerVR Gallium implements all 16 bitwise logic ops via nir_lower_blend. */
+         opts->OutputMergerLogicOp = TRUE;
+         opts->AssignDebugBinarySupport = FALSE;
+      }
       break;
    case D3D11_1DDICAPS_ARCHITECTURE_INFO:
       /* TileBasedDeferredRenderer FALSE, although the PowerVR GPU is one:

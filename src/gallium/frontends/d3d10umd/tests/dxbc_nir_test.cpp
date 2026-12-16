@@ -335,6 +335,57 @@ make_vs()
 }
 
 /*
+ * An operand with a minimum precision, as the D3D11.1 runtime passes
+ * min16float / min10float code on the D3D11.1 DDI: bit 31 of the operand
+ * token, then an extended operand token (modifier type, source modifier,
+ * D3D11_SB_OPERAND_MIN_PRECISION_*) before the index.
+ */
+static Op
+minp(Op o, D3D10_SB_OPERAND_MODIFIER modifier = D3D10_SB_OPERAND_MODIFIER_NONE,
+     uint32_t precision = D3D11_SB_OPERAND_MIN_PRECISION_FLOAT_2_8)
+{
+   o.token |= ENCODE_D3D10_SB_OPERAND_EXTENDED(1);
+   o.idx.insert(o.idx.begin(), ENCODE_D3D10_SB_EXTENDED_OPERAND_TYPE(D3D10_SB_EXTENDED_OPERAND_MODIFIER) |
+                               ENCODE_D3D10_SB_EXTENDED_OPERAND_MODIFIER(modifier) |
+                               ENCODE_D3D11_SB_OPERAND_MIN_PRECISION(precision));
+   return o;
+}
+
+/*
+ * vs_4_0 with minimum precision operands (explorer's vertex shader on the
+ * D3D11 DDI read "o32769" = 0x8001, the extended token, as its output index):
+ * dcl_input v0.xyzw / v1.xyzw {min2_8}
+ * dcl_output_siv o0.xyzw, position
+ * dcl_output o1.xyzw {min2_8}
+ * mov o0, v0
+ * mul o1.xyzw {min2_8}, -v1.xyzw {min2_8}, v1.yxwz {min16f}
+ * ret
+ */
+static TestShader
+make_vs_minp()
+{
+   Asm a(D3D10_SB_VERTEX_SHADER);
+   const D3D10_SB_OPERAND_TYPE V = D3D10_SB_OPERAND_TYPE_INPUT, O = D3D10_SB_OPERAND_TYPE_OUTPUT;
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {dst(V, 0)});
+   a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {minp(dst(V, 1))});
+   a.op(D3D10_SB_OPCODE_DCL_OUTPUT_SIV, 0, {dst(O, 0)}, {ENCODE_D3D10_SB_NAME(D3D10_SB_NAME_POSITION)});
+   a.op(D3D10_SB_OPCODE_DCL_OUTPUT, 0, {minp(dst(O, 1))});
+   a.ins(D3D10_SB_OPCODE_MOV, {dst(O, 0), src(V, {0})});
+   a.ins(D3D10_SB_OPCODE_MUL, {minp(dst(O, 1)), minp(src(V, {1}), D3D10_SB_OPERAND_MODIFIER_NEG),
+                               minp(src(V, {1}, "yxwz"), D3D10_SB_OPERAND_MODIFIER_NONE,
+                                    D3D11_SB_OPERAND_MIN_PRECISION_FLOAT_16)});
+   a.op(D3D10_SB_OPCODE_RET, 0, {});
+
+   TestShader t = {};
+   t.name = "vs_4_0 min precision";
+   t.stage = MESA_SHADER_VERTEX;
+   t.code = a.finish();
+   t.inputs = {{0, 0, 0xf}, {0, 1, 0xf}};
+   t.outputs = {{D3D10_SB_NAME_POSITION, 0, 0xf}, {0, 1, 0xf}};
+   return t;
+}
+
+/*
  * ps_4_0
  * dcl_constantbuffer cb1[2], immediateIndexed
  * dcl_sampler s0, mode_default / s1, mode_default
@@ -1437,6 +1488,116 @@ run_tess(bool quad, bool print)
    return c.ok;
 }
 
+/*
+ * hs_5_0, quad domain, dcl_tessellator_partitioning pow2, the six factors
+ * immediates:  edges 3.0 5.0 0.0 64.5   inside 17.25 0.5
+ * D3D11 rounds pow2 factors up to the next power of two in [1, 64]; a
+ * factor <= 0 culls the patch and is left alone:
+ *              edges 4    8   0   64     inside 32    1
+ * The rounding (DxbcNir.cpp round_pow2_tess_level) folds to constants.
+ */
+static bool
+run_hs_pow2(bool print)
+{
+   const D3D10_SB_OPERAND_TYPE V = D3D10_SB_OPERAND_TYPE_INPUT, O = D3D10_SB_OPERAND_TYPE_OUTPUT,
+                               R = D3D10_SB_OPERAND_TYPE_TEMP;
+   const uint32_t n = 4;
+   static const float factors[6] = {3.0f, 5.0f, 0.0f, 64.5f, 17.25f, 0.5f};
+   static const float rounded[6] = {4.0f, 8.0f, 0.0f, 64.0f, 32.0f, 1.0f};
+   std::vector<dxbc_nir_signature_entry> patch;
+   for (uint32_t i = 0; i < 4; i++)
+      patch.push_back({D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR + i, i, 0x1});
+   patch.push_back({D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR, 4, 0x1});
+   patch.push_back({D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR, 5, 0x1});
+
+   TestShader t = {};
+   {
+      Asm a(D3D11_SB_HULL_SHADER, 5);
+      a.op(D3D11_SB_OPCODE_HS_DECLS, 0, {});
+      a.op(D3D11_SB_OPCODE_DCL_INPUT_CONTROL_POINT_COUNT, ENCODE_D3D11_SB_INPUT_CONTROL_POINT_COUNT(n), {});
+      a.op(D3D11_SB_OPCODE_DCL_OUTPUT_CONTROL_POINT_COUNT, ENCODE_D3D11_SB_OUTPUT_CONTROL_POINT_COUNT(n), {});
+      a.op(D3D11_SB_OPCODE_DCL_TESS_DOMAIN, ENCODE_D3D11_SB_TESS_DOMAIN(D3D11_SB_TESSELLATOR_DOMAIN_QUAD), {});
+      a.op(D3D11_SB_OPCODE_DCL_TESS_PARTITIONING,
+           ENCODE_D3D11_SB_TESS_PARTITIONING(D3D11_SB_TESSELLATOR_PARTITIONING_POW2), {});
+      a.op(D3D11_SB_OPCODE_DCL_TESS_OUTPUT_PRIMITIVE,
+           ENCODE_D3D11_SB_TESS_OUTPUT_PRIMITIVE(D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW), {});
+
+      a.op(D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE, 0, {});
+      a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {scalar0(D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID)});
+      a.op(D3D10_SB_OPCODE_DCL_INPUT, 0, {dst_cp(V, n, 0)});
+      a.op(D3D10_SB_OPCODE_DCL_OUTPUT, 0, {dst(O, 0)});
+      a.op(D3D10_SB_OPCODE_DCL_TEMPS, 0, {}, {1});
+      a.ins(D3D10_SB_OPCODE_MOV, {dst(R, 0, 0x1), scalar0(D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID)});
+      a.ins(D3D10_SB_OPCODE_MOV, {dst(O, 0), src_cp_rel(V, 0, 0)});
+      a.op(D3D10_SB_OPCODE_RET, 0, {});
+
+      a.op(D3D11_SB_OPCODE_HS_FORK_PHASE, 0, {});
+      for (const dxbc_nir_signature_entry &e : patch)
+         a.op(D3D10_SB_OPCODE_DCL_OUTPUT_SIV, 0, {dst(O, e.reg, 0x1)}, {ENCODE_D3D10_SB_NAME(e.system_value)});
+      for (const dxbc_nir_signature_entry &e : patch) {
+         uint32_t bits;
+         memcpy(&bits, &factors[e.reg], sizeof bits);
+         a.ins(D3D10_SB_OPCODE_MOV, {dst(O, e.reg, 0x1), imm(bits)});
+      }
+      a.op(D3D10_SB_OPCODE_RET, 0, {});
+      t.name = "hs_5_0 quad pow2";
+      t.stage = MESA_SHADER_TESS_CTRL;
+      t.code = a.finish();
+      t.inputs = {{D3D10_SB_NAME_POSITION, 0, 0xf}};
+      t.outputs = {{0, 0, 0xf}};
+      t.patch = patch;
+   }
+
+   printf("=== %s\n", t.name);
+   struct dxbc_nir_bindings hb;
+   nir_shader *hs = dxbc_sm5(t, &hb);
+   Checker c{"pow2 partitioning"};
+   c.expect(hs != NULL, "the hull shader to translate");
+   if (hs) {
+      if (print)
+         nir_print_shader(hs, stdout);
+      c.expect(hs->info.tess.spacing == TESS_SPACING_EQUAL, "integer spacing below (pow2 rounded in the HS)");
+      /* Stored factors: outer[0..3] at slots 0..3, inner[0..1] at 4..5. */
+      float stored[6];
+      bool seen[6] = {};
+      nir_foreach_function_impl(impl, hs) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               nir_variable *var = nir_deref_instr_get_variable(deref);
+               if (!var || (var->data.location != VARYING_SLOT_TESS_LEVEL_OUTER &&
+                            var->data.location != VARYING_SLOT_TESS_LEVEL_INNER))
+                  continue;
+               const unsigned base = var->data.location == VARYING_SLOT_TESS_LEVEL_OUTER ? 0 : 4;
+               if (deref->deref_type != nir_deref_type_array || !nir_src_is_const(deref->arr.index) ||
+                   !nir_src_is_const(intr->src[1])) {
+                  printf("  a factor store that is not a constant element store\n");
+                  c.ok = false;
+                  continue;
+               }
+               const unsigned k = base + (unsigned)nir_src_as_uint(deref->arr.index);
+               if (k < 6) {
+                  stored[k] = nir_src_comp_as_float(intr->src[1], 0);
+                  seen[k] = true;
+               }
+            }
+         }
+      }
+      for (unsigned k = 0; k < 6; k++) {
+         printf("  factor %u: %g -> %g\n", k, factors[k], seen[k] ? stored[k] : -1.0f);
+         c.expect(seen[k] && stored[k] == rounded[k], fmt("factor %u rounded to %g", k, rounded[k]).c_str());
+      }
+   }
+   printf("%s %s\n", c.ok ? "PASS" : "FAIL", c.name);
+   ralloc_free(hs);
+   return c.ok;
+}
+
 static bool
 run_cs(bool print)
 {
@@ -1598,7 +1759,7 @@ main(void)
           "'~' lines are known differences that do not fail.\n");
    unsigned failed = 0;
    const TestShader shaders[] = {make_vs(), make_ps(), make_gs(false), make_gs(true),
-                                 make_vs_packed(), make_ps_packed()};
+                                 make_vs_packed(), make_ps_packed(), make_vs_minp()};
    for (const TestShader &t : shaders)
       failed += !run(t, print);
    unsigned total = (unsigned)(sizeof shaders / sizeof shaders[0]);
@@ -1614,10 +1775,11 @@ main(void)
    /* Shader model 5: hull, domain and compute shaders and UAVs. */
    failed += !run_tess(false, print);
    failed += !run_tess(true, print);
+   failed += !run_hs_pow2(print);
    failed += !run_cs(print);
    failed += !run_cs_split(print);
    failed += !run_ps_uav(print);
-   total += 4;
+   total += 6;
 
    free(screen);
    glsl_type_singleton_decref();

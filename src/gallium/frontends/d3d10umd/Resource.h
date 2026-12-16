@@ -57,6 +57,9 @@ void APIENTRY OpenResource(
 
 void APIENTRY DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource);
 
+/* NV12 plane views of one array slice: 0 = luma (R8_UNORM), 1 = chroma (R8G8_UNORM); NULL if none. */
+struct pipe_resource *SunxiNv12Plane(struct Resource *pResource, unsigned slice, unsigned plane);
+
 void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                  UINT SubResource, D3D10_DDI_MAP DDIMap, UINT Flags,
                  __out D3D10DDI_MAPPED_SUBRESOURCE *pMappedSubResource);
@@ -92,7 +95,18 @@ void APIENTRY ResourceUpdateSubResourceUP(
 
 struct Device;
 struct Resource;
+
+/* Block-compressed textures the GPU cannot sample (Resource.cpp, sunxi_bc_emul.h):
+ * whether textures of this compressed format are kept decoded, and the format a
+ * shader resource view of a decoded texture reads (view: the view's compressed
+ * format; a typeless BC4 / BC5 / BC6H texture is decoded again if the view
+ * reads it with the other signedness). */
+bool SunxiBcEmulated(struct pipe_screen *screen, enum pipe_format format);
+enum pipe_format SunxiBcViewFormat(struct pipe_context *pipe, struct Resource *pResource,
+                                   enum pipe_format view);
+
 void SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource);
+void SunxiWddmSyncResourceForGdi(struct Device *pDevice, struct Resource *pResource);
 /* Direct scan-out of primaries (Resource.cpp). */
 void SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource);
 void SunxiScanoutReap(struct Device *pDevice, bool all);
