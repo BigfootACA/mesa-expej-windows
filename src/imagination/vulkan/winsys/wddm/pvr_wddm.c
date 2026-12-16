@@ -291,19 +291,38 @@ VkResult pvr_wddm_winsys_null_job_submit(struct pvr_winsys *ws,
                                          struct vk_sync_signal *signal_sync)
 {
    struct pvr_wddm_winsys *wddm_ws = to_pvr_wddm_winsys(ws);
+   uint64_t fences[PVR_WDDM_SYNC_MAX_FENCES];
+   uint32_t count = 0u;
    uint64_t max_fence = 0ULL;
+   bool overflow = false;
 
    for (uint32_t i = 0; i < wait_count; i++) {
-      uint64_t f = pvr_wddm_sync_get_wait_fence(waits[i].sync);
-      if (f > max_fence)
-         max_fence = f;
+      if (!pvr_wddm_sync_collect_fences(waits[i].sync, wddm_ws, fences, &count,
+                                        PVR_WDDM_SYNC_MAX_FENCES, &max_fence))
+         overflow = true;
    }
 
-   if (getenv("SUNXI_DRAWLOG"))
-      fprintf(stderr, "pvr-wddm: null job waits=%u max=%" PRIu64 "\n", wait_count, max_fence);
+   static int trace = -1;
+   if (trace < 0)
+      trace = getenv("SUNXI_DRAWLOG") != NULL;
+   if (trace)
+      fprintf(stderr, "pvr-wddm: null job waits=%u collected=%u max=%" PRIu64 " overflow=%d\n",
+              wait_count, count, max_fence, overflow ? 1 : 0);
+
+   /* Propagate pending GPU fences asynchronously into signal_sync without
+    * stalling the CPU (mirrors Linux drmSyncobjTransfer / sync_file merge).
+    * Only fall back to a CPU wait if there is no target sync or >MAX_FENCES
+    * distinct fences are pending simultaneously. */
+   if (!overflow && signal_sync && signal_sync->sync &&
+       pvr_sync_type_is_wddm_sync(signal_sync->sync->type)) {
+      pvr_wddm_sync_set_fences(signal_sync->sync, wddm_ws, fences, count);
+      return VK_SUCCESS;
+   }
+
    if (max_fence != 0ULL) {
       uint64_t completed = 0ULL;
       int32_t st = SunxiWddmFenceWait(wddm_ws->adapter, max_fence, 5000u, &completed);
+      pvr_wddm_note_completed(wddm_ws, completed);
       if (st != 0) {
          mesa_loge("pvr-wddm: idle wait fence=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x (5 s) -> DEVICE_LOST",
                    max_fence, completed, (uint32_t)st);

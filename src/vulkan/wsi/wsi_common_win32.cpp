@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "util/cnd_monotonic.h"
+#include "util/log.h"
 #include "util/timespec.h"
 #include "util/u_thread.h"
 #include "vk_format.h"
@@ -38,6 +39,7 @@
 
 #define D3D12_IGNORE_SDK_LAYERS
 #include <dxgi1_4.h>
+#include <d3d11.h>
 #include <directx/d3d12.h>
 #include <dxguids/dxguids.h>
 
@@ -81,6 +83,14 @@ struct wsi_win32_image {
       int bmp_row_pitch;
       void *ppvBits;
    } sw;
+   /* D3D11 presenter: the shared texture the frame is blitted into, and the
+    * query that tells when D3D11's copy out of it is done. */
+   struct {
+      ID3D11Texture2D *tex;
+      ID3D11Query *copied;
+      bool pending;
+      bool skipped;   /* this present's blit was not submitted (wsi_win32_skip_blit) */
+   } d3d11;
 };
 
 struct wsi_win32_surface {
@@ -106,12 +116,39 @@ struct wsi_win32_swapchain {
    mtx_t                      acquire_mutex;
    struct u_cnd_monotonic     acquire_cond;
    uint64_t                     flip_sequence;
+   uint32_t                     next_image;
    VkResult                     status;
    VkExtent2D                 extent;
    HWND wnd;
    HDC chain_dc;
+   /* D3D11 presenter (no D3D12 queue, but the driver can import a shared D3D11
+    * texture's memory): a flip-model swapchain on a D3D11 device of the same
+    * adapter; each present copies the image's shared texture into its back buffer. */
+   struct {
+      ID3D11Device *dev;
+      ID3D11DeviceContext *ctx;
+      IDXGISwapChain1 *swap;
+      /* A worker does wait-copy-present (the only user of ctx/swap), so the
+       * application thread goes on to its next frame while the GPU finishes
+       * this one. queue: image indices in present order. */
+      thrd_t thread;
+      bool started, stop;
+      mtx_t lock;
+      cnd_t cond;
+      uint32_t queue[16];
+      uint32_t head, count;
+      bool presenting;   /* the worker holds a frame (present + DwmFlush) */
+   } d3d11;
    struct wsi_win32_image     images[0];
 };
+
+/* No D3D12 queue, but the driver imports shared D3D11 textures: the D3D11 presenter. */
+static bool
+wsi_win32_d3d11_capable(const struct wsi_device *wsi_device)
+{
+   return !wsi_device->sw && !wsi_device->win32.get_d3d12_command_queue &&
+          wsi_device->win32.create_image_memory;
+}
 
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice,
@@ -192,6 +229,19 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
        * expose more than two image per swapchain.
        */
       caps->minImageCount = caps->maxImageCount = 2;
+   } else if (wsi_win32_d3d11_capable(wsi_device)) {
+      /* D3D11 presenter: images go through their own shared textures, any order.
+       * Default to 3 images (1 presenting + 2 rotating round-robin on GPU);
+       * overrideable via SUNXI_WSI_IMAGES (2..8) for board power/perf tuning. */
+      uint32_t min_imgs = 3;
+      const char *env_imgs = getenv("SUNXI_WSI_IMAGES");
+      if (env_imgs) {
+         int v = atoi(env_imgs);
+         if (v >= 2 && v <= 8)
+            min_imgs = (uint32_t)v;
+      }
+      caps->minImageCount = min_imgs;
+      caps->maxImageCount = 8;
    } else {
       caps->minImageCount = 1;
       /* Software callbacke, there is no real maximum */
@@ -387,7 +437,10 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
 {
    const VkPresentModeKHR *array;
    size_t array_size;
-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
+   if (wsi_win32_d3d11_capable(wsi_device)) {
+      array = present_modes_dxgi;
+      array_size = ARRAY_SIZE(present_modes_dxgi);
+   } else if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
       array = present_modes_gdi;
       array_size = ARRAY_SIZE(present_modes_gdi);
    } else {
@@ -528,6 +581,82 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
    return VK_SUCCESS;
 }
 
+/*
+ * D3D11 presenter, per image: a shared D3D11 texture on our adapter whose
+ * pages the driver imports as the buffer-blit destination (the frame is
+ * copied there, linear, at the texture's pitch), plus the image's own memory.
+ */
+static VkResult
+wsi_win32_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
+                                 const struct wsi_image_info *info,
+                                 struct wsi_image *image)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+   struct wsi_win32_image *win32_image = container_of(image, struct wsi_win32_image, base);
+   const struct wsi_device *wsi = chain->base.wsi;
+   VkResult result;
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   desc.Width = info->create.extent.width;
+   desc.Height = info->create.extent.height;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+   desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+   if (FAILED(chain->d3d11.dev->CreateTexture2D(&desc, NULL, &win32_image->d3d11.tex)))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   D3D11_QUERY_DESC qdesc = { D3D11_QUERY_EVENT, 0 };
+   if (FAILED(chain->d3d11.dev->CreateQuery(&qdesc, &win32_image->d3d11.copied)))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   result = wsi->win32.create_image_memory(chain->base.device, win32_image->d3d11.tex,
+                                           &chain->base.alloc, &image->blit.memory);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkBufferCreateInfo buffer_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = NULL,
+      .flags = 0,
+      .size = info->linear_size,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   result = wsi->CreateBuffer(chain->base.device, &buffer_info, &chain->base.alloc, &image->blit.buffer);
+   if (result != VK_SUCCESS)
+      return result;
+   result = wsi->BindBufferMemory(chain->base.device, image->blit.buffer, image->blit.memory, 0);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkMemoryRequirements reqs;
+   wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
+   const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = NULL,
+      .image = image->image,
+      .buffer = VK_NULL_HANDLE,
+   };
+   const VkMemoryAllocateInfo memory_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &memory_dedicated_info,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = info->select_image_memory_type(wsi, reqs.memoryTypeBits),
+   };
+   result = wsi->AllocateMemory(chain->base.device, &memory_info, &chain->base.alloc, &image->memory);
+   if (result != VK_SUCCESS)
+      return result;
+
+   image->num_planes = 1;
+   image->sizes[0] = info->linear_size;
+   image->row_pitches[0] = info->linear_stride;
+   image->offsets[0] = 0;
+   return VK_SUCCESS;
+}
+
 static VkResult
 wsi_win32_image_init(VkDevice device_h,
                      struct wsi_win32_swapchain *chain,
@@ -544,7 +673,7 @@ wsi_win32_image_init(VkDevice device_h,
    chain->wnd = win32_surface->hwnd;
    image->chain = chain;
 
-   if (chain->dxgi)
+   if (chain->dxgi || chain->d3d11.swap)
       return VK_SUCCESS;
 
    chain->chain_dc = GetDC(chain->wnd);
@@ -580,6 +709,10 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
 {
    if (image->dxgi.swapchain_res)
       image->dxgi.swapchain_res->Release();
+   if (image->d3d11.copied)
+      image->d3d11.copied->Release();
+   if (image->d3d11.tex)
+      image->d3d11.tex->Release();
 
    if (image->sw.dc)
       DeleteDC(image->sw.dc);
@@ -595,6 +728,19 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
+   /* D3D11 presenter: the worker presents what is queued, then leaves. */
+   if (chain->d3d11.started) {
+      mtx_lock(&chain->d3d11.lock);
+      chain->d3d11.stop = true;
+      cnd_broadcast(&chain->d3d11.cond);
+      mtx_unlock(&chain->d3d11.lock);
+      thrd_join(chain->d3d11.thread, NULL);
+   }
+   if (chain->d3d11.swap) {
+      mtx_destroy(&chain->d3d11.lock);
+      cnd_destroy(&chain->d3d11.cond);
+   }
+
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
 
@@ -605,6 +751,12 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
 
    if (chain->dxgi)
       chain->dxgi->Release();
+   if (chain->d3d11.ctx)
+      chain->d3d11.ctx->Release();
+   if (chain->d3d11.swap)
+      chain->d3d11.swap->Release();
+   if (chain->d3d11.dev)
+      chain->d3d11.dev->Release();
 
    wsi_swapchain_finish(&chain->base);
 
@@ -664,10 +816,13 @@ static bool
 wsi_win32_find_idle_image(struct wsi_win32_swapchain *chain,
                           uint32_t *out_image_index)
 {
-   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+   const uint32_t count = chain->base.image_count;
+   for (uint32_t n = 0; n < count; n++) {
+      const uint32_t i = (chain->next_image + n) % count;
       if (chain->images[i].state == WSI_IMAGE_IDLE) {
          *out_image_index = i;
          chain->images[i].state = WSI_IMAGE_DRAWING;
+         chain->next_image = (i + 1) % count;
          return true;
       }
    }
@@ -725,6 +880,8 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       return chain->status;
 
    /* acquire timeout has to be explicitly handled for sw wsi */
+   /* (D3D11 presenter: an image turns idle only once D3D11's copy out of its
+    * shared texture is done, see wsi_win32_d3d11_present_image.) */
    if (!chain->dxgi)
       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
 
@@ -793,6 +950,104 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
+/* D3D11 presenter, one image: its blit is done, D3D11 copies the shared
+ * texture into the back buffer on the GPU and flips (DWM takes the buffer as it
+ * is); the image turns idle once that copy has run (the next frame is blitted
+ * into the same texture). Worker thread (or inline without one). */
+static void
+wsi_win32_d3d11_present_image(struct wsi_win32_swapchain *chain, uint32_t image_index)
+{
+   struct wsi_win32_image *image = &chain->images[image_index];
+   const struct wsi_device *wsi = chain->base.wsi;
+   if (wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[image_index], true,
+                          UINT64_MAX) != VK_SUCCESS)
+      chain->status = VK_ERROR_DEVICE_LOST;
+   ID3D11Texture2D *back = NULL;
+   if (chain->status == VK_SUCCESS && SUCCEEDED(chain->d3d11.swap->GetBuffer(0, IID_PPV_ARGS(&back)))) {
+      chain->d3d11.ctx->CopyResource(back, image->d3d11.tex);
+      chain->d3d11.ctx->End(image->d3d11.copied);
+      back->Release();
+      const UINT sync = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1u : 0u;
+      HRESULT hr = chain->d3d11.swap->Present(sync, 0);
+      if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+         chain->status = VK_ERROR_DEVICE_LOST;
+      else if (FAILED(hr))
+         chain->status = VK_ERROR_OUT_OF_DATE_KHR;
+      BOOL done = FALSE;
+      while (chain->d3d11.ctx->GetData(image->d3d11.copied, &done, sizeof(done), 0) == S_FALSE)
+         SwitchToThread();
+   } else if (chain->status == VK_SUCCESS) {
+      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
+   }
+   wsi_win32_set_image_idle(chain, image);
+}
+
+/* DwmFlush, looked up at run time (no dwmapi import in the ICD). */
+static void
+wsi_win32_dwm_flush(void)
+{
+   typedef HRESULT (WINAPI *dwm_flush_fn)(void);
+   static dwm_flush_fn fn;
+   static bool looked_up;
+   if (!looked_up) {
+      HMODULE dwm = LoadLibraryA("dwmapi.dll");
+      fn = dwm ? (dwm_flush_fn)(void *)GetProcAddress(dwm, "DwmFlush") : NULL;
+      looked_up = true;
+   }
+   if (!fn || FAILED(fn()))
+      Sleep(1);
+}
+
+static int
+wsi_win32_d3d11_worker(void *data)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)data;
+   for (;;) {
+      mtx_lock(&chain->d3d11.lock);
+      while (!chain->d3d11.count && !chain->d3d11.stop)
+         cnd_wait(&chain->d3d11.cond, &chain->d3d11.lock);
+      if (!chain->d3d11.count) {
+         mtx_unlock(&chain->d3d11.lock);
+         return 0;
+      }
+      const uint32_t index = chain->d3d11.queue[chain->d3d11.head];
+      chain->d3d11.head = (chain->d3d11.head + 1) % ARRAY_SIZE(chain->d3d11.queue);
+      chain->d3d11.count--;
+      chain->d3d11.presenting = true;
+      cnd_broadcast(&chain->d3d11.cond);
+      mtx_unlock(&chain->d3d11.lock);
+      wsi_win32_d3d11_present_image(chain, index);
+      /* Mailbox / immediate: present at the compositor's pace (newer frames
+       * replace the queued one in wsi_win32_queue_present meanwhile), so the
+       * application renders at GPU speed and only shown frames are copied. */
+      if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR && chain->status == VK_SUCCESS)
+         wsi_win32_dwm_flush();
+      mtx_lock(&chain->d3d11.lock);
+      chain->d3d11.presenting = false;
+      mtx_unlock(&chain->d3d11.lock);
+   }
+}
+
+/* Mailbox / immediate on the D3D11 presenter: while the worker holds or has
+ * queued a frame, a new one would only replace it at the next composition,
+ * so drop the new frame before its blit (an image-to-linear transfer job of
+ * ~0.6 ms at 800x600) is submitted. Only about one frame per composition is
+ * then blitted; the application renders at GPU speed (vkmark: one transfer
+ * job per frame halved its frame rate). */
+static bool
+wsi_win32_skip_blit(struct wsi_swapchain *drv_chain, uint32_t image_index)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *) drv_chain;
+   if (!chain->d3d11.swap || chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+       !chain->d3d11.started)
+      return false;
+   mtx_lock(&chain->d3d11.lock);
+   const bool skip = chain->d3d11.presenting || chain->d3d11.count;
+   mtx_unlock(&chain->d3d11.lock);
+   chain->images[image_index].d3d11.skipped = skip;
+   return skip;
+}
+
 static VkResult
 wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                         uint32_t image_index,
@@ -807,6 +1062,43 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
 
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
+
+   if (chain->d3d11.swap) {
+      if (image->d3d11.skipped) {
+         /* Mailbox with a busy presenter: no blit was submitted, the frame
+          * is dropped and the image goes back to the application. */
+         image->d3d11.skipped = false;
+         wsi_win32_set_image_idle(chain, image);
+         return chain->status;
+      }
+      /* To the worker, in order; the application goes on with its next frame. */
+      if (!chain->d3d11.started) {
+         if (thrd_create(&chain->d3d11.thread, wsi_win32_d3d11_worker, chain) != thrd_success) {
+            wsi_win32_d3d11_present_image(chain, image_index);   /* no worker: inline */
+            return chain->status;
+         }
+         chain->d3d11.started = true;
+      }
+      mtx_lock(&chain->d3d11.lock);
+      if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR) {
+         /* Mailbox: the new frame replaces any not yet presented (those
+          * images go back to the application; their fences are waited on
+          * before reuse by the common WSI code). */
+         while (chain->d3d11.count) {
+            const uint32_t old = chain->d3d11.queue[chain->d3d11.head];
+            chain->d3d11.head = (chain->d3d11.head + 1) % ARRAY_SIZE(chain->d3d11.queue);
+            chain->d3d11.count--;
+            wsi_win32_set_image_idle(chain, &chain->images[old]);
+         }
+      }
+      while (chain->d3d11.count == ARRAY_SIZE(chain->d3d11.queue))
+         cnd_wait(&chain->d3d11.cond, &chain->d3d11.lock);
+      chain->d3d11.queue[(chain->d3d11.head + chain->d3d11.count) % ARRAY_SIZE(chain->d3d11.queue)] = image_index;
+      chain->d3d11.count++;
+      cnd_broadcast(&chain->d3d11.cond);
+      mtx_unlock(&chain->d3d11.lock);
+      return chain->status;
+   }
 
    char *ptr = (char *)image->base.cpu_map;
    char *dptr = (char *)image->sw.ppvBits;
@@ -898,6 +1190,83 @@ wsi_win32_surface_create_swapchain_dxgi(
    return VK_SUCCESS;
 }
 
+/*
+ * D3D11 presenter: a D3D11 device on the driver's adapter (vendor 'RADX', the
+ * first hardware one DXGI lists) and a flip-model swapchain for the window.
+ * Then the swapchain images use buffer blits into shared D3D11 textures
+ * (wsi_win32_create_d3d11_image_mem) at a 64-byte row pitch, as our D3D UMD
+ * lays shared textures out. False: the GDI path stays.
+ */
+static bool
+wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_win32 *wsi,
+                                 const VkSwapchainCreateInfoKHR *create_info)
+{
+   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT ||
+       vk_format_get_blocksize(create_info->imageFormat) != 4)
+      return false;
+   HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
+   PFN_D3D11_CREATE_DEVICE create_device =
+      d3d11_mod ? (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice") : NULL;
+   if (!create_device)
+      return false;
+   IDXGIAdapter1 *adapter = NULL, *found = NULL;
+   for (UINT i = 0; !found && wsi->dxgi.factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
+      DXGI_ADAPTER_DESC1 desc;
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x58444152u &&
+          !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+         found = adapter;
+      else
+         adapter->Release();
+   }
+   if (!found)
+      return false;
+   static const D3D_FEATURE_LEVEL levels[] = {
+      D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+   };
+   HRESULT hr = create_device(found, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, ARRAY_SIZE(levels),
+                              D3D11_SDK_VERSION, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);
+   found->Release();
+   if (FAILED(hr))
+      return false;
+
+   DXGI_SWAP_CHAIN_DESC1 desc = {};
+   desc.Width = create_info->imageExtent.width;
+   desc.Height = create_info->imageExtent.height;
+   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   desc.SampleDesc.Count = 1;
+   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   desc.BufferCount = 2;
+   desc.Scaling = DXGI_SCALING_STRETCH;
+   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+   desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+   if (FAILED(wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
+                                                         &desc, NULL, NULL, &chain->d3d11.swap))) {
+      chain->d3d11.ctx->Release();
+      chain->d3d11.dev->Release();
+      chain->d3d11.ctx = NULL;
+      chain->d3d11.dev = NULL;
+      return false;
+   }
+
+   if (mtx_init(&chain->d3d11.lock, mtx_plain) != thrd_success ||
+       cnd_init(&chain->d3d11.cond) != thrd_success) {
+      chain->d3d11.swap->Release();
+      chain->d3d11.ctx->Release();
+      chain->d3d11.dev->Release();
+      chain->d3d11.swap = NULL;
+      chain->d3d11.ctx = NULL;
+      chain->d3d11.dev = NULL;
+      return false;
+   }
+
+   /* The blit destination is the shared texture: its pitch, its pages. */
+   struct wsi_image_info *info = &chain->base.image_info;
+   info->linear_stride = align(create_info->imageExtent.width * 4u, 64u);
+   info->linear_size = (uint64_t)info->linear_stride * create_info->imageExtent.height;
+   info->create_mem = wsi_win32_create_d3d11_image_mem;
+   return true;
+}
+
 static VkResult
 wsi_win32_surface_create_swapchain(
    VkIcdSurfaceBase *icd_surface,
@@ -966,6 +1335,7 @@ wsi_win32_surface_create_swapchain(
    chain->base.acquire_next_image = wsi_win32_acquire_next_image;
    chain->base.release_images = wsi_win32_release_images;
    chain->base.queue_present = wsi_win32_queue_present;
+   chain->base.skip_blit = wsi_win32_skip_blit;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
 
@@ -978,6 +1348,9 @@ wsi_win32_surface_create_swapchain(
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
       if (result != VK_SUCCESS)
          goto fail;
+   } else if (wsi_win32_d3d11_capable(wsi_device) && wsi->dxgi.factory) {
+      const bool d3d11 = wsi_win32_create_d3d11_presenter(chain, wsi, create_info);
+      mesa_logi("wsi/win32: %s", d3d11 ? "D3D11 flip-model presenter" : "GDI presenter (no D3D11 presenter)");
    }
 
    for (uint32_t image = 0; image < num_images; image++) {

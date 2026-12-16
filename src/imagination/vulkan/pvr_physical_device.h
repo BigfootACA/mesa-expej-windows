@@ -35,7 +35,9 @@ typedef void *drmDevicePtr;
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
 
-#if defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_WAYLAND_KHR)
+/* Windows (sunxi_gpu): Mesa's Win32 WSI, GDI path (no D3D12 queue given). */
+#if defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+    defined(VK_USE_PLATFORM_WIN32_KHR)
 #   define PVR_USE_WSI_PLATFORM true
 #else
 #   define PVR_USE_WSI_PLATFORM false

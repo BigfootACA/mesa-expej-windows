@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #ifdef _WIN32
@@ -17,6 +18,7 @@ static void pvr_wddm_bo_dbg(const char *msg) { (void)msg; }
 #endif
 
 #include "pvr_wddm.h"
+#include "pvr_wddm_public.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
 #include "util/macros.h"
@@ -311,4 +313,58 @@ void pvr_wddm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    vma->mapped_size = 0;
 
    pvr_wddm_bo_unref(wbo);
+}
+
+/*
+ * A winsys BO for the pages of a WDDM shared resource created by our D3D UMD
+ * (KMT global share handle): its share token comes from the allocation's
+ * private data (SunxiWddmSharedToken), the BO from SunxiGpuEscBoImport.
+ * *pitch_out / *size_out: the resource's row pitch and size in bytes.
+ */
+VkResult pvr_wddm_winsys_buffer_import_shared(struct pvr_winsys *ws, uint32_t global_share,
+                                              struct pvr_winsys_bo **const bo_out,
+                                              uint32_t *pitch_out, uint64_t *size_out)
+{
+   struct pvr_wddm_winsys *wddm_ws = to_pvr_wddm_winsys(ws);
+   SUNXI_WDDM_SHARED_INFO info;
+   int32_t st = SunxiWddmSharedToken(wddm_ws->adapter, global_share, &info);
+   uint64_t token = 0, size = 0;
+   uint32_t pitch = 0;
+   if (st == 0) {
+      memcpy(&pitch, info.priv + 16, sizeof(pitch));
+      memcpy(&size, info.priv + 48, sizeof(size));
+      memcpy(&token, info.priv + 56, sizeof(token));
+   }
+   uint32_t handle = 0, flags = 0;
+   uint64_t bo_size = 0;
+   if (st == 0 && token)
+      st = SunxiWddmBoImport(wddm_ws->adapter, token, &handle, &bo_size, &flags);
+   char dbg[200];
+   snprintf(dbg, sizeof(dbg),
+            "SUNXI_VK: shared resource 0x%x: token 0x%" PRIx64 " pitch %u size %" PRIu64
+            " -> BO %u (%" PRIu64 " bytes) st=0x%08x\n",
+            global_share, token, pitch, size, handle, bo_size, (uint32_t)st);
+   pvr_wddm_bo_dbg(dbg);
+   if (st != 0 || !token || !handle)
+      return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   struct pvr_wddm_winsys_bo *wbo = vk_zalloc(ws->alloc, sizeof(*wbo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!wbo) {
+      SunxiWddmBoDestroy(wddm_ws->adapter, handle);
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   wbo->base.ws = ws;
+   wbo->base.size = bo_size;
+   wbo->base.map = NULL;
+   wbo->base.is_imported = true;
+   wbo->handle = handle;
+   /* Another API reads it: no GPU system level cache in between. */
+   wbo->mmu_flags = PVR_MMU_FLAG_SLC_BYPASS;
+   p_atomic_set(&wbo->ref_count, 1);
+   *bo_out = &wbo->base;
+   if (pitch_out)
+      *pitch_out = pitch;
+   if (size_out)
+      *size_out = size;
+   return VK_SUCCESS;
 }

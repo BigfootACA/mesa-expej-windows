@@ -82,6 +82,58 @@ static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
 }
 #endif
 
+#ifdef _WIN32
+#define COBJMACROS
+#include <dxgi.h>
+#include "vk_device_memory.h"
+#include "vk_log.h"
+#include "winsys/wddm/pvr_wddm_public.h"
+
+static const GUID pvr_IID_IDXGIResource = {
+   0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b }
+};
+
+/* Win32 WSI, D3D11 presenter: a VkDeviceMemory over the pages of a shared
+ * D3D11 texture our own D3D UMD made (the WSI blits each frame into it). */
+static VkResult pvr_wsi_win32_create_image_memory(VkDevice _device, void *resource,
+                                                  const VkAllocationCallbacks *alloc,
+                                                  VkDeviceMemory *out)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   IDXGIResource *dxgi = NULL;
+   HANDLE share = NULL;
+   if (!resource ||
+       FAILED(IUnknown_QueryInterface((IUnknown *)resource, &pvr_IID_IDXGIResource, (void **)&dxgi)))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   HRESULT hr = IDXGIResource_GetSharedHandle(dxgi, &share);
+   IDXGIResource_Release(dxgi);
+   if (FAILED(hr) || !share)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   struct pvr_winsys_bo *bo = NULL;
+   uint32_t pitch = 0;
+   uint64_t size = 0;
+   VkResult result = pvr_wddm_winsys_buffer_import_shared(device->ws, (uint32_t)(uintptr_t)share,
+                                                          &bo, &pitch, &size);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkMemoryAllocateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bo->size,
+      .memoryTypeIndex = 0,
+   };
+   struct pvr_device_memory *mem = vk_device_memory_create(&device->vk, &info, alloc, sizeof(*mem));
+   if (!mem) {
+      device->ws->ops->buffer_destroy(bo);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   mem->bo = bo;
+   *out = pvr_device_memory_to_handle(mem);
+   return VK_SUCCESS;
+}
+#endif
+
 VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
 {
    VkResult result;
@@ -101,6 +153,10 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
    pdevice->wsi_device.headless_private_images =
       pvr_device_has_fbc(&pdevice->dev_info);
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
+#else
+   /* No D3D12 queue: the Win32 WSI presents through a D3D11 flip-model
+    * swapchain on our own D3D UMD (wsi_common_win32.cpp, "D3D11 presenter"). */
+   pdevice->wsi_device.win32.create_image_memory = pvr_wsi_win32_create_image_memory;
 #endif
    pdevice->vk.wsi_device = &pdevice->wsi_device;
 

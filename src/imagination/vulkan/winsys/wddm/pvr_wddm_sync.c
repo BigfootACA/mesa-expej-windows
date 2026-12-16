@@ -14,6 +14,22 @@
 #include "vk_log.h"
 #include "vk_sync.h"
 
+void pvr_wddm_note_completed(struct pvr_wddm_winsys *ws, uint64_t completed)
+{
+   if (!ws || !completed)
+      return;
+   uint64_t cur = __atomic_load_n(&ws->last_completed_fence, __ATOMIC_RELAXED);
+   while (completed > cur &&
+          !__atomic_compare_exchange_n(&ws->last_completed_fence, &cur, completed,
+                                       true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      ;
+}
+
+uint64_t pvr_wddm_get_completed(struct pvr_wddm_winsys *ws)
+{
+   return ws ? __atomic_load_n(&ws->last_completed_fence, __ATOMIC_ACQUIRE) : 0ULL;
+}
+
 static VkResult pvr_wddm_sync_init(struct vk_device *device,
                                    struct vk_sync *sync,
                                    uint64_t initial_value)
@@ -21,7 +37,7 @@ static VkResult pvr_wddm_sync_init(struct vk_device *device,
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
    wsync->ws = NULL;
    wsync->signaled = (initial_value != 0u);
-   wsync->fence_seq = 0ULL;
+   wsync->fence_count = 0u;
    return VK_SUCCESS;
 }
 
@@ -29,28 +45,98 @@ void pvr_wddm_sync_finish(struct vk_device *device, struct vk_sync *sync)
 {
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
    wsync->ws = NULL;
-   wsync->fence_seq = 0ULL;
+   wsync->fence_count = 0u;
    wsync->signaled = false;
+}
+
+void pvr_wddm_sync_set_fences(struct vk_sync *sync,
+                              struct pvr_wddm_winsys *ws,
+                              const uint64_t *fences,
+                              uint32_t count)
+{
+   struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
+   const uint64_t completed = pvr_wddm_get_completed(ws);
+   uint32_t n = 0u;
+
+   for (uint32_t i = 0; i < count && n < PVR_WDDM_SYNC_MAX_FENCES; i++) {
+      const uint64_t f = fences[i];
+      if (!f || f <= completed)
+         continue;
+      bool dup = false;
+      for (uint32_t j = 0; j < n; j++) {
+         if (wsync->fences[j] == f) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup)
+         wsync->fences[n++] = f;
+   }
+
+   wsync->ws = ws;
+   wsync->fence_count = n;
+   wsync->signaled = (n == 0u);
 }
 
 void pvr_wddm_sync_set_fence(struct vk_sync *sync,
                              struct pvr_wddm_winsys *ws,
                              uint64_t fence_seq)
 {
+   pvr_wddm_sync_set_fences(sync, ws, &fence_seq, fence_seq ? 1u : 0u);
+}
+
+bool pvr_wddm_sync_collect_fences(struct vk_sync *sync,
+                                  struct pvr_wddm_winsys *ws,
+                                  uint64_t *out,
+                                  uint32_t *count,
+                                  uint32_t cap,
+                                  uint64_t *max_out)
+{
+   if (!sync || !pvr_sync_type_is_wddm_sync(sync->type))
+      return true;
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
-   wsync->ws = ws;
-   wsync->fence_seq = fence_seq;
-   wsync->signaled = (fence_seq == 0ULL);
+   if (wsync->signaled || wsync->fence_count == 0u)
+      return true;
+
+   const uint64_t completed = pvr_wddm_get_completed(ws ? ws : wsync->ws);
+   bool ok = true;
+   for (uint32_t i = 0; i < wsync->fence_count; i++) {
+      const uint64_t f = wsync->fences[i];
+      if (!f || f <= completed)
+         continue;
+      if (max_out && f > *max_out)
+         *max_out = f;
+      bool dup = false;
+      for (uint32_t j = 0; j < *count; j++) {
+         if (out[j] == f) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+      if (*count < cap) {
+         out[(*count)++] = f;
+      } else {
+         ok = false;
+      }
+   }
+   return ok;
 }
 
 uint64_t pvr_wddm_sync_get_wait_fence(struct vk_sync *sync)
 {
-   if (!sync)
+   if (!sync || !pvr_sync_type_is_wddm_sync(sync->type))
       return 0ULL;
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
-   if (wsync->signaled)
+   if (wsync->signaled || wsync->fence_count == 0u)
       return 0ULL;
-   return wsync->fence_seq;
+   uint64_t max_f = 0ULL;
+   for (uint32_t i = 0; i < wsync->fence_count; i++) {
+      if (wsync->fences[i] > max_f)
+         max_f = wsync->fences[i];
+   }
+   return max_f;
 }
 
 static VkResult pvr_wddm_sync_signal(struct vk_device *device,
@@ -58,7 +144,7 @@ static VkResult pvr_wddm_sync_signal(struct vk_device *device,
                                      UNUSED uint64_t value)
 {
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
-   wsync->fence_seq = 0ULL;
+   wsync->fence_count = 0u;
    wsync->signaled = true;
    return VK_SUCCESS;
 }
@@ -67,7 +153,7 @@ static VkResult pvr_wddm_sync_reset(struct vk_device *device,
                                     struct vk_sync *sync)
 {
    struct pvr_wddm_sync *wsync = to_wddm_sync(sync);
-   wsync->fence_seq = 0ULL;
+   wsync->fence_count = 0u;
    wsync->signaled = false;
    return VK_SUCCESS;
 }
@@ -92,25 +178,37 @@ static VkResult pvr_wddm_sync_poll_one(struct vk_sync *sync,
    if (wsync->signaled)
       return VK_SUCCESS;
 
-   if (!wsync->ws || wsync->fence_seq == 0ULL)
+   if (!wsync->ws || wsync->fence_count == 0u)
       return VK_TIMEOUT;
+
+   uint64_t max_fence = 0ULL;
+   for (uint32_t i = 0; i < wsync->fence_count; i++) {
+      if (wsync->fences[i] > max_fence)
+         max_fence = wsync->fences[i];
+   }
+   if (max_fence == 0ULL || max_fence <= pvr_wddm_get_completed(wsync->ws)) {
+      wsync->signaled = true;
+      wsync->fence_count = 0u;
+      return VK_SUCCESS;
+   }
 
    uint64_t completed = 0ULL;
    uint32_t ms = pvr_wddm_rel_timeout_ms(abs_timeout_ns);
    int32_t st = SunxiWddmFenceWait(wsync->ws->adapter,
-                                   wsync->fence_seq,
+                                   max_fence,
                                    ms,
                                    &completed);
+   pvr_wddm_note_completed(wsync->ws, completed);
    if (st == 0) {
       wsync->signaled = true;
-      wsync->fence_seq = 0ULL;
+      wsync->fence_count = 0u;
       return VK_SUCCESS;
    }
    if (st == (int32_t)0xC00000B5u) /* STATUS_IO_TIMEOUT */
       return VK_TIMEOUT;
 
    mesa_loge("pvr-wddm: fence wait failed seq=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x -> DEVICE_LOST",
-             wsync->fence_seq, completed, (uint32_t)st);
+             max_fence, completed, (uint32_t)st);
    return vk_errorf(NULL,
                     VK_ERROR_DEVICE_LOST,
                     "WDDM fence wait failed (NTSTATUS 0x%08x)",
@@ -155,10 +253,12 @@ static VkResult pvr_wddm_sync_move(struct vk_device *device,
    struct pvr_wddm_sync *wsrc = to_wddm_sync(src);
 
    wdst->ws = wsrc->ws;
-   wdst->fence_seq = wsrc->fence_seq;
+   wdst->fence_count = wsrc->fence_count;
+   for (uint32_t i = 0; i < wsrc->fence_count; i++)
+      wdst->fences[i] = wsrc->fences[i];
    wdst->signaled = wsrc->signaled;
 
-   wsrc->fence_seq = 0ULL;
+   wsrc->fence_count = 0u;
    wsrc->signaled = false;
    return VK_SUCCESS;
 }

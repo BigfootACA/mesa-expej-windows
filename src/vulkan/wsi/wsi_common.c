@@ -2412,7 +2412,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
             continue;
          }
 
-         if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+         if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
+             !(swapchain->skip_blit && swapchain->skip_blit(swapchain, image_index))) {
             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
                .commandBuffer =

@@ -309,6 +309,10 @@ struct wsi_swapchain {
                              uint32_t image_index,
                              uint64_t present_id,
                              const VkPresentRegionKHR *damage);
+   /* Optional: true when this present will not be shown (a mailbox whose
+    * presenter is busy), so its blit is not submitted; queue_present then
+    * returns the image unshown. */
+   bool (*skip_blit)(struct wsi_swapchain *swap_chain, uint32_t image_index);
    VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
                                 uint64_t present_id,
                                 uint64_t timeout);

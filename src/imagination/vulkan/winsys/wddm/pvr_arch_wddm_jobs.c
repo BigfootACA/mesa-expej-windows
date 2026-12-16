@@ -42,6 +42,61 @@ wddm_submit_traced(SUNXI_WDDM_ADAPTER *a, const SUNXI_GPU_ESC_SUBMIT *req,
    }
    return st;
 }
+static int32_t
+wddm_submit_with_syncs(struct pvr_wddm_winsys *wddm_ws,
+                       SUNXI_GPU_ESC_SUBMIT *sub,
+                       const void *cmd,
+                       const void *frag,
+                       struct vk_sync *sync1,
+                       struct vk_sync *sync2,
+                       uint64_t *sig_fence)
+{
+   uint64_t fences[SUNXI_GPU_SUBMIT_MAX_WAITS];
+   uint32_t count = 0u;
+   uint64_t max_fence = 0ULL;
+   bool overflow = false;
+
+   if (!pvr_wddm_sync_collect_fences(sync1, wddm_ws, fences, &count,
+                                     SUNXI_GPU_SUBMIT_MAX_WAITS, &max_fence))
+      overflow = true;
+   if (!pvr_wddm_sync_collect_fences(sync2, wddm_ws, fences, &count,
+                                     SUNXI_GPU_SUBMIT_MAX_WAITS, &max_fence))
+      overflow = true;
+
+   const bool has_wait_list =
+      (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_WAIT_LIST) != 0u;
+
+   if (overflow || (count > 1u && !has_wait_list)) {
+      if (max_fence != 0ULL) {
+         uint64_t completed = 0ULL;
+         int32_t wst = SunxiWddmFenceWait(wddm_ws->adapter, max_fence, 5000u, &completed);
+         pvr_wddm_note_completed(wddm_ws, completed);
+         if (wst != 0)
+            return wst;
+      }
+      sub->wait_fence = 0ULL;
+      return SunxiWddmSubmit(wddm_ws->adapter, sub, cmd, frag, sig_fence);
+   }
+
+   if (count == 0u) {
+      sub->wait_fence = 0ULL;
+      return SunxiWddmSubmit(wddm_ws->adapter, sub, cmd, frag, sig_fence);
+   }
+
+   if (count == 1u) {
+      sub->wait_fence = fences[0];
+      return SunxiWddmSubmit(wddm_ws->adapter, sub, cmd, frag, sig_fence);
+   }
+
+   SUNXI_GPU_ESC_WAIT_LIST wl;
+   memset(&wl, 0, sizeof(wl));
+   wl.count = count;
+   for (uint32_t i = 0; i < count; i++)
+      wl.fences[i] = fences[i];
+   sub->wait_fence = 0ULL;
+   return SunxiWddmSubmitWaitList(wddm_ws->adapter, sub, &wl, cmd, frag, sig_fence);
+}
+
 #define SunxiWddmSubmit wddm_submit_traced
 
 /* ---- FreeList ---- */
@@ -430,10 +485,10 @@ VkResult PVR_PER_ARCH(wddm_winsys_compute_submit)(
    sub.dm = SunxiGpuDmCdm;
    sub.ext_job_ref = submit_info->job_num;
    sub.cmd_bytes = (uint32_t)sizeof(cmd);
-   sub.wait_fence = pvr_wddm_sync_get_wait_fence(submit_info->wait);
 
    uint64_t sig_fence = 0ULL;
-   int32_t st = SunxiWddmSubmit(wddm_ws->adapter, &sub, &cmd, NULL, &sig_fence);
+   int32_t st = wddm_submit_with_syncs(wddm_ws, &sub, &cmd, NULL,
+                                       submit_info->wait, NULL, &sig_fence);
    if (st != 0) {
       mesa_loge("pvr-wddm: SunxiWddmSubmit(CDM) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
       return vk_errorf(NULL,
@@ -582,30 +637,51 @@ VkResult PVR_PER_ARCH(wddm_winsys_transfer_submit)(
    const struct pvr_wddm_winsys_transfer_ctx *wctx =
       to_pvr_wddm_winsys_transfer_ctx(ctx);
 
-   uint64_t wait_fence = pvr_wddm_sync_get_wait_fence(submit_info->wait);
    uint64_t last_sig = 0ULL;
+   const bool can_batch =
+      (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_BATCH) != 0u;
+   const uint32_t max_batch =
+      MIN2(SUNXI_GPU_SUBMIT_BATCH_MAX_CMDS,
+           (uint32_t)(SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES / sizeof(struct rogue_fwif_cmd_transfer)));
 
-   for (uint32_t i = 0; i < submit_info->cmd_count; i++) {
-      struct rogue_fwif_cmd_transfer cmd;
-      memset(&cmd, 0, sizeof(cmd));
-      cmd.cmn.frame_num = submit_info->frame_num;
+   uint32_t i = 0;
+   while (i < submit_info->cmd_count) {
+      const uint32_t rem = submit_info->cmd_count - i;
+      const uint32_t n = (can_batch && rem > 1u && max_batch > 1u) ? MIN2(rem, max_batch) : 1u;
+      struct rogue_fwif_cmd_transfer cmds[SUNXI_GPU_SUBMIT_BATCH_MAX_CMDS];
+      memset(cmds, 0, n * sizeof(cmds[0]));
 
-      wddm_transfer_cmd_stream_load(&cmd,
-                                    submit_info->cmds[i].fw_stream,
-                                    submit_info->cmds[i].fw_stream_len,
-                                    dev_info);
-      if (submit_info->cmds[i].flags.use_single_core)
-         cmd.flags |= ROGUE_FWIF_CMDTRANSFER_SINGLE_CORE;
+      for (uint32_t k = 0; k < n; k++) {
+         cmds[k].cmn.frame_num = submit_info->frame_num;
+         wddm_transfer_cmd_stream_load(&cmds[k],
+                                       submit_info->cmds[i + k].fw_stream,
+                                       submit_info->cmds[i + k].fw_stream_len,
+                                       dev_info);
+         if (submit_info->cmds[i + k].flags.use_single_core)
+            cmds[k].flags |= ROGUE_FWIF_CMDTRANSFER_SINGLE_CORE;
+      }
 
       SUNXI_GPU_ESC_SUBMIT sub;
       memset(&sub, 0, sizeof(sub));
       sub.ctx_handle = wctx->handle;
       sub.dm = SunxiGpuDmTq3d;
       sub.ext_job_ref = submit_info->job_num;
-      sub.cmd_bytes = (uint32_t)sizeof(cmd);
-      sub.wait_fence = wait_fence;
+      if (n > 1u) {
+         sub.flags |= SUNXI_GPU_SUBMIT_FLAG_BATCH;
+         sub.cmd_bytes = n * (uint32_t)sizeof(cmds[0]);
+         sub.frag_bytes = (uint32_t)sizeof(cmds[0]);
+      } else {
+         sub.cmd_bytes = (uint32_t)sizeof(cmds[0]);
+      }
 
-      int32_t st = SunxiWddmSubmit(wddm_ws->adapter, &sub, &cmd, NULL, &last_sig);
+      int32_t st;
+      if (i == 0u) {
+         st = wddm_submit_with_syncs(wddm_ws, &sub, cmds, NULL,
+                                     submit_info->wait, NULL, &last_sig);
+      } else {
+         sub.wait_fence = last_sig;
+         st = SunxiWddmSubmit(wddm_ws->adapter, &sub, cmds, NULL, &last_sig);
+      }
       if (st != 0) {
          mesa_loge("pvr-wddm: SunxiWddmSubmit(TQ_3D) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
          return vk_errorf(NULL,
@@ -613,7 +689,7 @@ VkResult PVR_PER_ARCH(wddm_winsys_transfer_submit)(
                           "SunxiWddmSubmit(TQ_3D) failed (0x%08x)",
                           (uint32_t)st);
       }
-      wait_fence = last_sig;
+      i += n;
    }
 
    if (signal_sync)
@@ -872,11 +948,6 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
          frag_cmd.flags |= ROGUE_FWIF_RENDERFLAGS_DISABLE_PIXELMERGE;
    }
 
-   uint64_t wait_geom = pvr_wddm_sync_get_wait_fence(submit_info->geometry.wait);
-   uint64_t wait_frag = submit_info->has_fragment_job
-                           ? pvr_wddm_sync_get_wait_fence(submit_info->fragment.wait)
-                           : 0ULL;
-
    SUNXI_GPU_ESC_SUBMIT sub;
    memset(&sub, 0, sizeof(sub));
    sub.ctx_handle = wctx->handle;
@@ -885,36 +956,6 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
    sub.hwrt_index = submit_info->rt_data_idx & 1u;
    sub.ext_job_ref = submit_info->job_num;
    sub.cmd_bytes = (uint32_t)sizeof(geom_cmd);
-   sub.wait_fence = (wait_geom > wait_frag) ? wait_geom : wait_frag;
-
-   /* The KMD makes a job wait on one fence only, and fences of different
-    * firmware queues (transfer / geometry / fragment) complete out of order:
-    * waiting on the larger of two fences on the GPU does not cover the
-    * smaller one. When both are pending, wait on the CPU until everything up
-    * to the larger one has completed (the KMD counts completion contiguously)
-    * and submit without a GPU wait. SUNXI_WAITFIX=0 restores the old
-    * behaviour for A/B tests. */
-   if (wait_geom && wait_frag && wait_geom != wait_frag) {
-      static int waitfix = -1;
-      if (waitfix < 0) {
-         const char *v = getenv("SUNXI_WAITFIX");
-         waitfix = !(v && v[0] == '0');
-      }
-      if (getenv("SUNXI_DRAWLOG")) {
-         fprintf(stderr, "pvr-wddm: render job %u waits geom=%" PRIu64 " frag=%" PRIu64 " fix=%d\n",
-                 submit_info->job_num, wait_geom, wait_frag, waitfix);
-      }
-      if (waitfix) {
-         uint64_t completed = 0ULL;
-         int32_t st = SunxiWddmFenceWait(wddm_ws->adapter, sub.wait_fence, 5000u, &completed);
-         if (st != 0) {
-            mesa_loge("pvr-wddm: render dependency wait fence=%" PRIu64 " completed=%" PRIu64 " NTSTATUS 0x%08x -> DEVICE_LOST",
-                      sub.wait_fence, completed, (uint32_t)st);
-            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-         }
-         sub.wait_fence = 0ULL;
-      }
-   }
 
    const void *frag_ptr = NULL;
    if (submit_info->has_fragment_job) {
@@ -924,8 +965,11 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
    }
 
    uint64_t sig_fence = 0ULL;
-   int32_t st =
-      SunxiWddmSubmit(wddm_ws->adapter, &sub, &geom_cmd, frag_ptr, &sig_fence);
+   int32_t st = wddm_submit_with_syncs(
+      wddm_ws, &sub, &geom_cmd, frag_ptr,
+      submit_info->geometry.wait,
+      submit_info->has_fragment_job ? submit_info->fragment.wait : NULL,
+      &sig_fence);
    if (st != 0) {
       mesa_loge("pvr-wddm: SunxiWddmSubmit(Render) failed 0x%08x -> DEVICE_LOST", (uint32_t)st);
       return vk_errorf(NULL,

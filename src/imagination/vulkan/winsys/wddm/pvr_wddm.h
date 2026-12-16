@@ -42,6 +42,8 @@ struct pvr_wddm_winsys {
    struct pvr_winsys_vma *general_vma;
    struct pvr_winsys_vma *pds_vma;
    struct pvr_winsys_vma *usc_vma;
+
+   uint64_t last_completed_fence;
 };
 
 #define to_pvr_wddm_winsys(ws) container_of(ws, struct pvr_wddm_winsys, base)
@@ -105,11 +107,14 @@ struct pvr_wddm_winsys_transfer_ctx {
 #define to_pvr_wddm_winsys_transfer_ctx(ctx) \
    container_of(ctx, struct pvr_wddm_winsys_transfer_ctx, base)
 
+#define PVR_WDDM_SYNC_MAX_FENCES SUNXI_GPU_SUBMIT_MAX_WAITS
+
 struct pvr_wddm_sync {
    struct vk_sync base;
    struct pvr_wddm_winsys *ws;
    bool signaled;
-   uint64_t fence_seq;
+   uint32_t fence_count;
+   uint64_t fences[PVR_WDDM_SYNC_MAX_FENCES];
 };
 
 extern const struct vk_sync_type pvr_wddm_sync_type;
@@ -127,9 +132,22 @@ static inline struct pvr_wddm_sync *to_wddm_sync(struct vk_sync *sync)
    return container_of(sync, struct pvr_wddm_sync, base);
 }
 
+void pvr_wddm_note_completed(struct pvr_wddm_winsys *ws, uint64_t completed);
+uint64_t pvr_wddm_get_completed(struct pvr_wddm_winsys *ws);
+
+void pvr_wddm_sync_set_fences(struct vk_sync *sync,
+                              struct pvr_wddm_winsys *ws,
+                              const uint64_t *fences,
+                              uint32_t count);
 void pvr_wddm_sync_set_fence(struct vk_sync *sync,
                              struct pvr_wddm_winsys *ws,
                              uint64_t fence_seq);
+bool pvr_wddm_sync_collect_fences(struct vk_sync *sync,
+                                  struct pvr_wddm_winsys *ws,
+                                  uint64_t *out,
+                                  uint32_t *count,
+                                  uint32_t cap,
+                                  uint64_t *max_out);
 uint64_t pvr_wddm_sync_get_wait_fence(struct vk_sync *sync);
 
 /* BO & VMA operations */
