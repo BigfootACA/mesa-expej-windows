@@ -1050,6 +1050,22 @@ static int query_array(struct drm_pvr_ioctl_dev_query_args *args, const void *it
    return query_out(args, &array, sizeof(array));
 }
 
+static uint64_t wddm_timestamp_ns(void)
+{
+   static LARGE_INTEGER freq;
+   if (!freq.QuadPart)
+      QueryPerformanceFrequency(&freq);
+   LARGE_INTEGER now;
+   QueryPerformanceCounter(&now);
+   const uint64_t ticks = (uint64_t)now.QuadPart;
+   const uint64_t f = (uint64_t)freq.QuadPart;
+   if (!f)
+      return 1u;
+   const uint64_t ns = (ticks / f) * 1000000000ull +
+                       ((ticks % f) * 1000000000ull) / f;
+   return ns ? ns : 1u;
+}
+
 static int dev_query(struct drm_pvr_ioctl_dev_query_args *args)
 {
    switch (args->type) {
@@ -1095,8 +1111,16 @@ static int dev_query(struct drm_pvr_ioctl_dev_query_args *args)
       }
       return query_array(args, wddm_static_areas, sizeof(wddm_static_areas[0]),
                          ARRAY_SIZE(wddm_static_areas));
+   case DRM_PVR_DEV_QUERY_TIMESTAMP: {
+      const uint64_t now = wddm_timestamp_ns();
+      if (!args->pointer) {
+         args->size = sizeof(now);
+         return 0;
+      }
+      return query_out(args, &now, sizeof(now));
+   }
    default:
-      /* Timestamps and the Expej sync object extension. */
+      /* Expej sync object extension. */
       return -EINVAL;
    }
 }
@@ -1902,8 +1926,36 @@ static int submit_render(const struct drm_pvr_job *geometry, const struct drm_pv
 
 static int submit_compute(const struct drm_pvr_job *job)
 {
-   if (job->flags & DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP)
-      return -EOPNOTSUPP;
+   if (job->flags & DRM_PVR_SUBMIT_JOB_COMPUTE_CMD_TIMESTAMP) {
+      if (job->cmd_stream_len < 2u * sizeof(uint32_t))
+         return -EINVAL;
+      const uint32_t *ts_stream = (const uint32_t *)job_stream(job);
+      const uint32_t bo_handle = ts_stream[0];
+      const uint32_t bo_offset = ts_stream[1];
+      uint64_t wait_fence = 0;
+      int ret = jobs_wait_fence(&job, 1, 0, &wait_fence, NULL);
+      if (ret)
+         return ret;
+      if (wait_fence) {
+         uint64_t completed = 0;
+         int32_t status = SunxiWddmFenceWait(g.adapter, wait_fence, 5000u, &completed);
+         if (status)
+            return nt_errno(status);
+      }
+      const uint64_t now = wddm_timestamp_ns();
+      lock();
+      struct bo *bo = _mesa_hash_table_u64_search(g.bos, bo_handle);
+      const bool ok = bo && bo->map && (uint64_t)bo_offset + sizeof(uint64_t) <= bo->size;
+      if (ok) {
+         *(volatile uint64_t *)((uint8_t *)bo->map + bo_offset) = now;
+         MemoryBarrier();
+      }
+      unlock();
+      if (!ok)
+         return -ENOENT;
+      jobs_signal(&job, 1, 0);
+      return 0;
+   }
 
    const uint32_t job_num = p_atomic_inc_return(&g.job_num);
    struct rogue_fwif_cmd_compute cmd;
