@@ -72,9 +72,16 @@ void ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
 void D3D11FillVideoFuncs(D3D11_1DDI_VIDEODEVICEFUNCS *p);
 void SunxiVideoDestroyDevice(struct Device *pDevice);
 
-/* DxgiFns.cpp: DXGI 1.2 */
+/* DxgiFns.cpp: DXGI 1.2 / 1.3 (MPO) */
 HRESULT APIENTRY _Blt1(DXGI_DDI_ARG_BLT1 *Blt1);
 HRESULT APIENTRY _OfferResources(DXGI_DDI_ARG_OFFERRESOURCES *pOffer);
 HRESULT APIENTRY _ReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *pReclaim);
+HRESULT APIENTRY _GetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *pCaps);
+HRESULT APIENTRY _GetMultiplaneOverlayGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *pGroupCaps);
+HRESULT APIENTRY _PresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pPresent);
+HRESULT APIENTRY _Present1(DXGI_DDI_ARG_PRESENT1 *pPresent1);
+HRESULT APIENTRY _CheckPresentDurationSupport(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *pDur);
+
+extern "C" bool pvr_native_os_mpo_supported(void);
 
 #endif   /* D3D11DEVICE_H */

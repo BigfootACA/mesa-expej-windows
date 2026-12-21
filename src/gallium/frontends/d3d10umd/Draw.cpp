@@ -508,7 +508,7 @@ ResolveState(Device *pDevice)
    SunxiWddmRefreshBoundShared(pDevice);
    /* ... and the render targets this draw writes now differ from their allocation. */
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
-      if (pDevice->rt_resources[i]) {
+      if (pDevice->rt_resources[i] && !pDevice->rt_resources[i]->wddm_dirty) {
          pDevice->rt_resources[i]->wddm_dirty = true;
          SunxiWddmNoteDirtyShared(pDevice, pDevice->rt_resources[i]);
       }

@@ -37,12 +37,15 @@
 #include "State.h"
 
 #include "Debug.h"
+#include "Resource.h"
 
 #include "util/u_memory.h"
 
 
 EXTERN_C struct pipe_screen *
 d3d10_create_screen(void);
+extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
+extern "C" bool pvr_native_os_probe_removed(int fd);
 
 
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
@@ -60,7 +63,7 @@ static volatile LONG g_sharedScreenLost = 0;
 static struct {
    struct pipe_screen *screen;
    unsigned long refs;
-} g_lostScreens[8];
+} g_lostScreens[64];
 
 void
 SunxiNoteScreenLost(void)
@@ -81,14 +84,19 @@ LostScreenSlot(struct pipe_screen *screen)
 static struct pipe_screen *
 AcquireSharedScreen(void)
 {
+   struct pipe_screen *purgeScreen = NULL;
    AcquireSRWLockExclusive(&g_screenLock);
-   if (g_sharedScreen && InterlockedExchange(&g_sharedScreenLost, 0)) {
+   const bool probedLost = g_sharedScreen &&
+                           pvr_native_owns_screen(g_sharedScreen) &&
+                           pvr_native_os_probe_removed(-1);
+   if (g_sharedScreen && (InterlockedExchange(&g_sharedScreenLost, 0) || probedLost)) {
       /* No free slot: the screen is leaked (never destroyed). */
       int slot = LostScreenSlot(NULL);
       if (slot >= 0) {
          g_lostScreens[slot].screen = g_sharedScreen;
          g_lostScreens[slot].refs = g_sharedScreenRefs;
       }
+      purgeScreen = g_sharedScreen;
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: adapter lost, new screen for the next adapter\n",
                          GetCurrentProcessId());
       g_sharedScreen = NULL;
@@ -102,6 +110,8 @@ AcquireSharedScreen(void)
    }
    struct pipe_screen *s = g_sharedScreen;
    ReleaseSRWLockExclusive(&g_screenLock);
+   if (purgeScreen)
+      SunxiAliasPurgeScreen(purgeScreen);
    return s;
 }
 
@@ -115,6 +125,7 @@ ReleaseSharedScreen(struct pipe_screen *screen)
          struct pipe_screen *toDestroy = g_sharedScreen;
          g_sharedScreen = NULL;
          ReleaseSRWLockExclusive(&g_screenLock);
+         SunxiAliasPurgeScreen(toDestroy);
          toDestroy->destroy(toDestroy);
          return;
       }
@@ -134,8 +145,20 @@ ReleaseSharedScreen(struct pipe_screen *screen)
       if (slot >= 0)
          sunxi_trace_printf("SUNXI_UMD[pid=%lu]: destroying the screen of a lost adapter\n",
                             GetCurrentProcessId());
+      SunxiAliasPurgeScreen(screen);
       screen->destroy(screen);
    }
+}
+struct pipe_screen *
+SunxiAcquireSharedScreen(void)
+{
+   return AcquireSharedScreen();
+}
+
+void
+SunxiReleaseSharedScreen(struct pipe_screen *screen)
+{
+   ReleaseSharedScreen(screen);
 }
 #if 0
 static unsigned long memdbg_no = 0;
@@ -224,6 +247,7 @@ OpenAdapter10(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
 #if SUPPORT_D3D11
    case D3D11_0_DDI_INTERFACE_VERSION:
    case D3D11_1_DDI_INTERFACE_VERSION:
+   case D3DWDDM1_3_DDI_INTERFACE_VERSION:
 #endif
       break;
    default:
@@ -242,6 +266,13 @@ OpenAdapter10(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
  * The 10.x versions first: with the kill switch only they are reported,
  * exactly as before the D3D11 DDI existed here.
  */
+#if SUPPORT_D3D11
+extern "C" bool pvr_native_os_mpo_supported(void);
+#define SUNXI_NUM_D3D11_VERSIONS 3
+#else
+#define SUNXI_NUM_D3D11_VERSIONS 0
+#endif
+
 static const UINT64
 SupportedDDIInterfaceVersions[] = {
    D3D10_0_DDI_SUPPORTED,
@@ -253,25 +284,23 @@ SupportedDDIInterfaceVersions[] = {
    D3D10_1_7_DDI_SUPPORTED,
 #endif
 #if SUPPORT_D3D11
-#define SUNXI_NUM_D3D11_VERSIONS 2
    D3D11_0_DDI_SUPPORTED,
    D3D11_1_DDI_SUPPORTED,
-#else
-#define SUNXI_NUM_D3D11_VERSIONS 0
+   D3DWDDM1_3_DDI_SUPPORTED,
 #endif
 };
 
 
 #if SUPPORT_D3D11
 /*
- * Which DDI the adapter offers, looked at once per process. The D3D11 DDI
- * is offered by default; the switches below are kept for tests:
- *   environment SUNXI_D3D_DDI=11             this process gets the D3D11 DDI
- *   C:\ProgramData\sunxi\d3d11ddi present    every process started from then on
+ * Which DDI the adapter offers, looked at once per process. Both the D3D11
+ * DDI and Feature Level 11_0 / 11_1 (SunxiFl11Wanted) are offered by default
+ * since 1.0.0.646 (SM4 shaders remain on the proven TGSI path while SM5/CS/
+ * HS/DS/UAV route through DXBC->SPIR-V->NIR). Emergency kill-switches:
+ *   environment SUNXI_FL11=0                 disable FL 11_0/11_1 (fall back to 10_1)
+ *   C:\ProgramData\sunxi\nofl11 present      disable FL 11_0/11_1 globally
  *   C:\ProgramData\sunxi\d3d10ddi present    D3D10.x only, whatever else is set
- *   C:\ProgramData\sunxi\fl11 present        feature level 11_0 (SunxiFl11Wanted), which
- *   or SUNXI_FL11=1                          needs this DDI: offered as well
- * d3d10ddi is the way to back it out without reinstalling.
+ *   environment SUNXI_FL11=1 / fl11 file     force FL 11_0/11_1 on
  */
 bool
 SunxiFl11Wanted(void)
@@ -283,8 +312,10 @@ SunxiFl11Wanted(void)
       const DWORD len = GetEnvironmentVariableA("SUNXI_FL11", env, sizeof(env));
       if (len == 1)
          wanted = env[0] == '1';
+      else if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nofl11") != INVALID_FILE_ATTRIBUTES)
+         wanted = 0;
       else
-         wanted = GetFileAttributesA("C:\\ProgramData\\sunxi\\fl11") != INVALID_FILE_ATTRIBUTES;
+         wanted = 1;
       InterlockedCompareExchange(&s_wanted, wanted, -1);
    }
    return wanted != 0;
@@ -348,6 +379,8 @@ GetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
 #if SUPPORT_D3D11
    if (SunxiD3D10DdiOnly())
       count -= SUNXI_NUM_D3D11_VERSIONS;
+   else if (!pvr_native_os_mpo_supported())
+      count -= 1;
 #endif
 
    if (!puEntries) {

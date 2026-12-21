@@ -135,11 +135,12 @@ struct Device
    HANDLE hDevice;
    HANDLE hContext;
    bool has_wddm_context;
-   /* GPU engine time for the OS (Device.cpp SunxiTrackGpuWork): per WDDM node
-    * (0 = 3D, 1 = compute), the context the tracking packets go to (node 0:
-    * hContext, node 1 made at its first compute job), its command buffer and
-    * lists as the runtime last handed them out, and the newest job sequence
-    * already tracked. track_state: 0 = not decided, 1 = on, -1 = off. */
+   /* GPU engine time for the OS (Device.cpp SunxiTrackGpuWork / SunxiTrackVideoWork):
+    * per WDDM node (0=3D, 1=Compute, 2=Copy, 3=Video Decode, 4=Video Processing),
+    * the context the tracking packets go to (node 0: hContext; nodes 1..4 created
+    * lazily on first job), its command buffer and lists as the runtime last handed
+    * them out, and the newest job sequence already tracked. track_state: 0 = not
+    * decided, 1 = on, -1 = off. */
    struct {
       HANDLE hContext;
       void *pCommandBuffer;
@@ -149,13 +150,14 @@ struct Device
       uint64_t seq;
       bool own_context;   /* made for tracking: destroyed with the device */
       bool failed;
-   } track[2];
+   } track[5];
    int track_state;
    struct Resource *rt_resources[PIPE_MAX_COLOR_BUFS];
    /* Resource behind each bound shader resource view, to refresh resources
     * opened from another process (DWM sampling app/LogonUI surfaces) at
     * draw time: the runtime filters redundant SetShaderResources calls. */
    struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   unsigned sunxi_opened_srv_count;
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
    /* The view bound at each slot of srv_owner, for _RotateResourceIdentities
@@ -255,6 +257,7 @@ void SunxiNoteScreenLost(void);                 /* Adapter.cpp: next OpenAdapter
 /* Device.cpp, DDI thread, after a flush: one tracking packet per node for the
  * GPU jobs submitted since the last one (Task Manager engine time). */
 void SunxiTrackGpuWork(Device *pDevice);
+void SunxiTrackVideoWork(Device *pDevice, unsigned node, uint32_t flags, uint64_t value);
 void SunxiTrackDestroy(Device *pDevice);        /* DestroyDevice: the contexts made for tracking */
 
 

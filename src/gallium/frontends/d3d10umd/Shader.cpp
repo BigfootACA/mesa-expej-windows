@@ -537,8 +537,16 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
          srv->owner_resource->wddm_refresh_serial = pDevice->present_serial + 1;
       }
       if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
+         struct Resource *prev = pDevice->srv_owner[shader_type][Offset + i];
+         struct Resource *next = srv ? srv->owner_resource : NULL;
+         if (prev != next) {
+            if (prev && prev->wddm_opened && pDevice->sunxi_opened_srv_count)
+               pDevice->sunxi_opened_srv_count--;
+            if (next && next->wddm_opened)
+               pDevice->sunxi_opened_srv_count++;
+            pDevice->srv_owner[shader_type][Offset + i] = next;
+         }
          sampler_views[Offset + i] = sampler_view;
-         pDevice->srv_owner[shader_type][Offset + i] = srv ? srv->owner_resource : NULL;
          pDevice->srv_bound[shader_type][Offset + i] = srv;
       } else {
          if (sampler_view) {

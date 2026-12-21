@@ -276,10 +276,10 @@ _GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *GetCaps )
 
    pCaps = GetCaps->pGammaCapabilities;
 
-   pCaps->ScaleAndOffsetSupported = false;
-   pCaps->MinConvertedValue = 0.0;
-   pCaps->MaxConvertedValue = 1.0;
-   pCaps->NumGammaControlPoints = 17;
+   pCaps->ScaleAndOffsetSupported = TRUE;
+   pCaps->MinConvertedValue = 0.0f;
+   pCaps->MaxConvertedValue = 1.0f;
+   pCaps->NumGammaControlPoints = 1025;
 
    for (UINT i = 0; i < pCaps->NumGammaControlPoints; i++) {
       pCaps->ControlPointPositions[i] = (float)i / (float)(pCaps->NumGammaControlPoints - 1);
@@ -792,6 +792,134 @@ _ReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *pReclaim)
       for (UINT i = 0; i < pReclaim->Resources; ++i)
          pReclaim->pDiscarded[i] = FALSE;
    }
+   return S_OK;
+}
+
+HRESULT APIENTRY
+_GetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *pCaps)
+{
+   LOG_ENTRYPOINT();
+   if (!pCaps)
+      return E_INVALIDARG;
+   if (pCaps->VidPnSourceId == 0 && pvr_native_os_mpo_supported()) {
+      pCaps->MultiplaneOverlayCaps.MaxPlanes = 3;
+      pCaps->MultiplaneOverlayCaps.NumCapabilityGroups = 1;
+   } else {
+      pCaps->MultiplaneOverlayCaps.MaxPlanes = 1;
+      pCaps->MultiplaneOverlayCaps.NumCapabilityGroups = 0;
+   }
+   return S_OK;
+}
+
+HRESULT APIENTRY
+_GetMultiplaneOverlayGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *pGroupCaps)
+{
+   LOG_ENTRYPOINT();
+   if (!pGroupCaps || pGroupCaps->GroupIndex > 0)
+      return E_INVALIDARG;
+   pGroupCaps->MultiplaneOverlayGroupCaps.NumPlanes =
+      (pGroupCaps->VidPnSourceId == 0 && pvr_native_os_mpo_supported()) ? 3 : 1;
+   pGroupCaps->MultiplaneOverlayGroupCaps.MaxStretchFactor = 8.0f;
+   pGroupCaps->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 0.25f;
+   pGroupCaps->MultiplaneOverlayGroupCaps.OverlayCaps =
+      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB |
+      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
+      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER |
+      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_HIGH_FILTER |
+      DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_IMMEDIATE;
+   pGroupCaps->MultiplaneOverlayGroupCaps.StereoCaps = 0;
+   return S_OK;
+}
+
+HRESULT APIENTRY
+_PresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pPresent)
+{
+   LOG_ENTRYPOINT();
+   if (!pPresent || !pPresent->hDevice)
+      return E_INVALIDARG;
+   struct Device *device = CastDevice(pPresent->hDevice);
+   if (!device || !device->pipe)
+      return E_INVALIDARG;
+
+   device->pipe->flush(device->pipe, NULL, 0);
+   if (SunxiDeviceLost(device)) {
+      SunxiReportDeviceLost(device);
+      return D3DDDIERR_DEVICEREMOVED;
+   }
+   device->present_serial++;
+   if (device->has_wddm_context)
+      SunxiWddmPublishDirtyShared(device, NULL);
+
+   if (!device->has_wddm_context || !device->pDXGIBaseCallbacks ||
+       !device->pDXGIBaseCallbacks->pfnPresentMultiplaneOverlayCb)
+      return S_OK;
+
+   DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.pDXGIContext = pPresent->pDXGIContext;
+   cb.hContext = device->hContext;
+
+   const UINT planeCount = MIN2(pPresent->PresentPlaneCount,
+                                (UINT)DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS);
+   cb.AllocationInfoCount = planeCount;
+   for (UINT i = 0; i < planeCount; ++i) {
+      const DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY &pl = pPresent->pPresentPlanes[i];
+      if (!pl.Enabled || !pl.hResource) {
+         cb.AllocationInfo[i].PresentAllocation = 0;
+         cb.AllocationInfo[i].SubResourceIndex = 0;
+         continue;
+      }
+      Resource *pRes = CastResource(pl.hResource);
+      if (!pRes || !pRes->hAllocation) {
+         cb.AllocationInfo[i].PresentAllocation = 0;
+         cb.AllocationInfo[i].SubResourceIndex = 0;
+         continue;
+      }
+      if (pRes->scanout_key)
+         SunxiScanoutPresent(device, pRes);
+      SunxiWddmSyncResourceToAlloc(device, pRes);
+      cb.AllocationInfo[i].PresentAllocation = pRes->hAllocation;
+      cb.AllocationInfo[i].SubResourceIndex = pl.SubResourceIndex;
+   }
+
+   SunxiTrackGpuWork(device);
+   HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentMultiplaneOverlayCb(device->hDevice, &cb);
+   static volatile LONG s_mpoLog = 0;
+   if (FAILED(hr) || InterlockedIncrement(&s_mpoLog) <= 12) {
+      DebugPrintf("SUNXI_UMD[pid=%lu]: _PresentMultiplaneOverlay planes=%u allocs=%lu flags=0x%x hr=0x%08lx\n",
+                  GetCurrentProcessId(), pPresent->PresentPlaneCount,
+                  (unsigned long)cb.AllocationInfoCount, pPresent->Flags.Value, (unsigned long)hr);
+   }
+   return hr;
+}
+
+HRESULT APIENTRY
+_Present1(DXGI_DDI_ARG_PRESENT1 *pPresent1)
+{
+   LOG_ENTRYPOINT();
+   if (!pPresent1 || !pPresent1->phSurfacesToPresent || pPresent1->SurfacesToPresent == 0)
+      return E_INVALIDARG;
+   DXGI_DDI_ARG_PRESENT p;
+   memset(&p, 0, sizeof(p));
+   p.hDevice = pPresent1->hDevice;
+   p.hSurfaceToPresent = pPresent1->phSurfacesToPresent[0].hSurface;
+   p.SrcSubResourceIndex = pPresent1->phSurfacesToPresent[0].SubResourceIndex;
+   p.hDstResource = pPresent1->hDstResource;
+   p.DstSubResourceIndex = pPresent1->DstSubResourceIndex;
+   p.pDXGIContext = pPresent1->pDXGIContext;
+   p.Flags = pPresent1->Flags;
+   p.FlipInterval = pPresent1->FlipInterval;
+   return _Present(&p);
+}
+
+HRESULT APIENTRY
+_CheckPresentDurationSupport(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *pDur)
+{
+   LOG_ENTRYPOINT();
+   if (!pDur)
+      return E_INVALIDARG;
+   pDur->ClosestSmallerDuration = 0;
+   pDur->ClosestLargerDuration = 0;
    return S_OK;
 }
 #endif

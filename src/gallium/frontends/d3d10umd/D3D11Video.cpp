@@ -1163,6 +1163,8 @@ VideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode, 
  * traced and leaves the device alone; only a lack of memory is reported to
  * the runtime.
  */
+extern "C" uint64_t pvr_native_os_track_seq(unsigned node);
+
 static void APIENTRY
 VideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
 {
@@ -1210,6 +1212,8 @@ VideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
       target.resource = res->resource;
       target.slice = ov->slice;
 
+      LARGE_INTEGER decT0 = {};
+      QueryPerformanceCounter(&decT0);
       if (d->vp9)
          r = sunxi_dxva_vp9_decode(d->vp9, surfaces, count, &d->pp_vp9,
                                    reinterpret_cast<const DXVA_Slice_VPx_Short *>(d->slices), d->slice_count,
@@ -1241,6 +1245,17 @@ VideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
          r = sunxi_dxva_h264_decode(d->dec, &target, surfaces, count, &d->pp,
                                     d->have_qm ? &d->qm : NULL, d->slices, d->slice_count,
                                     d->bitstream, d->bitstream_size);
+      if (r == SUNXI_DXVA_OK) {
+         LARGE_INTEGER decT1 = {}, decFreq = {};
+         QueryPerformanceCounter(&decT1);
+         QueryPerformanceFrequency(&decFreq);
+         uint64_t decUs = decFreq.QuadPart
+            ? (uint64_t)((decT1.QuadPart - decT0.QuadPart) * 1000000LL / decFreq.QuadPart)
+            : 1000ULL;
+         if (decUs < 200ULL)
+            decUs = 200ULL;
+         SunxiTrackVideoWork(pDevice, 3u, SUNXI_GPU_TRACK_FLAG_DURATION_US, decUs);
+      }
    }
    SunxiRecordStatus(d, r);
 
@@ -2587,6 +2602,9 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
 {
    Device *pDevice = CastDevice(hDevice);
    SunxiVideoProcessor *vp = CastVp(hProcessor);
+   LARGE_INTEGER vpT0 = {};
+   QueryPerformanceCounter(&vpT0);
+   const uint64_t vpSeqBefore = pvr_native_os_track_seq(0u);
    SunxiVpOutputView *ov = CastVpOutputView(hOutputView);
 
    if (SunxiDeviceLost(pDevice)) {
@@ -2798,6 +2816,23 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
    /* The target now differs from its allocation, as after a draw. */
    dstRes->wddm_dirty = true;
    SunxiWddmNoteDirtyShared(pDevice, dstRes);
+   if (pDevice->pipe) {
+      pDevice->pipe->flush(pDevice->pipe, NULL, PIPE_FLUSH_ASYNC);
+      const uint64_t vpSeqAfter = pvr_native_os_track_seq(0u);
+      if (vpSeqAfter > vpSeqBefore) {
+         SunxiTrackVideoWork(pDevice, 4u, 0u, vpSeqAfter);
+      } else {
+         LARGE_INTEGER vpT1 = {}, vpFreq = {};
+         QueryPerformanceCounter(&vpT1);
+         QueryPerformanceFrequency(&vpFreq);
+         uint64_t vpUs = vpFreq.QuadPart
+            ? (uint64_t)((vpT1.QuadPart - vpT0.QuadPart) * 1000000LL / vpFreq.QuadPart)
+            : 500ULL;
+         if (vpUs < 200ULL)
+            vpUs = 200ULL;
+         SunxiTrackVideoWork(pDevice, 4u, SUNXI_GPU_TRACK_FLAG_DURATION_US, vpUs);
+      }
+   }
    return S_OK;
 }
 

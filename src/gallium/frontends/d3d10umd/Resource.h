@@ -93,6 +93,12 @@ void APIENTRY ResourceUpdateSubResourceUP(
    UINT DstSubResource, __in_opt const D3D10_DDI_BOX *pDstBox,
    __in const void *pSysMemUP, UINT RowPitch, UINT DepthPitch);
 
+void ResourceUpdateSubResourceUPWithFlags(
+   D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
+   UINT DstSubResource, __in_opt const D3D10_DDI_BOX *pDstBox,
+   __in const void *pSysMemUP, UINT RowPitch, UINT DepthPitch,
+   UINT CopyFlags);
+
 struct Device;
 struct Resource;
 
@@ -120,5 +126,6 @@ void SunxiWddmPublishDirtyShared(struct Device *pDevice, struct Resource *pExcep
 void SunxiWddmForgetDirtyShared(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmMakeResident(struct Device *pDevice, D3DKMT_HANDLE hAllocation);
 void SunxiWddmRotateIdentities(struct Resource *const *resources, unsigned count);
+void SunxiAliasPurgeScreen(struct pipe_screen *screen);
 
 #endif   /* RESOURCE_H */

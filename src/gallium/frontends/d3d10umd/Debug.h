@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include "util/u_debug.h"
+#include "util/sunxi_trace.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -95,9 +96,11 @@ SunxiFrameTicks(void)
 #ifdef __cplusplus
 struct SunxiFrameTimer {
    enum SunxiFrameStage stage;
+   bool active;
    LONG64 start;
-   explicit SunxiFrameTimer(enum SunxiFrameStage s) : stage(s), start(SunxiFrameTicks()) {}
-   ~SunxiFrameTimer() { SunxiFrameTimeAdd(stage, SunxiFrameTicks() - start); }
+   explicit SunxiFrameTimer(enum SunxiFrameStage s)
+      : stage(s), active(sunxi_trace_enabled()), start(active ? SunxiFrameTicks() : 0) {}
+   ~SunxiFrameTimer() { if (active) SunxiFrameTimeAdd(stage, SunxiFrameTicks() - start); }
 };
 #endif
 

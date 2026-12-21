@@ -36,6 +36,15 @@ typedef UINT64 sunxi_u64_t;
  * SUNXI_WDDM_SHARE_ESC_GDIPAGES for a zero-copy import of its pages.
  */
 #define SUNXI_WDDM_ALLOC_GDI         (1u << 6)
+/*
+ * Mesa winsys D3DKMT VidMm-backed BO (TODO #43): share_token carries a
+ * per-process VidMm token (bit 62 set, bit 63 clear). KMD captures its leaf
+ * PFNs in WddmUpdatePageTable and exposes them to SunxiGpuEscBoCreate with
+ * SUNXI_GPU_BO_FLAG_VIDMM_TOKEN (zero duplicate physical pages, full Windows
+ * VidMm / Task Manager GPU memory accounting).
+ */
+#define SUNXI_WDDM_ALLOC_MESA_BO     (1u << 7)
+#define SUNXI_WDDM_ALLOC_CACHED      (1u << 8)
 
 typedef struct SUNXI_WDDM_ALLOC_PRIV {
     sunxi_u32_t magic;
@@ -98,6 +107,9 @@ typedef struct SUNXI_WDDM_ALLOC_PRIV {
  * blt read it in the last one (flip-model presents: DWM composes from the
  * imported BO). A producer of a non-primary surface may skip the store. */
 #define SUNXI_WDDM_SHARE_REPLY_NO_BLT (1u << 4)
+/* QUERY pitch=3 (1.0.0.517): this token is bound into g_Scanout for DE352
+ * hardware MPO overlay scanout, so producer must finish GPU work on CPU. */
+#define SUNXI_WDDM_SHARE_REPLY_MPO_SCANOUT (1u << 5)
 #define SUNXI_WDDM_SHARE_ESC_MAGIC   0x53584750u /* == SUNXI_GPU_UAPI_MAGIC 'SXGP' */
 #define SUNXI_WDDM_SHARE_ESC_VERSION 1u
 #define SUNXI_WDDM_SHARE_ESC_WRITE   22u

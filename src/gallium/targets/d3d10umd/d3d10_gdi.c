@@ -42,6 +42,7 @@
 #include "imagination/gallium/pvr_native_screen.h"
 int pvr_native_os_open(void);
 int pvr_native_os_close(int fd);
+void pvr_native_os_dll_detach(void);
 #endif
 #include "sw/gdi/gdi_sw_winsys.h"
 
@@ -83,9 +84,12 @@ BOOL WINAPI
 DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
    (void)hinstDLL;
-   (void)lpvReserved;
    if (fdwReason == DLL_PROCESS_ATTACH) {
       signal(SIGABRT, sunxi_sigabrt_handler);
+   } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == NULL) {
+#ifdef GALLIUM_POWERVR
+      pvr_native_os_dll_detach();
+#endif
    }
    return TRUE;
 }

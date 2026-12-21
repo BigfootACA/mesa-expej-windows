@@ -147,6 +147,8 @@ CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,                          // IN
  * ----------------------------------------------------------------------
  */
 
+extern "C" int pvr_native_os_process_gpu_priority(void);
+
 HRESULT APIENTRY
 CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
              __in D3D10DDIARG_CREATEDEVICE *pCreateData) // IN
@@ -175,7 +177,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       break;
 #if SUPPORT_D3D11
    case D3D11_0_DDI_INTERFACE_VERSION:
-   case D3D11_1_DDI_INTERFACE_VERSION: {
+   case D3D11_1_DDI_INTERFACE_VERSION:
+   case D3DWDDM1_3_DDI_INTERFACE_VERSION: {
       /* Only offered without the kill switch (GetSupportedVersions), and
        * only for 3D pipeline levels 10_0 / 10_1, plus 11_0 when GetCaps
        * advertised it (SunxiLevel11Supported). */
@@ -216,7 +219,10 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    AcquireSRWLockExclusive(&g_ctxCreateLock);
    FormatSetScreen(screen);
 
-   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   const int gpuPrio = pvr_native_os_process_gpu_priority();
+   const unsigned ctxFlags = (gpuPrio > 0) ? PIPE_CONTEXT_HIGH_PRIORITY
+                           : (gpuPrio < 0) ? PIPE_CONTEXT_LOW_PRIORITY : 0u;
+   struct pipe_context *pipe = screen->context_create(screen, NULL, ctxFlags);
    ReleaseSRWLockExclusive(&g_ctxCreateLock);
    const ULONGLONG contextDone = GetTickCount64();
    if (!pipe) {
@@ -694,6 +700,7 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
  */
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
 extern "C" bool pvr_native_os_track_supported(void);
+extern "C" bool pvr_native_os_video_nodes_supported(void);
 extern "C" uint64_t pvr_native_os_track_seq(unsigned node);
 
 static void
@@ -743,7 +750,7 @@ SunxiTrackGpuWork(Device *pDevice)
    if (pDevice->track_state < 0)
       return;
 
-   for (unsigned node = 0; node < ARRAY_SIZE(pDevice->track); node++) {
+   for (unsigned node = 0; node < 3u; node++) {
       auto &t = pDevice->track[node];
       const uint64_t seq = pvr_native_os_track_seq(node);
       if (seq < t.seq)
@@ -782,6 +789,64 @@ SunxiTrackGpuWork(Device *pDevice)
       t.PatchLocationListSize = render.NewPatchLocationListSize;
       t.seq = seq;
    }
+}
+
+void
+SunxiTrackVideoWork(Device *pDevice, unsigned node, uint32_t flags, uint64_t value)
+{
+   if (!pDevice || !pDevice->has_wddm_context || !pDevice->KTCallbacks.pfnRenderCb || !pDevice->pipe)
+      return;
+   if (node < 3u || node >= ARRAY_SIZE(pDevice->track) || !value)
+      return;
+   if (pDevice->track_state == 0) {
+      pDevice->track_state =
+         pvr_native_owns_screen(pDevice->pipe->screen) && pvr_native_os_track_supported() ? 1 : -1;
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: tracking packets %s\n", GetCurrentProcessId(),
+                         pDevice->track_state > 0 ? "on" : "off");
+   }
+   if (pDevice->track_state < 0 || !pvr_native_os_video_nodes_supported())
+      return;
+
+   auto &t = pDevice->track[node];
+   if (t.failed)
+      return;
+   if (!(flags & SUNXI_GPU_TRACK_FLAG_DURATION_US)) {
+      if (value < t.seq)
+         t.seq = 0;
+      if (value == t.seq)
+         return;
+   }
+   if (!t.hContext && !SunxiTrackContext(pDevice, node)) {
+      t.failed = true;
+      return;
+   }
+   if (!t.pCommandBuffer || t.CommandBufferSize < sizeof(SUNXI_GPU_TRACK_CMD)) {
+      SunxiTrackLog("no command buffer", node, E_FAIL);
+      t.failed = true;
+      return;
+   }
+   const SUNXI_GPU_TRACK_CMD cmd = { SUNXI_GPU_TRACK_MAGIC, flags, value };
+   memcpy(t.pCommandBuffer, &cmd, sizeof(cmd));
+   D3DDDICB_RENDER render;
+   memset(&render, 0, sizeof(render));
+   render.CommandLength = sizeof(cmd);
+   render.CommandOffset = 0;
+   render.NewCommandBufferSize = t.CommandBufferSize;
+   render.NewAllocationListSize = t.AllocationListSize;
+   render.NewPatchLocationListSize = t.PatchLocationListSize;
+   render.hContext = t.hContext;
+   const HRESULT hr = pDevice->KTCallbacks.pfnRenderCb(pDevice->hDevice, &render);
+   if (FAILED(hr)) {
+      SunxiTrackLog("pfnRenderCb failed, off for this device", node, hr);
+      t.failed = true;
+      return;
+   }
+   t.pCommandBuffer = render.pNewCommandBuffer;
+   t.CommandBufferSize = render.NewCommandBufferSize;
+   t.AllocationListSize = render.NewAllocationListSize;
+   t.PatchLocationListSize = render.NewPatchLocationListSize;
+   if (!(flags & SUNXI_GPU_TRACK_FLAG_DURATION_US))
+      t.seq = value;
 }
 
 void
@@ -972,6 +1037,15 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
    *pFormatCaps = 0;
 
+   if (Format == DXGI_FORMAT_NV12) {
+      *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+#if SUPPORT_D3D11
+      if (pvr_native_os_mpo_supported())
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+#endif
+      return;
+   }
+
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
@@ -1020,6 +1094,15 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
                                    PIPE_BIND_DEPTH_STENCIL) &&
        SunxiMsaaFamily4x(screen, Format))
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+
+#if SUPPORT_D3D11
+   if (pvr_native_os_mpo_supported() &&
+       (Format == DXGI_FORMAT_B8G8R8A8_UNORM || Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+        Format == DXGI_FORMAT_R8G8B8A8_UNORM || Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+        Format == DXGI_FORMAT_B5G6R5_UNORM)) {
+      *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+   }
+#endif
 
    /* SUNXI_FMTLOG in the environment logs every answer, to compare drivers. */
    static int s_fmtLog = -1;

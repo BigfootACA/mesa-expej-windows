@@ -34,6 +34,14 @@ _dxbc_spv_files = files(
   _dxbc_spv_root / 'dxbc/dxbc_signature.cpp',
   _dxbc_spv_root / 'dxbc/dxbc_types.cpp',
 
+  _dxbc_spv_root / 'sm3/sm3_converter.cpp',
+  _dxbc_spv_root / 'sm3/sm3_disasm.cpp',
+  _dxbc_spv_root / 'sm3/sm3_io_map.cpp',
+  _dxbc_spv_root / 'sm3/sm3_parser.cpp',
+  _dxbc_spv_root / 'sm3/sm3_registers.cpp',
+  _dxbc_spv_root / 'sm3/sm3_resources.cpp',
+  _dxbc_spv_root / 'sm3/sm3_types.cpp',
+
   _dxbc_spv_root / 'ir/ir.cpp',
   _dxbc_spv_root / 'ir/ir_builder.cpp',
   _dxbc_spv_root / 'ir/ir_divergence.cpp',
@@ -79,15 +87,88 @@ libdxbc_spv = static_library(
   build_by_default : false,
 )
 
-# DXBC -> SPIR-V -> NIR. No Windows headers, so that it builds on the host
+# Optional dxil-spirv (MIT, https://github.com/HansKristian-Work/dxil-spirv):
+# SM 6.0+ DXIL -> SPIR-V -> NIR for D3D12 (SunxiPvrD12Bridge).
+_dxil_spv_root = meson.project_source_root() / '..' / 'dxil-spirv'
+_dxil_spv_libs = []
+_dxil_spv_defs = []
+if fs.is_file(_dxil_spv_root / 'dxil_spirv_c.cpp')
+  _dxil_spv_defs = ['-DHAVE_DXIL_SPIRV', '-I' + _dxil_spv_root]
+  libdxil_spv = static_library(
+    'dxil_spv',
+    files(
+      _dxil_spv_root / 'dxil_spirv_c.cpp',
+      _dxil_spv_root / 'third_party/bc-decoder/llvm_decoder.cpp',
+      _dxil_spv_root / 'third_party/glslang-spirv/SpvBuilder.cpp',
+      _dxil_spv_root / 'bc/value.cpp',
+      _dxil_spv_root / 'bc/instruction.cpp',
+      _dxil_spv_root / 'bc/function.cpp',
+      _dxil_spv_root / 'bc/context.cpp',
+      _dxil_spv_root / 'bc/type.cpp',
+      _dxil_spv_root / 'bc/module.cpp',
+      _dxil_spv_root / 'bc/metadata.cpp',
+      _dxil_spv_root / 'bc/disassembler.cpp',
+      _dxil_spv_root / 'bc/module_dxbc_stub.cpp',
+      _dxil_spv_root / 'spirv_module.cpp',
+      _dxil_spv_root / 'descriptor_qa.cpp',
+      _dxil_spv_root / 'spirv_module_instrumentation.cpp',
+      _dxil_spv_root / 'memory_stream.cpp',
+      _dxil_spv_root / 'llvm_bitcode_parser.cpp',
+      _dxil_spv_root / 'dxil_converter.cpp',
+      _dxil_spv_root / 'cfg_structurizer.cpp',
+      _dxil_spv_root / 'cfg_structurizer_debug.cpp',
+      _dxil_spv_root / 'cfg_structurizer_operations.cpp',
+      _dxil_spv_root / 'cfg_structurizer_passes.cpp',
+      _dxil_spv_root / 'cfg_structurizer_traversal.cpp',
+      _dxil_spv_root / 'node_pool.cpp',
+      _dxil_spv_root / 'node.cpp',
+      _dxil_spv_root / 'dxil_parser.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_ags.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_nvapi.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_common.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_resources.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_compute.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_arithmetic.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_pixel_ops.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_geometry.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_tessellation.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_waveops.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_sampling.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_buffer.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_ray_tracing.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_mesh.cpp',
+      _dxil_spv_root / 'opcodes/dxil/dxil_workgraph.cpp',
+      _dxil_spv_root / 'opcodes/opcodes_llvm_builtins.cpp',
+      _dxil_spv_root / 'opcodes/opcodes_dxil_builtins.cpp',
+      _dxil_spv_root / 'util/thread_local_allocator.cpp',
+      _dxil_spv_root / 'debug/logging.cpp',
+    ),
+    cpp_args : [
+      '-DAMD_EXTENSIONS', '-DHAVE_LLVMBC', '-DNOMINMAX', '-fno-exceptions',
+      '-I' + _dxil_spv_root,
+      '-I' + (_dxil_spv_root / 'bc'),
+      '-I' + (_dxil_spv_root / 'debug'),
+      '-I' + (_dxil_spv_root / 'util'),
+      '-I' + (_dxil_spv_root / 'third_party/bc-decoder'),
+      '-I' + (_dxil_spv_root / 'third_party/glslang-spirv'),
+      '-I' + (_dxil_spv_root / 'third_party/spirv-headers/include/spirv/unified1'),
+    ],
+    override_options : ['cpp_std=c++14', 'warning_level=0'],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  _dxil_spv_libs = [libdxil_spv]
+endif
+
+# DXBC / DXIL -> SPIR-V -> NIR. No Windows headers, so that it builds on the host
 # for the test in tests/ as well.
 libd3d10umd_dxbc_nir = static_library(
   'd3d10umd_dxbc_nir',
-  files('DxbcNir.cpp'),
-  cpp_args : _c_args_d3d10umd + cpp.get_supported_arguments('-Wno-unused-private-field'),
+  files('DxbcNir.cpp', 'Sm3Nir.cpp'),
+  cpp_args : _c_args_d3d10umd + _dxil_spv_defs + cpp.get_supported_arguments('-Wno-unused-private-field'),
   override_options : ['cpp_std=c++17'],
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_dxbc_spv],
-  link_with : libdxbc_spv,
+  link_with : [libdxbc_spv] + _dxil_spv_libs,
   dependencies : [idep_nir, idep_vtn],
   build_by_default : false,
 )
@@ -100,6 +181,9 @@ if host_machine.system() == 'windows'
     'd3d10umd',
     files(
       'Adapter.cpp',
+      'D3D9Adapter.cpp',
+      'D3D9Device.cpp',
+      'D3D9Video.cpp',
       'D3D11Device.cpp',
       'D3D11Video.cpp',
       'Debug.cpp',
@@ -114,6 +198,7 @@ if host_machine.system() == 'windows'
       'Resource.cpp',
       'Shader.cpp',
       'SunxiPvrD12Bridge.cpp',
+      'SunxiPvrOpenClBridge.cpp',
       'ShaderDump.cpp',
       'ShaderParse.c',
       'ShaderTGSI.c',
@@ -158,8 +243,8 @@ if host_machine.system() == 'windows'
     include_directories : [
       inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
     ],
-    link_with : [libd3d10umd_dxbc_nir, libdxbc_spv],
-    dependencies: [idep_mesautilformat, idep_nir_headers],
+    link_with : [libd3d10umd_dxbc_nir, libdxbc_spv] + _dxil_spv_libs,
+    dependencies: [idep_mesautilformat, idep_nir_headers, idep_vtn],
   )
 endif
 

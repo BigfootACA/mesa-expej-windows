@@ -132,7 +132,8 @@ bool
 SunxiIsD3D11Interface(UINT Interface)
 {
    return Interface == D3D11_0_DDI_INTERFACE_VERSION ||
-          Interface == D3D11_1_DDI_INTERFACE_VERSION;
+          Interface == D3D11_1_DDI_INTERFACE_VERSION ||
+          Interface == D3DWDDM1_3_DDI_INTERFACE_VERSION;
 }
 
 
@@ -269,6 +270,8 @@ CheckFormatSupport11(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pFormat
                       D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
                       D3D11_1DDI_FORMAT_SUPPORT_VIDEO_ENCODER;
 #endif
+      if (pvr_native_os_mpo_supported())
+         *pFormatCaps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
       return;
    }
    if (Format == DXGI_FORMAT_P010) {
@@ -694,14 +697,42 @@ ClearView11_1(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID *hVie
 
 
 /*
- * Discard (D3D11.1 DiscardResource / DiscardView): the contents may be
- * dropped. Keeping them is always correct; a tiler could skip the load of
- * the tile memory here, which the PowerVR driver is not told yet.
+ * Discard (D3D11.1 DiscardResource / DiscardView): tell the PowerVR TBDR
+ * driver to drop pending depth/stencil writeback to DRAM (native_invalidate_resource)
+ * on whole-resource / whole-view discards.
  */
 static void APIENTRY
 Discard11_1(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType, VOID *hResourceOrView,
             const D3D10_DDI_RECT *pRects, UINT NumRects)
 {
+   (void)pRects;
+   if (!hResourceOrView || NumRects != 0u)
+      return;
+   Device *pDevice = CastDevice(hDevice);
+   if (!pDevice || !pDevice->pipe || !pDevice->pipe->invalidate_resource)
+      return;
+   struct pipe_resource *res = NULL;
+   switch (HandleType) {
+   case D3D10DDI_HT_DEPTHSTENCILVIEW: {
+      auto *dsv = static_cast<DepthStencilView *>(hResourceOrView);
+      res = dsv->surface.texture;
+      break;
+   }
+   case D3D10DDI_HT_RESOURCE: {
+      auto *r = static_cast<Resource *>(hResourceOrView);
+      res = r->resource;
+      break;
+   }
+   case D3D10DDI_HT_RENDERTARGETVIEW: {
+      auto *rtv = static_cast<RenderTargetView *>(hResourceOrView);
+      res = rtv->surface.texture;
+      break;
+   }
+   default:
+      break;
+   }
+   if (res)
+      pDevice->pipe->invalidate_resource(pDevice->pipe, res);
 }
 
 
@@ -727,8 +758,8 @@ ResourceUpdateSubResourceUP11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDs
                                 const VOID *pSysMemUP, UINT RowPitch, UINT DepthPitch,
                                 UINT CopyFlags)
 {
-   ResourceUpdateSubResourceUP(hDevice, hDstResource, DstSubResource, pDstBox, pSysMemUP,
-                               RowPitch, DepthPitch);
+   ResourceUpdateSubResourceUPWithFlags(hDevice, hDstResource, DstSubResource, pDstBox,
+                                        pSysMemUP, RowPitch, DepthPitch, CopyFlags);
 }
 
 
@@ -792,18 +823,19 @@ CalcPrivateRasterizerStateSize11_1(D3D10DDI_HDEVICE hDevice,
 }
 
 
-/* ForcedSampleCount (target-independent rasterization): 1 rasterizes with one
- * sample, which is what every non-MSAA target does anyway (DWM's Direct2D
- * asks for it on the D3D11 DDI and lost its device over the refusal: the
- * desktop restarted DWM every few seconds). Larger counts are refused. */
+/* ForcedSampleCount (target-independent rasterization): D3D11.1 FL 11_1
+ * (Windows 11 DWM / Direct2D / ShellHost) requires ForcedSampleCount in
+ * {0, 1, 4, 8, 16} on non-MSAA targets. Accept all spec-valid TIR counts
+ * (rasterized cleanly) and refuse invalid counts. */
 static void APIENTRY
 CreateRasterizerState11_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_RASTERIZER_DESC *pRasterizerDesc,
                           D3D10DDI_HRASTERIZERSTATE hRasterizerState,
                           D3D10DDI_HRTRASTERIZERSTATE hRTRasterizerState)
 {
-   if (pRasterizerDesc->ForcedSampleCount > 1) {
+   const UINT fsc = pRasterizerDesc->ForcedSampleCount;
+   if (fsc != 0 && fsc != 1 && fsc != 4 && fsc != 8 && fsc != 16) {
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateRasterizerState11_1 refused: forced sample count %u\n",
-                         GetCurrentProcessId(), pRasterizerDesc->ForcedSampleCount);
+                         GetCurrentProcessId(), fsc);
       memset(CastRasterizerState(hRasterizerState), 0, sizeof(RasterizerState));
       SetError(hDevice, E_INVALIDARG);
       return;
@@ -2170,11 +2202,87 @@ D3D11_1RetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 SubDeviceID, SIZE_T Pa
 }
 
 
+static void APIENTRY
+RelocateDeviceFuncsWddm1_3(D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_DEVICEFUNCS *pFuncs)
+{
+   (void)hDevice;
+   (void)pFuncs;
+}
+
+static void APIENTRY
+CheckMultisampleQualityLevelsWddm1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
+                                     UINT SampleCount, UINT Flags, UINT *pNumQualityLevels)
+{
+   if (Flags & D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE) {
+      if (pNumQualityLevels) *pNumQualityLevels = 0;
+      return;
+   }
+   CheckMultisampleQualityLevels(hDevice, Format, SampleCount, pNumQualityLevels);
+}
+
+static void APIENTRY
+UpdateTileMappingsStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT,
+                       const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *,
+                       const D3DWDDM1_3DDI_TILE_REGION_SIZE *, D3D10DDI_HRESOURCE,
+                       UINT, const UINT *, const UINT *, const UINT *, UINT) {}
+static void APIENTRY
+CopyTileMappingsStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
+                     const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *, D3D10DDI_HRESOURCE,
+                     const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *,
+                     const D3DWDDM1_3DDI_TILE_REGION_SIZE *, UINT) {}
+static void APIENTRY
+CopyTilesStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
+              const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *,
+              const D3DWDDM1_3DDI_TILE_REGION_SIZE *, D3D10DDI_HRESOURCE, UINT64, UINT) {}
+static void APIENTRY
+UpdateTilesStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
+                const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *,
+                const D3DWDDM1_3DDI_TILE_REGION_SIZE *, const VOID *, UINT) {}
+static void APIENTRY
+TiledResourceBarrierStub(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, VOID *,
+                         D3D11DDI_HANDLETYPE, VOID *) {}
+static void APIENTRY
+GetMipPackingStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT *pNumPackedMips, UINT *pNumTiles)
+{
+   if (pNumPackedMips) *pNumPackedMips = 0;
+   if (pNumTiles) *pNumTiles = 0;
+}
+static void APIENTRY
+ResizeTilePoolStub(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT64) {}
+static void APIENTRY
+SetMarkerStub(D3D10DDI_HDEVICE) {}
+static void APIENTRY
+SetMarkerModeStub(D3D10DDI_HDEVICE, D3DWDDM1_3DDI_MARKER_TYPE, UINT) {}
+
+static void
+FillD3DWddm1_3DeviceFuncs(D3DWDDM1_3DDI_DEVICEFUNCS *p)
+{
+   static_assert(offsetof(D3DWDDM1_3DDI_DEVICEFUNCS, pfnClearView) ==
+                 offsetof(D3D11_1DDI_DEVICEFUNCS, pfnClearView),
+                 "D3DWDDM1_3DDI_DEVICEFUNCS prefix must match D3D11_1DDI_DEVICEFUNCS");
+   FillD3D11_1DeviceFuncs(reinterpret_cast<D3D11_1DDI_DEVICEFUNCS *>(p));
+   p->pfnRelocateDeviceFuncs = RelocateDeviceFuncsWddm1_3;
+   p->pfnCheckMultisampleQualityLevels = CheckMultisampleQualityLevelsWddm1_3;
+   p->pfnUpdateTileMappings = UpdateTileMappingsStub;
+   p->pfnCopyTileMappings = CopyTileMappingsStub;
+   p->pfnCopyTiles = CopyTilesStub;
+   p->pfnUpdateTiles = UpdateTilesStub;
+   p->pfnTiledResourceBarrier = TiledResourceBarrierStub;
+   p->pfnGetMipPacking = GetMipPackingStub;
+   p->pfnResizeTilePool = ResizeTilePoolStub;
+   p->pfnSetMarker = SetMarkerStub;
+   p->pfnSetMarkerMode = SetMarkerModeStub;
+}
+
 void
 D3D11FillDeviceFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData)
 {
    SunxiInitLevel11(CastDevice(pCreateData->hDrvDevice), pCreateData);
-   if (pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION) {
+   if (pCreateData->Interface == D3DWDDM1_3_DDI_INTERFACE_VERSION) {
+      FillD3DWddm1_3DeviceFuncs(pCreateData->pWDDM1_3DeviceFuncs);
+      if (pCreateData->ppfnRetrieveSubObject)
+         *pCreateData->ppfnRetrieveSubObject = SUNXI_D3D11_VIDEO ? D3D11_1RetrieveSubObject : NULL;
+   } else if (pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION) {
       FillD3D11_1DeviceFuncs(pCreateData->p11_1DeviceFuncs);
       if (pCreateData->ppfnRetrieveSubObject)
          *pCreateData->ppfnRetrieveSubObject = SUNXI_D3D11_VIDEO ? D3D11_1RetrieveSubObject : NULL;
@@ -2214,7 +2322,24 @@ D3D11FillDxgiFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData)
       pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource = _ResolveSharedResource;
    }
 
-   if (IS_DXGI1_2_BASE_FUNCTIONS(Interface, Version)) {
+   if (IS_DXGI1_3_BASE_FUNCTIONS(Interface, Version)) {
+      DXGI1_3_DDI_BASE_FUNCTIONS *p13 = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions4;
+      p13->pfnResolveSharedResource = _ResolveSharedResource;
+      p13->pfnBlt1 = _Blt1;
+      p13->pfnOfferResources = _OfferResources;
+      p13->pfnReclaimResources = _ReclaimResources;
+      if (pvr_native_os_mpo_supported()) {
+         p13->pfnGetMultiplaneOverlayCaps = _GetMultiplaneOverlayCaps;
+         p13->pfnGetMultiplaneOverlayGroupCaps = _GetMultiplaneOverlayGroupCaps;
+         p13->pfnPresentMultiplaneOverlay = _PresentMultiplaneOverlay;
+      } else {
+         p13->pfnGetMultiplaneOverlayCaps = NULL;
+         p13->pfnGetMultiplaneOverlayGroupCaps = NULL;
+         p13->pfnPresentMultiplaneOverlay = NULL;
+      }
+      p13->pfnPresent1 = _Present1;
+      p13->pfnCheckPresentDurationSupport = _CheckPresentDurationSupport;
+   } else if (IS_DXGI1_2_BASE_FUNCTIONS(Interface, Version)) {
       DXGI1_2_DDI_BASE_FUNCTIONS *p12 = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions3;
       p12->pfnBlt1 = _Blt1;
       p12->pfnOfferResources = _OfferResources;
@@ -2229,11 +2354,13 @@ D3D11FillDxgiFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData)
 
    static LONG s_log = 0;
    if (InterlockedIncrement(&s_log) <= 4) {
-      DebugPrintf("SUNXI_UMD[pid=%lu]: D3D11 DDI 0x%08x version 0x%08x: DXGI %s, pipeline level %u\n",
+      DebugPrintf("SUNXI_UMD[pid=%lu]: D3D11 DDI 0x%08x version 0x%08x: DXGI %s, pipeline level %u, mpo %d\n",
                   GetCurrentProcessId(), Interface, Version,
+                  IS_DXGI1_3_BASE_FUNCTIONS(Interface, Version) ? "1.3" :
                   IS_DXGI1_2_BASE_FUNCTIONS(Interface, Version) ? "1.2" :
                   IS_DXGI1_1_BASE_FUNCTIONS(Interface, Version) ? "1.1" : "1.0",
-                  (unsigned)D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags));
+                  (unsigned)D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pCreateData->Flags),
+                  pvr_native_os_mpo_supported() ? 1 : 0);
    }
 }
 

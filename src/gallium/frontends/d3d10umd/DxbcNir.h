@@ -123,6 +123,10 @@ struct dxbc_nir_bindings {
 struct nir_shader *
 dxbc_nir_translate(const struct dxbc_nir_input *in, char *why, size_t why_size);
 
+struct nir_shader *
+dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
+                   char *why, size_t why_size);
+
 /*
  * Copy the tessellator state of a hull shader (tcs) into a domain shader
  * (tes), where a Gallium driver reads it: domain if the domain shader has

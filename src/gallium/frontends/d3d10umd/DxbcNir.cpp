@@ -52,9 +52,14 @@
 #include "util/os_misc.h"
 #include "util/ralloc.h"
 
+#ifdef HAVE_DXIL_SPIRV
+#include "dxil_spirv_c.h"
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "sunxi_float64_spv.h"
 
 using namespace dxbc_spv;
 
@@ -1173,9 +1178,86 @@ round_pow2_tess_level(nir_builder *b, nir_intrinsic_instr *intr, void *)
    return true;
 }
 
+static unsigned
+lower_fp16_alu_bit_size(const nir_instr *instr, void * /*data*/)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info &info = nir_op_infos[alu->op];
+   if (info.is_conversion || nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_bcsel)
+      return 0;
+   if (alu->def.bit_size == 16 &&
+       nir_alu_type_get_base_type(info.output_type) == nir_type_float &&
+       !nir_alu_type_get_type_size(info.output_type))
+      return 32;
+   for (unsigned i = 0; i < info.num_inputs; i++) {
+      if (nir_src_bit_size(alu->src[i].src) == 16 &&
+          nir_alu_type_get_base_type(info.input_types[i]) == nir_type_float &&
+          !nir_alu_type_get_type_size(info.input_types[i]))
+         return 32;
+   }
+   return 0;
+}
+
+static bool
+shader_uses_float64(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            const nir_op_info &info = nir_op_infos[alu->op];
+            if (alu->def.bit_size == 64 &&
+                nir_alu_type_get_base_type(info.output_type) == nir_type_float)
+               return true;
+            for (unsigned i = 0; i < info.num_inputs; i++) {
+               if (nir_src_bit_size(alu->src[i].src) == 64 &&
+                   nir_alu_type_get_base_type(info.input_types[i]) == nir_type_float)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static const nir_shader *
+get_softfp64_nir(const nir_shader_compiler_options *nir_options)
+{
+#ifdef _WIN32
+   static SRWLOCK s_lock = SRWLOCK_INIT;
+   AcquireSRWLockExclusive(&s_lock);
+#endif
+   static nir_shader *s_fp64 = NULL;
+   if (!s_fp64) {
+      struct spirv_to_nir_options spv_opts = {};
+      spv_opts.environment = NIR_SPIRV_VULKAN;
+      spv_opts.create_library = true;
+      spv_opts.skip_os_break_in_debug_build = true;
+      nir_shader *lib = spirv_to_nir(float64_spv_source, ARRAY_SIZE(float64_spv_source),
+                                     NULL, 0, MESA_SHADER_COMPUTE, "main",
+                                     &spv_opts, nir_options);
+      if (lib) {
+         NIR_PASS(_, lib, nir_lower_variable_initializers, nir_var_function_temp);
+         NIR_PASS(_, lib, nir_lower_returns);
+         NIR_PASS(_, lib, nir_inline_functions);
+         s_fp64 = lib;
+      }
+   }
+   const nir_shader *ret = s_fp64;
+#ifdef _WIN32
+   ReleaseSRWLockExclusive(&s_lock);
+#endif
+   return ret;
+}
+
 static nir_shader *
 spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage,
-                     const struct dxbc_nir_input *in, Failure &fail)
+                     const struct dxbc_nir_input *in, Failure &fail,
+                     const char *entry_name = "main", bool is_dxil = false)
 {
    spirv_to_nir_options options = {};
    options.environment = NIR_SPIRV_VULKAN;
@@ -1197,10 +1279,22 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    spec.id = 0;
    spec.value.u32 = 1;
 
-   nir_shader *nir = spirv_to_nir(words.data(), words.size(), &spec, 1, stage, "main",
+   std::string vtn_err;
+   options.debug.func = [](void *priv, enum nir_spirv_debug_level level, size_t, const char *msg) {
+      auto *s = static_cast<std::string *>(priv);
+      if (level >= NIR_SPIRV_DEBUG_LEVEL_ERROR && s->empty() && msg)
+         *s = msg;
+   };
+   options.debug.private_data = &vtn_err;
+
+   nir_shader *nir = spirv_to_nir(words.data(), words.size(), &spec, 1, stage,
+                                  entry_name ? entry_name : "main",
                                   &options, in->options);
    if (!nir) {
-      fail.set("spirv_to_nir failed");
+      if (!vtn_err.empty())
+         fail.set("spirv_to_nir(%s) failed: %s", entry_name ? entry_name : "main", vtn_err.c_str());
+      else
+         fail.set("spirv_to_nir(%s) failed", entry_name ? entry_name : "main");
       return NULL;
    }
 
@@ -1279,6 +1373,13 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sysvals, nir_metadata_control_flow, &sysvals);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_system_value, NULL);
 
+   if (is_dxil) {
+      NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
+               nir_variable_mode(nir_var_shader_in | nir_var_shader_out), NULL,
+               nir_lower_array_deref_of_vec_options(
+                  nir_lower_direct_array_deref_of_vec_load |
+                  nir_lower_direct_array_deref_of_vec_store));
+   }
    if (!normalize_register_io(nir, fail) || !drop_layer_mirrors(nir, in, fail) ||
        !add_stream_output(nir, in, fail)) {
       ralloc_free(nir);
@@ -1295,9 +1396,26 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
          var->data.interpolation = INTERP_MODE_SMOOTH;
    }
 
-   if (nir->options->lower_int64_options)
+   if (nir->options->lower_doubles_options && shader_uses_float64(nir)) {
+      if (nir->options->lower_int64_options)
+         NIR_PASS(_, nir, nir_lower_int64_float_conversions);
+      const nir_shader *softfp64 = get_softfp64_nir(nir->options);
+      if (softfp64) {
+         NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(_, nir, nir_lower_doubles, softfp64, nir->options->lower_doubles_options);
+         NIR_PASS(_, nir, nir_lower_returns);
+         NIR_PASS(_, nir, nir_inline_functions);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_lower_64bit_phis);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+   if (nir->options->lower_int64_options) {
+      NIR_PASS(_, nir, nir_lower_64bit_phis);
       NIR_PASS(_, nir, nir_lower_int64);
-   if (stage == MESA_SHADER_TESS_CTRL && dxbc_tess_pow2(in->code))
+   }
+   NIR_PASS(_, nir, nir_lower_bit_size, lower_fp16_alu_bit_size, NULL);
+   if (!is_dxil && stage == MESA_SHADER_TESS_CTRL && dxbc_tess_pow2(in->code))
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, round_pow2_tess_level, nir_metadata_control_flow, nullptr);
    optimize(nir);
 
@@ -1515,6 +1633,236 @@ dxbc_nir_translate(const struct dxbc_nir_input *in, char *why, size_t why_size)
    if (!dxbc_to_spirv(in, words, fail))
       return NULL;
    return spirv_to_gallium_nir(words, stage, in, fail);
+}
+
+#ifdef HAVE_DXIL_SPIRV
+namespace {
+
+struct DxilLogState {
+   std::string first_error;
+};
+
+static void
+dxil_log_cb(void *userdata, dxil_spv_log_level level, const char *msg)
+{
+   auto *st = static_cast<DxilLogState *>(userdata);
+   if (st && level >= DXIL_SPV_LOG_LEVEL_ERROR && st->first_error.empty() && msg)
+      st->first_error = msg;
+}
+
+static mesa_shader_stage
+dxil_stage_to_mesa(dxil_spv_shader_stage st)
+{
+   switch (st) {
+   case DXIL_SPV_STAGE_VERTEX:   return MESA_SHADER_VERTEX;
+   case DXIL_SPV_STAGE_HULL:     return MESA_SHADER_TESS_CTRL;
+   case DXIL_SPV_STAGE_DOMAIN:   return MESA_SHADER_TESS_EVAL;
+   case DXIL_SPV_STAGE_GEOMETRY: return MESA_SHADER_GEOMETRY;
+   case DXIL_SPV_STAGE_PIXEL:    return MESA_SHADER_FRAGMENT;
+   case DXIL_SPV_STAGE_COMPUTE:  return MESA_SHADER_COMPUTE;
+   default:                      return MESA_SHADER_NONE;
+   }
+}
+
+static dxil_spv_bool
+dxil_cbv_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_cbv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   vk->push_constant = DXIL_SPV_FALSE;
+   vk->vulkan.uniform_binding.set = SET_CBV;
+   vk->vulkan.uniform_binding.binding = d3d->register_index;
+   vk->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+dxil_srv_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_srv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   vk->buffer_binding.set = SET_SRV;
+   vk->buffer_binding.binding = d3d->register_index;
+   if (d3d->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
+       d3d->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER) {
+      vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+   } else {
+      vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+   }
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+dxil_sampler_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   vk->set = SET_SAMPLER;
+   vk->binding = d3d->register_index;
+   vk->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+dxil_uav_remap(void *, const dxil_spv_uav_d3d_binding *d3d, dxil_spv_uav_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   vk->buffer_binding.set = SET_UAV;
+   vk->buffer_binding.binding = d3d->d3d_binding.register_index;
+   if (d3d->d3d_binding.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
+       d3d->d3d_binding.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER) {
+      vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+   } else {
+      vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+   }
+   if (d3d->has_counter) {
+      vk->counter_binding.set = SET_UAV_COUNTER;
+      vk->counter_binding.binding = d3d->d3d_binding.register_index;
+      vk->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+   }
+   return DXIL_SPV_TRUE;
+}
+
+} /* namespace */
+#endif
+
+extern "C" struct nir_shader *
+dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
+                   char *why, size_t why_size)
+{
+   Failure fail;
+   fail.why = why;
+   fail.size = why_size;
+   if (why && why_size)
+      why[0] = '\0';
+
+#ifndef HAVE_DXIL_SPIRV
+   (void)in;
+   (void)code_bytes;
+   fail.set("dxil-spirv not built");
+   return NULL;
+#else
+   if (!in || !in->code || code_bytes < 8 || !in->options) {
+      fail.set("no DXIL code");
+      return NULL;
+   }
+
+   dxil_spv_begin_thread_allocator_context();
+   DxilLogState log_state;
+   dxil_spv_set_thread_log_callback(dxil_log_cb, &log_state);
+
+   dxil_spv_parsed_blob blob = nullptr;
+   dxil_spv_result res = DXIL_SPV_ERROR_PARSER;
+   const uint8_t *bytes = reinterpret_cast<const uint8_t *>(in->code);
+
+   if (code_bytes >= 32 && in->code[0] == 0x43425844u /* 'DXBC' */) {
+      res = dxil_spv_parse_dxil_blob(bytes, code_bytes, &blob);
+   } else if (code_bytes >= 24 && in->code[2] == 0x4C495844u /* 'DXIL' */) {
+      const uint32_t bc_off = 8u + in->code[4];
+      const uint32_t bc_size = in->code[5];
+      if (bc_off <= code_bytes && bc_size <= code_bytes - bc_off) {
+         res = dxil_spv_parse_dxil(bytes + bc_off, bc_size, &blob);
+      } else {
+         fail.set("DXIL ProgramHeader bitcode bounds invalid (off=%u size=%u total=%u)",
+                  bc_off, bc_size, code_bytes);
+      }
+   } else if (code_bytes >= 8 && in->code[0] == 0xDEC04342u /* 'BC\xC0\xDE' */) {
+      res = dxil_spv_parse_dxil(bytes, code_bytes, &blob);
+   } else {
+      fail.set("unrecognized DXIL header (w0=0x%08x w2=0x%08x)", in->code[0],
+               code_bytes >= 12 ? in->code[2] : 0u);
+   }
+
+   if (res != DXIL_SPV_SUCCESS || !blob) {
+      if (!fail.failed)
+         fail.set("dxil_spv_parse failed (%d): %s", (int)res, log_state.first_error.c_str());
+      dxil_spv_set_thread_log_callback(nullptr, nullptr);
+      dxil_spv_end_thread_allocator_context();
+      return NULL;
+   }
+
+   const mesa_shader_stage stage = dxil_stage_to_mesa(dxil_spv_parsed_blob_get_shader_stage(blob));
+   if (stage == MESA_SHADER_NONE) {
+      fail.set("unsupported DXIL shader stage");
+      dxil_spv_parsed_blob_free(blob);
+      dxil_spv_set_thread_log_callback(nullptr, nullptr);
+      dxil_spv_end_thread_allocator_context();
+      return NULL;
+   }
+
+   dxil_spv_converter conv = nullptr;
+   res = dxil_spv_create_converter(blob, &conv);
+   if (res != DXIL_SPV_SUCCESS || !conv) {
+      fail.set("dxil_spv_create_converter failed (%d): %s", (int)res, log_state.first_error.c_str());
+      dxil_spv_parsed_blob_free(blob);
+      dxil_spv_set_thread_log_callback(nullptr, nullptr);
+      dxil_spv_end_thread_allocator_context();
+      return NULL;
+   }
+
+   dxil_spv_converter_set_cbv_remapper(conv, dxil_cbv_remap, nullptr);
+   dxil_spv_converter_set_srv_remapper(conv, dxil_srv_remap, nullptr);
+   dxil_spv_converter_set_sampler_remapper(conv, dxil_sampler_remap, nullptr);
+   dxil_spv_converter_set_uav_remapper(conv, dxil_uav_remap, nullptr);
+   /* Leave vertex/stage IO remappers unset so dxil-spirv keeps its default
+    * { start_row, start_col } locations (dxil_spirv_c's stage_io wrapper leaves
+    * start_row zeroed). */
+
+   const dxil_spv_option_physical_storage_buffer opt_bda = {
+      { DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER }, DXIL_SPV_FALSE
+   };
+   const dxil_spv_option_vulkan_memory_model opt_vmm = {
+      { DXIL_SPV_OPTION_VULKAN_MEMORY_MODEL }, DXIL_SPV_FALSE
+   };
+   const dxil_spv_option_typed_uav_read_without_format opt_uav_rf = {
+      { DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT }, DXIL_SPV_TRUE
+   };
+   const dxil_spv_option_scalar_block_layout opt_scalar = {
+      { DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT }, DXIL_SPV_TRUE, DXIL_SPV_FALSE
+   };
+   const dxil_spv_option_ssbo_alignment opt_ssbo_align = {
+      { DXIL_SPV_OPTION_SSBO_ALIGNMENT }, 4u
+   };
+   const dxil_spv_option_min_precision_native_16bit opt_min16 = {
+      { DXIL_SPV_OPTION_MIN_PRECISION_NATIVE_16BIT }, DXIL_SPV_FALSE
+   };
+   const dxil_spv_option_storage_input_output_16bit opt_io16 = {
+      { DXIL_SPV_OPTION_STORAGE_INPUT_OUTPUT_16BIT }, DXIL_SPV_TRUE
+   };
+   const dxil_spv_option_shader_demote_to_helper opt_demote = {
+      { DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER }, DXIL_SPV_FALSE
+   };
+   dxil_spv_converter_add_option(conv, &opt_bda.base);
+   dxil_spv_converter_add_option(conv, &opt_vmm.base);
+   dxil_spv_converter_add_option(conv, &opt_uav_rf.base);
+   dxil_spv_converter_add_option(conv, &opt_scalar.base);
+   dxil_spv_converter_add_option(conv, &opt_ssbo_align.base);
+   dxil_spv_converter_add_option(conv, &opt_min16.base);
+   dxil_spv_converter_add_option(conv, &opt_io16.base);
+   dxil_spv_converter_add_option(conv, &opt_demote.base);
+
+   res = dxil_spv_converter_run(conv);
+   dxil_spv_compiled_spirv spv = {};
+   if (res == DXIL_SPV_SUCCESS) {
+      res = dxil_spv_converter_get_compiled_spirv(conv, &spv);
+   }
+
+   std::vector<uint32_t> words;
+   if (res == DXIL_SPV_SUCCESS && spv.data && spv.size >= 20 && (spv.size & 3u) == 0u) {
+      words.resize(spv.size / 4u);
+      memcpy(words.data(), spv.data, spv.size);
+   } else {
+      fail.set("dxil_spv_converter_run failed (%d): %s", (int)res, log_state.first_error.c_str());
+   }
+
+   dxil_spv_converter_free(conv);
+   dxil_spv_parsed_blob_free(blob);
+   dxil_spv_set_thread_log_callback(nullptr, nullptr);
+   dxil_spv_end_thread_allocator_context();
+
+   if (words.empty())
+      return NULL;
+
+   /* dxil-spirv always emits OpEntryPoint with name "main". */
+   return spirv_to_gallium_nir(words, stage, in, fail, "main", true);
+#endif
 }
 
 extern "C" void
