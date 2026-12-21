@@ -12,7 +12,7 @@
  * decodes a whole picture in one run (its hardware VLD finds the slice
  * start codes), so the slices are copied one after the other into the
  * bitstream BO and the picture goes to the engine as one
- * SUNXI_VE_MPEG12_DESC (drivers/multimedia/sunxi_cedar_ve/ve_hw.h).
+ * SUNXI_VE_MPEG12_DESC (drivers/sunxi_cedar_ve/ve_hw.h).
  *
  * References. P pictures: forward = wForwardRefPictureIndex, backward =
  * the current frame (the engine's "missing reference"), which is also how

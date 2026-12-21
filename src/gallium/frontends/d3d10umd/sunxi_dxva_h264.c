@@ -11,7 +11,7 @@
  * picture parameters standing in for the parameter sets, the reference
  * lists are built (initialisation and modification, H.264 8.2.4) on the
  * DXVA reference frame list, and the slice goes to the engine as a
- * SUNXI_VE_SLICE_DESC (drivers/multimedia/sunxi_cedar_ve/ve_hw.h), every
+ * SUNXI_VE_SLICE_DESC (drivers/sunxi_cedar_ve/ve_hw.h), every
  * address an offset into a sunxi_gpu BO.
  *
  * Frame slots. The engine has 18 frame slots; a slot is the picture and its
@@ -64,7 +64,7 @@
  *
  * Copied, with the parameter set tables replaced by the picture parameters
  * and the decoder's slots by the DXVA reference frame list, from
- * windows-sunxi drivers/multimedia/sunxi_cedar_ve/umd/sunxi_h264_dec.c
+ * windows-sunxi drivers/sunxi_cedar_ve/umd/sunxi_h264_dec.c
  * (MIT): the bit reader (Bits, Ue, UeMax, Se, Unescape), the slice header
  * parser (ParseSlice), its range checks (CheckSlice), FrameNumWrap,
  * SortSlots, BuildRefLists, the scan tables and the SUNXI_VE_H264_PARAMS

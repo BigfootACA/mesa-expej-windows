@@ -6,7 +6,7 @@
  * Per picture: the header is parsed again from the DXVA bitstream
  * (sunxi_vc1_parse.c), its bitplanes are packed into the bitplane part of
  * the decoder's aux buffer, the picture is copied into the bitstream BO and
- * one SUNXI_VE_VC1_DESC (drivers/multimedia/sunxi_cedar_ve/ve_hw.h) starts
+ * one SUNXI_VE_VC1_DESC (drivers/sunxi_cedar_ve/ve_hw.h) starts
  * the engine at the macroblock layer.
  *
  * The aux buffer (out/ref/ve-notes/vc1-a733-programming.md §3.1:

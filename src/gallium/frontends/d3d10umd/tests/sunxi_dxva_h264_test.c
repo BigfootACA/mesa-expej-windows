@@ -3,7 +3,7 @@
  * Host test of sunxi_dxva_h264.c (Linux). From src/gallium/frontends/d3d10umd,
  * with W = the windows-sunxi checkout (external/mesa is its submodule):
  *
- *   W=../../../../../..; VE=$W/drivers/multimedia/sunxi_cedar_ve
+ *   W=../../../../../..; VE=$W/drivers/sunxi_cedar_ve
  *   cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
  *      -Wall -Wextra -Itests/dxva_host -I. -I../../.. -I$VE -I$VE/umd \
  *      -o sunxi_dxva_h264_test tests/sunxi_dxva_h264_test.c sunxi_dxva_h264.c $VE/ve_hw.c

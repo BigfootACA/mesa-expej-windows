@@ -31,7 +31,7 @@
 #include <cstring>
 #include <vector>
 
-#include "../../../../../drivers/display/sunxi_gpu/umd/d3d12/sunxi_pvr_d12_bridge.h"
+#include "../../../../../drivers/sunxi_gpu/umd/d3d12/sunxi_pvr_d12_bridge.h"
 
 extern "C" struct pipe_screen *d3d10_create_screen(void);
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);

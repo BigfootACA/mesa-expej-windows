@@ -2,7 +2,7 @@
 /*
  * Host test of sunxi_mpeg4_parse.c (Linux). From src/gallium/frontends/d3d10umd:
  *
- *   W=../../../../../..; VE=$W/drivers/multimedia/sunxi_cedar_ve; S=$W/out/dxva-test-streams
+ *   W=../../../../../..; VE=$W/drivers/sunxi_cedar_ve; S=$W/out/dxva-test-streams
  *   cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
  *      -Wall -Wextra -Itests/dxva_host -I. -I$VE -o sunxi_mpeg4_parse_test \
  *      tests/sunxi_mpeg4_parse_test.c sunxi_mpeg4_parse.c

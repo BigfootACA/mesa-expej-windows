@@ -14,7 +14,7 @@
  * skipped by its bit count, wNumBitsForShortTermRPSInSlice), the reference
  * picture lists are built from the RPS (8.3.4), and the slice segment goes
  * to the engine as a SUNXI_VE_HEVC_SLICE_DESC
- * (drivers/multimedia/sunxi_cedar_ve/ve_hw.h), every address an offset
+ * (drivers/sunxi_cedar_ve/ve_hw.h), every address an offset
  * into a sunxi_gpu BO.
  *
  * Engine slots. The engine is told the DPB for every slice: DPB entry i

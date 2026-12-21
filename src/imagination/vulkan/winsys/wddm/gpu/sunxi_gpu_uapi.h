@@ -636,7 +636,7 @@ typedef struct {
 /*
  * ACCEL_VE_H264: the video engine decodes one H.264 slice from a BO into
  * BOs. The request is this structure followed at once by a
- * SUNXI_VE_SLICE_DESC (drivers/multimedia/sunxi_cedar_ve/ve_hw.h: the
+ * SUNXI_VE_SLICE_DESC (drivers/sunxi_cedar_ve/ve_hw.h: the
  * parameter sets, the slice header, the reference lists and the frame
  * slots). That structure is the video engine driver's and is not repeated
  * here; desc_abi and desc_bytes say which one the caller was built with,
@@ -710,7 +710,7 @@ typedef struct {
  * ACCEL_VE_HEVC: as ACCEL_VE_H264 for one HEVC (Main or Main 10, 4:2:0) slice
  * segment. Offered when SunxiGpuEscAccelQuery reports ve_codecs bit 1. The
  * request is this structure followed at once by a SUNXI_VE_HEVC_SLICE_DESC
- * (drivers/multimedia/sunxi_cedar_ve/ve_hw.h); desc_abi and desc_bytes as
+ * (drivers/sunxi_cedar_ve/ve_hw.h); desc_abi and desc_bytes as
  * for H.264 (SUNXI_VE_HEVC_SLICE_DESC_ABI; another one: STATUS_REVISION_MISMATCH).
  *
  * Every address of the descriptor is an offset into the BO named for it:

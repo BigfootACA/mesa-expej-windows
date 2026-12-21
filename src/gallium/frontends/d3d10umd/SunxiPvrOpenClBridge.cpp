@@ -30,7 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../../../../../drivers/display/sunxi_gpu/umd/opencl/sunxi_pvr_opencl_bridge.h"
+#include "../../../../../drivers/sunxi_gpu/umd/opencl/sunxi_pvr_opencl_bridge.h"
 
 extern "C" struct pipe_screen *d3d10_create_screen(void);
 

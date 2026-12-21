@@ -176,7 +176,7 @@ libd3d10umd_dxbc_nir = static_library(
 if host_machine.system() == 'windows'
   # The Cedar VE's plain-C slice checks and buffer sizes (ve_hw.c / ve_hw.h)
   # live with the VE kernel driver in windows-sunxi, outside external/mesa.
-  _sunxi_ve_dir = meson.project_source_root() / '..' / '..' / 'drivers' / 'multimedia' / 'sunxi_cedar_ve'
+  _sunxi_ve_dir = meson.project_source_root() / '..' / '..' / 'drivers' / 'sunxi_cedar_ve'
   libd3d10umd = static_library(
     'd3d10umd',
     files(

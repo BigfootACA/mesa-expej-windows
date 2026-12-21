@@ -3,7 +3,7 @@
  * Host test of sunxi_dxva_hevc.c (Linux). From src/gallium/frontends/d3d10umd,
  * with W = the windows-sunxi checkout (external/mesa is its submodule):
  *
- *   W=../../../../../..; VE=$W/drivers/multimedia/sunxi_cedar_ve; S=$W/out/dxva-test-streams
+ *   W=../../../../../..; VE=$W/drivers/sunxi_cedar_ve; S=$W/out/dxva-test-streams
  *   cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
  *      -Wall -Wextra -Itests/dxva_host -I. -I../../.. -I$VE \
  *      -o sunxi_dxva_hevc_test tests/sunxi_dxva_hevc_test.c sunxi_dxva_hevc.c $VE/ve_hw.c $VE/ve_hw_hevc.c

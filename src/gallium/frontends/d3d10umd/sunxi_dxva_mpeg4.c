@@ -6,7 +6,7 @@
  * The picture comes parsed (sunxi_mpeg4_parse.h): the engine parameters
  * and its packets. The VOP is copied once into the bitstream BO and every
  * packet goes to the engine as one SUNXI_VE_MPEG4_DESC
- * (drivers/multimedia/sunxi_cedar_ve/ve_hw.h): the engine starts at the
+ * (drivers/sunxi_cedar_ve/ve_hw.h): the engine starts at the
  * packet's first macroblock and bit and stops after its macroblocks, as
  * the vendor library restarts it at each resync marker / GOB.
  *

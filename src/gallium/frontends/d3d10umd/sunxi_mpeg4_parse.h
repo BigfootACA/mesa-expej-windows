@@ -3,7 +3,7 @@
  * Simple: XviD, DivX 4/5, libavcodec), the MPEG-4 short header, baseline
  * H.263 and Sorenson Spark (FLV1), producing what the A733 video engine's
  * MPEG engine needs per VOP (SUNXI_VE_MPEG4_PARAMS of
- * drivers/multimedia/sunxi_cedar_ve/ve_hw.h) and the list of packets / GOBs
+ * drivers/sunxi_cedar_ve/ve_hw.h) and the list of packets / GOBs
  * the engine decodes one by one (sunxi_dxva_mpeg4.h).
  *
  * The engine does the macroblock layer; everything above it is parsed here

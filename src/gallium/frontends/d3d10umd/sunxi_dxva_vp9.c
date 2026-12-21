@@ -1,7 +1,7 @@
 /*
  * sunxi_dxva_vp9.c: VP9 Profile 0 DXVA decoding on the H.265 block of the
  * Allwinner A733 video engine. Contract: sunxi_dxva_vp9.h; the engine side
- * is drivers/multimedia/sunxi_cedar_ve/ve_hw_vp9.h, the CPU probability side
+ * is drivers/sunxi_cedar_ve/ve_hw_vp9.h, the CPU probability side
  * sunxi_vp9_prob.h; layouts from out/ref/ve-notes/vp9-a733-programming.md.
  *
  * Per frame: the probability context (reset on key / intra-only /
