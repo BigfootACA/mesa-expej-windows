@@ -1191,6 +1191,35 @@ void st_init_extensions(struct pipe_screen *screen,
                              texture_mapping_compressed_fallback,
                              ARRAY_SIZE(texture_mapping_compressed_fallback),
                              PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW);
+   /* KHR_texture_compression_astc_sliced_3d allows 2D-sliced ASTC on 3D
+    * textures. When native 2D ASTC is supported, st_astc_format_fallback()
+    * skips software decompression, so only expose sliced 3D if the driver also
+    * supports PIPE_TEXTURE_3D for all ASTC LDR formats.
+    */
+   if (extensions->KHR_texture_compression_astc_sliced_3d &&
+       screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4_SRGB,
+                                   PIPE_TEXTURE_2D, 0, 0,
+                                   PIPE_BIND_SAMPLER_VIEW)) {
+      static const struct st_extension_format_mapping astc_3d_mapping[] = {
+         { { o(KHR_texture_compression_astc_sliced_3d) },
+           { PIPE_FORMAT_ASTC_4x4, PIPE_FORMAT_ASTC_5x4, PIPE_FORMAT_ASTC_5x5,
+             PIPE_FORMAT_ASTC_6x5, PIPE_FORMAT_ASTC_6x6, PIPE_FORMAT_ASTC_8x5,
+             PIPE_FORMAT_ASTC_8x6, PIPE_FORMAT_ASTC_8x8, PIPE_FORMAT_ASTC_10x5,
+             PIPE_FORMAT_ASTC_10x6, PIPE_FORMAT_ASTC_10x8, PIPE_FORMAT_ASTC_10x10,
+             PIPE_FORMAT_ASTC_12x10, PIPE_FORMAT_ASTC_12x12,
+             PIPE_FORMAT_ASTC_4x4_SRGB, PIPE_FORMAT_ASTC_5x4_SRGB,
+             PIPE_FORMAT_ASTC_5x5_SRGB, PIPE_FORMAT_ASTC_6x5_SRGB,
+             PIPE_FORMAT_ASTC_6x6_SRGB, PIPE_FORMAT_ASTC_8x5_SRGB,
+             PIPE_FORMAT_ASTC_8x6_SRGB, PIPE_FORMAT_ASTC_8x8_SRGB,
+             PIPE_FORMAT_ASTC_10x5_SRGB, PIPE_FORMAT_ASTC_10x6_SRGB,
+             PIPE_FORMAT_ASTC_10x8_SRGB, PIPE_FORMAT_ASTC_10x10_SRGB,
+             PIPE_FORMAT_ASTC_12x10_SRGB, PIPE_FORMAT_ASTC_12x12_SRGB } },
+      };
+      extensions->KHR_texture_compression_astc_sliced_3d = GL_FALSE;
+      init_format_extensions(screen, extensions, astc_3d_mapping,
+                             ARRAY_SIZE(astc_3d_mapping), PIPE_TEXTURE_3D,
+                             PIPE_BIND_SAMPLER_VIEW);
+   }
    init_format_extensions(screen, extensions, vertex_mapping,
                           ARRAY_SIZE(vertex_mapping), PIPE_BUFFER,
                           PIPE_BIND_VERTEX_BUFFER);

@@ -105,15 +105,21 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
    /* Make all bindless samplers/images bound texture/image units resident in
     * the context.
     */
-   st_make_bound_samplers_resident(st, prog);
-   st_make_bound_images_resident(st, prog);
+   if (unlikely(st->bound_texture_handles[stage].num_handles ||
+                prog->sh.HasBoundBindlessSampler))
+      st_make_bound_samplers_resident(st, prog);
+   if (unlikely(st->bound_image_handles[stage].num_handles ||
+                prog->sh.HasBoundBindlessImage))
+      st_make_bound_images_resident(st, prog);
 
    /* update constants */
    if (params && params->NumParameters) {
       struct pipe_constant_buffer cb;
       const uint paramBytes = params->NumParameterValues * sizeof(GLfloat);
+      const struct gl_program *cur_prog = st->ctx->_Shader->CurrentProgram[stage];
 
-      _mesa_shader_write_subroutine_indices(st->ctx, stage);
+      if (unlikely(cur_prog && cur_prog->sh.NumSubroutineUniformRemapTable))
+         _mesa_shader_write_subroutine_indices(st->ctx, stage);
 
       cb.buffer = NULL;
       cb.user_buffer = NULL;

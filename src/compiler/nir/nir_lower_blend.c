@@ -932,9 +932,11 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       bconst = nir_load_blend_const_color_rgba(b);
    }
 
-   if (src->bit_size == 16) {
+   if (src->bit_size == 16)
       bconst = nir_f2f16(b, bconst);
-      src1 = nir_f2f16(b, src1);
+
+   if (src1->bit_size != src->bit_size) {
+      src1 = src->bit_size == 16 ? nir_f2f16(b, src1) : nir_f2f32(b, src1);
    }
 
    /* The input colours need to be clamped to the format. Contrary to the
@@ -1155,7 +1157,23 @@ consume_dual_stores(nir_builder *b, nir_intrinsic_instr *store, void *data)
 
    assert(rt >= 0 && rt < 8 && "bounds for dual-source blending");
 
-   outputs[rt] = store->src[0].ssa;
+   b->cursor = nir_before_instr(&store->instr);
+   nir_def *val = store->src[0].ssa;
+   unsigned comp = nir_intrinsic_component(store);
+   unsigned wmask = nir_intrinsic_write_mask(store);
+   nir_def *undef = nir_undef(b, 1, val->bit_size);
+   nir_def *chans[4];
+   for (unsigned c = 0; c < 4; c++) {
+      if (c >= comp && (c - comp) < val->num_components &&
+          (wmask & BITFIELD_BIT(c - comp))) {
+         chans[c] = nir_channel(b, val, c - comp);
+      } else if (outputs[rt] && outputs[rt]->bit_size == val->bit_size) {
+         chans[c] = nir_channel(b, outputs[rt], c);
+      } else {
+         chans[c] = undef;
+      }
+   }
+   outputs[rt] = nir_vec(b, chans, 4);
    nir_instr_remove(&store->instr);
    return true;
 }

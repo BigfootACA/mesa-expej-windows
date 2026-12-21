@@ -2645,7 +2645,8 @@ _mesa_use_program(struct gl_context *ctx, mesa_shader_stage stage,
    struct gl_program **target;
 
    target = &shTarget->CurrentProgram[stage];
-   if (prog) {
+   if (prog && unlikely(prog->sh.NumSubroutineUniformRemapTable ||
+                        ctx->SubroutineIndex[stage].NumIndex)) {
       _mesa_program_init_subroutine_defaults(ctx, prog);
    }
 
