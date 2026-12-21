@@ -775,6 +775,13 @@ static int SurfaceInfo(const DEC *dec, const sunxi_dxva_surface *s, unsigned sur
  */
 static bool DirectOk(const DEC *dec, const SURF *s)
 {
+   /* A733 truncates the low ten bits of the H.264 luma address. In a
+    * 320x240 NV12 array the odd slices start 512 bytes into a KiB and
+    * overwrite the preceding slice's chroma. Check the array pitch too
+    * so we choose aligned private pictures before decoding slice zero. */
+   const uint64_t y_bytes = (uint64_t)s->stride * s->height;
+   if ((s->base | y_bytes | (y_bytes * 3u / 2u)) & 1023u)
+      return false;
    return s->handle && (s->stride & 31u) == 0u && s->stride >= dec->width_mbs * 16u && s->stride <= 0xFFE0u &&
           dec->frame_height_mbs * 16u <= s->height;
 }

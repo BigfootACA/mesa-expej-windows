@@ -13,8 +13,8 @@
  * The MB-info, DC/AC and not-coded-flag buffers carry state from a P-VOP
  * to the B-VOPs that follow it, so there is one set per stream: one BO
  * (aux), the three at 1 KiB boundaries. Without the IOMMU the engine's
- * aux address fields need it below 2 GiB (ve_hw.h); a refusal for that is
- * logged, there is nothing else to fall back to.
+ * aux address fields need it below 2 GiB (ve_hw.h), including when the
+ * decoder migrates from scattered pages after an IOVA allocation failure.
  *
  * References: P / S = the forward one, B = both, a missing one = the
  * current frame (the engine's rule, as for MPEG-2).
@@ -174,6 +174,12 @@ static uint32_t BoCreate(VBO *bo, uint64_t bytes, uint32_t flags)
    if (!c.bo_handle)
       return NT_NOT_FOUND;
    bo->handle = c.bo_handle;
+   /* Older kernels ignore the flag. Fail before submitting a bad address. */
+   if ((flags & SUNXI_GPU_BO_FLAG_BELOW_2G) &&
+       (c.phys_addr >= SUNXI_VE_MPEG4_AUX_LIMIT || c.size_bytes > SUNXI_VE_MPEG4_AUX_LIMIT - c.phys_addr)) {
+      BoFree(bo);
+      return NT_NOT_SUPPORTED;
+   }
    bo->flags = c.flags;
    bo->bytes = c.size_bytes;
    SUNXI_GPU_ESC_BO_CPU_MAP m;
@@ -323,7 +329,8 @@ static int MakeContiguous(DEC *dec, VBO *bo, const char *what)
    if (!bo->handle || (bo->flags & SUNXI_GPU_BO_FLAG_CONTIGUOUS))
       return SUNXI_DXVA_OK;
    VBO n;
-   const uint32_t base = SUNXI_GPU_BO_FLAG_CONTIGUOUS | SUNXI_GPU_BO_FLAG_BELOW_4G;
+   const uint32_t base = SUNXI_GPU_BO_FLAG_CONTIGUOUS | SUNXI_GPU_BO_FLAG_BELOW_4G |
+                         (bo == &dec->aux ? SUNXI_GPU_BO_FLAG_BELOW_2G : 0u);
    uint32_t st = BoCreate(&n, bo->bytes, base | (bo->flags & SUNXI_GPU_BO_FLAG_CPU_CACHED));
    if (st && !DeviceGone(st) && (bo->flags & SUNXI_GPU_BO_FLAG_CPU_CACHED))
       st = BoCreate(&n, bo->bytes, base);
@@ -398,7 +405,7 @@ static int Configure(DEC *dec, unsigned mbw, unsigned mbh)
    uint32_t st = BoCreate(&dec->bitstream, BITSTREAM_MIN_BYTES, EngineFlags(dec));
    if (st)
       return NoMemory(dec, "the bitstream", BITSTREAM_MIN_BYTES, st);
-   st = BoCreate(&dec->aux, auxBytes, EngineFlags(dec));
+   st = BoCreate(&dec->aux, auxBytes, EngineFlags(dec) | (dec->contiguous ? SUNXI_GPU_BO_FLAG_BELOW_2G : 0u));
    if (st)
       return NoMemory(dec, "the MB info / DC-AC / not-coded buffers", auxBytes, st);
    memset(dec->aux.map, 0, (size_t)dec->aux.bytes);

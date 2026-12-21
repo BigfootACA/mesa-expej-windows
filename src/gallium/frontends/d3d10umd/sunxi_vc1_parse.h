@@ -17,10 +17,8 @@
  * 81 and the BFRACTION table 40), cross-checked against FFmpeg's vc1data /
  * vc1_vlc_data tables.
  *
- * Done: progressive SP/MP I, P (incl. intensity compensation), B, BI.
- * Refused (SUNXI_VC1_UNSUPPORTED): MULTIRES pictures at reduced
- * resolution (RESPIC != 0), X8 intra pictures, the Advanced profile (next
- * stage: start codes, emulation prevention, interlace).
+ * Supports progressive SP/MP and Advanced profile frames and fields.
+ * X8 intra pictures (non-standard Reserved3 extension) remain unsupported.
  *
  * MIT licence, like the rest of the sunxi additions.
  */
@@ -38,6 +36,7 @@ extern "C" {
 #define SUNXI_VC1_OK            0
 #define SUNXI_VC1_ERR           (-1)   /* the bits do not parse */
 #define SUNXI_VC1_UNSUPPORTED   (-2)   /* valid, but not something the engine path does */
+#define SUNXI_VC1_NO_MEMORY     (-3)
 
 /* PIC_CTRL[2:0] (notes §2.3) */
 #define SUNXI_VC1_PTYPE_I       0u
@@ -92,20 +91,35 @@ typedef struct {
    uint8_t rnd;                /* RNDCTRL of SP/MP: 1 at an I / BI picture, toggled at each P */
    uint8_t last_p_ic;          /* the last P picture used intensity compensation */
    uint32_t last_p_intencomp;  /* and its PIC_INTENCOMP word (a B picture takes it over, notes §2.6) */
+   uint32_t field_ic[2];       /* P fields in decode order, including the two enable bits */
+   uint32_t prev_field_ic;     /* second field of the previous anchor */
+   uint8_t refdist;            /* last I/P field pair's REFDIST, also used by B pairs */
+   bool pending_field;
+   bool first_bottom;
+   uint8_t second_type;
+   uint8_t field_fraction;
+   uint8_t respic;             /* resolution inherited from the most recent I */
+   bool have_resolution;
 } sunxi_vc1_state;
 
 /* One picture header, parsed. */
 typedef struct {
    unsigned type;              /* SUNXI_VC1_PTYPE_* */
    unsigned mb_start_bit;      /* the macroblock layer's first bit in the picture's data */
+   unsigned ap_header_bits;    /* before emulation prevention, excluding the start code */
    unsigned first_plane_bit;   /* the first bitplane field (mb_start_bit without one): where the Windows decoder ends the header */
    unsigned pqindex, pquant;
+   uint8_t respic;             /* bit 0: half width, bit 1: half height */
    bool rangeredfrm;
+   bool interlaced_frame;      /* AP FCM 10, two fields coded as one frame */
+   bool field_picture;         /* AP FCM 11, one submission per field */
+   bool second_field, bottom_field;
    bool intensity_comp;
    unsigned bfraction_index;   /* B: 0..20 */
    bool bitplanes_used;        /* a non-raw plane was packed into the bitplane buffer */
    /* the header registers (notes §2.2-2.7); PIC_CTRL bits 9, 10 and 29 are the caller's (reference state) */
    uint32_t ephs, pic_ctrl, pic_qp, pic_mv, intencomp, interlace;
+   uint32_t ic_b0, ic_f0;      /* field reference compensation, V+68 and V+6C */
 } sunxi_vc1_picture;
 
 /* PIC_CTRL bits the caller sets from the references (notes §2.3). */
@@ -122,7 +136,8 @@ typedef struct {
 int sunxi_vc1_parse_struct_c(const uint8_t *data, size_t bytes, sunxi_vc1_seq *seq);
 
 /*
- * One SP/MP picture: data / bytes from the picture layer's first bit,
+ * One picture: SP/MP starts at the picture layer, AP at the 0x0000010D prefix
+ * (0x0000010C for the second field of a pair). Pass full frame dimensions,
  * width / height in macroblocks (<= SUNXI_VC1_MAX_MBS together).
  * bitplanes: the engine's bitplane buffer (SUNXI_VC1_BITPLANE_BYTES; the
  * planes this picture codes are written, the others left as they are);
@@ -137,6 +152,36 @@ int sunxi_vc1_parse_struct_c(const uint8_t *data, size_t bytes, sunxi_vc1_seq *s
 int sunxi_vc1_parse_picture(const sunxi_vc1_seq *seq, bool res_x8_unknown, unsigned expect_mb_bit,
                             unsigned width_mbs, unsigned height_mbs, const uint8_t *data, size_t bytes,
                             sunxi_vc1_state *state, uint8_t *bitplanes, uint8_t *scratch, sunxi_vc1_picture *out);
+
+/* Offset of the second field in an escaped AP frame, or bytes if absent. */
+size_t sunxi_vc1_field_offset(const uint8_t *data, size_t bytes);
+
+/* A complete Advanced Profile picture may span multiple byte-aligned
+ * DXVA entries. The returned data borrows the input for contiguous
+ * entries. Free *storage after decoding when host padding was removed. */
+typedef struct {
+   uint32_t offset, bits;
+} sunxi_vc1_slice;
+
+int sunxi_vc1_join_slices(const uint8_t *src, size_t size, const sunxi_vc1_slice *slices,
+                          unsigned count, unsigned rows, bool field, bool second,
+                          const uint8_t **data, size_t *bytes, uint8_t **storage);
+
+/* Write a frame or field to the engine's bitstream buffer. Strip only
+ * verified copies of the picture header from AP slices. */
+int sunxi_vc1_copy_ap(const uint8_t *src, size_t bytes, unsigned header_bits, unsigned rows,
+                      uint8_t *dst, size_t capacity, size_t *written, unsigned *removed);
+
+/* ST 421 §8.1.1.3: halve a padded dimension, then round up to a whole MB. */
+static inline unsigned sunxi_vc1_mbs(unsigned full, bool half)
+{
+   return half ? (full + 1u) / 2u : full;
+}
+
+/* Expand an NV12 plane from a reduced reconstruction into a full-size
+ * output. Width and height count output pixels (UV pairs for chroma). */
+void sunxi_vc1_expand_plane(uint8_t *dst, unsigned dst_pitch, const uint8_t *src, unsigned src_pitch,
+                            unsigned width, unsigned height, unsigned channels, unsigned respic);
 
 /* The EPHS word (notes §2.2) of a sequence. */
 uint32_t sunxi_vc1_ephs(const sunxi_vc1_seq *seq);

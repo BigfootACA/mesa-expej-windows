@@ -11,8 +11,9 @@
  * the bitplanes are decoded on the CPU. DXVA's wMBbitOffset is the check
  * that the parse ended where the host's did.
  *
- * Done: Simple / Main profile (WMV3) progressive I, P, B, BI and skipped
- * P pictures. Advanced profile (WVC1): SUNXI_DXVA_UNSUPPORTED for now.
+ * Simple / Main profile (WMV3) progressive pictures and Advanced profile
+ * (WVC1) progressive, interlaced frame and field pictures. AP slices
+ * share one VLD window per frame or field.
  *
  * Surfaces, result codes, synchronous decode: as sunxi_dxva_h264.h.
  *

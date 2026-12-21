@@ -253,6 +253,13 @@ static int SurfaceInfo(const DEC *dec, unsigned index, const sunxi_dxva_surface 
 
 static bool DirectOk(const DEC *dec, const SURF *s)
 {
+   /* The A733 VP8 engine shares the AVC luma address constraint.
+    * 320x240 and 320x272 arrays lose the low 512-byte offset on odd
+    * slices, corrupting the previous picture. Select private aligned
+    * pictures before the first reference is written. */
+   const uint64_t y_bytes = (uint64_t)s->stride * s->height;
+   if ((s->base | y_bytes | (y_bytes * 3u / 2u)) & 1023u)
+      return false;
    if (!s->handle || (s->stride & 15u) || s->stride < dec->row_bytes || s->stride > 0xFFF0u)
       return false;
    if (!DIRECT_ANY_PITCH && s->stride != dec->pitch)

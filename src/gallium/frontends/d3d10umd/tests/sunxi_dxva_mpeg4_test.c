@@ -90,9 +90,13 @@ static uint32_t NewBo(uint64_t bytes, uint32_t flags)
       b->bytes = bytes;
       b->mem = calloc(1, (size_t)bytes);
       b->scattered = !(flags & SUNXI_GPU_BO_FLAG_CONTIGUOUS);
-      b->addr = g_next_addr;
+      /* Keep IOVAs low. Ordinary physical allocations live above the
+       * MPEG-4 auxiliary limit, as observed with VE translation off. */
+      const int low = (flags & SUNXI_GPU_BO_FLAG_BELOW_2G) != 0;
+      CHECK(!low || (!b->scattered && (flags & SUNXI_GPU_BO_FLAG_BELOW_4G)), "bad low BO flags");
+      b->addr = low || b->scattered ? g_next_addr : g_next_addr + 0x40000000ull;
       g_next_addr += (bytes + 0xFFFFFull) & ~0xFFFFFull;
-      if (g_next_addr > 0xF0000000ull)
+      if (g_next_addr > 0x70000000ull)
          g_next_addr = 0x40000000ull;
       return h;
    }
@@ -200,6 +204,10 @@ static int32_t EscVeMpeg4(SUNXI_GPU_ESC_ACCEL_VE_MPEG4 *r, uint32_t size)
    CHECK(!bad, "a BO offset outside its BO");
    if (bad)
       return (int32_t)0xC0000023u;
+   CHECK(g_bo[r->aux_bo].addr + g_bo[r->aux_bo].bytes <= SUNXI_VE_MPEG4_AUX_LIMIT,
+         "aux crosses the 31-bit boundary");
+   CHECK(g_bo[r->bitstream_bo].scattered || g_bo[r->bitstream_bo].addr >= SUNXI_VE_MPEG4_AUX_LIMIT,
+         "bitstream needlessly constrained to low memory");
    r->check = (uint32_t)SunxiVeHwMpeg4CheckPacket(&d);
    CHECK(r->check == 0, "packet refused by the engine check: %u", r->check);
    if (r->check)
@@ -276,6 +284,7 @@ int32_t pvr_native_os_escape(uint32_t op, void *data, uint32_t size)
    case SunxiGpuEscBoCreate: {
       SUNXI_GPU_ESC_BO_CREATE *c = data;
       c->bo_handle = NewBo(c->size_bytes, c->flags);
+      if (c->bo_handle) c->phys_addr = g_bo[c->bo_handle].addr;
       return c->bo_handle ? 0 : (int32_t)0xC000009Au;
    }
    case SunxiGpuEscBoCpuMap: {

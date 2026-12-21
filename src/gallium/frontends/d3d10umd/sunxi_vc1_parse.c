@@ -1,9 +1,10 @@
 /*
- * sunxi_vc1_parse.c: VC-1 Simple / Main profile picture headers and
+ * sunxi_vc1_parse.c: VC-1 Simple / Main / Advanced picture headers and
  * bitplanes for the A733 VC-1 block. Contract: sunxi_vc1_parse.h.
  *
  * MIT licence, like the rest of the sunxi additions.
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include "sunxi_vc1_parse.h"
@@ -379,37 +380,91 @@ static uint32_t VopDquant(BR *b, const sunxi_vc1_seq *seq, unsigned pq, uint32_t
    return qp;
 }
 
-static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, sunxi_vc1_state *st, uint8_t *bitplanes,
+static unsigned Bfraction(BR *b)
+{
+   const unsigned idx = Get(b, 3);
+   return idx == 7u ? idx + Get(b, 4) : idx;
+}
+
+static int ParseHeader(const sunxi_vc1_seq *seq, bool second, unsigned w, unsigned h, BR *b,
+                     sunxi_vc1_state *st, uint8_t *bitplanes,
                      uint8_t *scratch, sunxi_vc1_picture *out)
 {
    memset(out, 0, sizeof(*out));
    const bool ap = seq->profile == SUNXI_VC1_PROFILE_ADVANCED;
    unsigned type, rnd = 0u;
-   if (ap) {
-      /* §7.1.1, Advanced profile progressive frame (the start code already skipped) */
-      if (seq->interlace && Decode012(b) != 0u)
-         return SUNXI_VC1_UNSUPPORTED;      /* FCM: an interlaced frame or a field picture (not done) */
+   sunxi_vc1_state next = *st;
+   next.pending_field = false;
+   if (second) {
+      if (!ap || !seq->interlace || !st->pending_field || (h & 1u))
+         return SUNXI_VC1_ERR;
+      out->field_picture = out->second_field = true;
+      out->bottom_field = !st->first_bottom;
+      out->bfraction_index = st->field_fraction;
+      type = st->second_type;
+      rnd = st->rnd;
+   } else if (ap) {
+      /* FCM VLC: 0 progressive, 10 interlaced frame, 11 two field pictures. */
+      const unsigned fcm = seq->interlace ? Decode012(b) : 0u;
+      out->field_picture = fcm == 2u;
+      out->interlaced_frame = fcm == 1u;
+      if (fcm && (h & 1u))
+         return SUNXI_VC1_UNSUPPORTED;      /* both fields require complete MB rows */
       static const uint8_t kPtypeAp[5] = { SUNXI_VC1_PTYPE_P, SUNXI_VC1_PTYPE_B, SUNXI_VC1_PTYPE_I,
                                            SUNXI_VC1_PTYPE_BI, SUNXI_VC1_PTYPE_SKIPPED };
-      type = kPtypeAp[Unary(b, 0, 4)];
+      if (out->field_picture) {
+         const unsigned pair = Get(b, 3);    /* FPTYPE: II IP PI PP BB B/BI BI/B BI/BI */
+         type = (pair & 4u) / 2u + ((pair >> 1) & 1u);
+         next.second_type = (uint8_t)((pair & 4u) / 2u + (pair & 1u));
+         next.pending_field = true;
+      } else {
+         type = kPtypeAp[Unary(b, 0, 4)];
+      }
       if (seq->tfcntrflag)
          (void)Get(b, 8);                    /* TFCNTR */
-      if (seq->pulldown)
-         (void)Get(b, 2);                    /* RPTFRM (progressive sequence) */
-      if (seq->panscan && Get1(b))
-         return SUNXI_VC1_UNSUPPORTED;      /* PS_PRESENT: pan-scan windows */
+      const unsigned repeat = seq->pulldown ? Get(b, 2) : 2u; /* TFF/RFF or RPTFRM */
+      if (out->field_picture)
+         next.first_bottom = out->bottom_field = !(repeat & 2u);
+      if (seq->panscan && Get1(b)) {
+         /* PS_PRESENT. The presenter handles cropping. Each display window
+          * carries two 18-bit offsets and two 14-bit dimensions. */
+         const unsigned windows = seq->interlace && !seq->psf
+                                    ? 2u + (repeat & 1u)
+                                    : 1u + (seq->pulldown ? repeat : 0u);
+         if (b->bits - b->pos < windows * 64u)
+            return SUNXI_VC1_ERR;
+         b->pos += windows * 64u;
+      }
       if (b->over)
          return SUNXI_VC1_ERR;
       if (type == SUNXI_VC1_PTYPE_SKIPPED) {
          out->type = type;
          out->mb_start_bit = out->first_plane_bit = (unsigned)b->pos;
          out->ephs = sunxi_vc1_ephs(seq);
+         *st = next;
          return SUNXI_VC1_OK;
       }
       rnd = Get1(b);                         /* RNDCTRL */
       if (seq->interlace)
          (void)Get1(b);                     /* UVSAMP (a display hint; no register) */
-      if (seq->finterpflag)
+      if (out->field_picture) {
+         if (!seq->refdist_flag)
+            next.refdist = 0;
+         else if (type < SUNXI_VC1_PTYPE_B) {
+            unsigned dist = Get(b, 2);
+            if (dist == 3u)
+               dist += Unary(b, 0, 14);
+            if (dist > 16u)
+               return SUNXI_VC1_ERR;
+            next.refdist = (uint8_t)dist;
+         }
+         if (type >= SUNXI_VC1_PTYPE_B) {
+            out->bfraction_index = Bfraction(b);
+            if (out->bfraction_index >= BFRACTION_INVALID)
+               return SUNXI_VC1_ERR;
+            next.field_fraction = (uint8_t)out->bfraction_index;
+         }
+      } else if (!out->interlaced_frame && seq->finterpflag)
          (void)Get1(b);                     /* INTERPFRM */
    } else {
       if (seq->finterpflag)
@@ -424,10 +479,10 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
       else
          type = SUNXI_VC1_PTYPE_I;
    }
-   if (type == SUNXI_VC1_PTYPE_B) {
-      unsigned idx = Get(b, 3);
-      if (idx == 7u)
-         idx = 7u + Get(b, 4);
+   if (out->field_picture)
+      h /= 2u;
+   if (type == SUNXI_VC1_PTYPE_B && !out->interlaced_frame && !out->field_picture) {
+      const unsigned idx = Bfraction(b);
       if (idx == BFRACTION_INVALID)
          return SUNXI_VC1_ERR;
       if (idx == BFRACTION_BI)
@@ -452,13 +507,52 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
    }
    if (ap && seq->postprocflag)
       (void)Get(b, 2);                       /* POSTPROC */
-   /* SP/MP: MVRANGE in every picture; AP: first field of the P / B header */
+   if (out->interlaced_frame && type == SUNXI_VC1_PTYPE_B) {
+      /* In frame-interlace mode BFRACTION follows the quantizer. BI has its own PTYPE. */
+      out->bfraction_index = Bfraction(b);
+      if (out->bfraction_index >= BFRACTION_INVALID)
+         return SUNXI_VC1_ERR;
+   }
+   uint32_t ilace = ILACE_RAW_FIELDTX | ILACE_RAW_FORWARD;
+   bool two_refs = false;
+   if (out->field_picture) {
+      unsigned forward = next.refdist, backward = 0u;
+      if (type >= SUNXI_VC1_PTYPE_B) {
+         if (out->bfraction_index >= BFRACTION_INVALID)
+            return SUNXI_VC1_ERR;
+         forward = (next.refdist * kBfractionHw[out->bfraction_index]) >> 8;
+         backward = next.refdist > forward ? next.refdist - forward - 1u : 0u;
+      }
+      ilace |= (forward > 3u ? 3u : forward) << 20 | (backward > 3u ? 3u : backward) << 22;
+      two_refs = type == SUNXI_VC1_PTYPE_B || (type == SUNXI_VC1_PTYPE_P && Get1(b));
+      if (two_refs)
+         ilace |= 1u << 31;
+      else if (type == SUNXI_VC1_PTYPE_P)
+         ilace |= (Get1(b) ^ (unsigned)!second) << 25; /* REFFIELD */
+   }
    const unsigned mvrange = seq->extended_mv && (!ap || !intra) ? Unary(b, 0, 3) : 0u;
-   /* AP, interlaced sequence: P pictures carry DMVRANGE (0 none, 1 horizontal, 2 vertical, 3 both = V+14 [2:1]) */
-   const unsigned dmvrange =
-      ap && seq->interlace && seq->extended_dmv && type == SUNXI_VC1_PTYPE_P ? Unary(b, 0, 3) : 0u;
-   if (!ap && seq->multires && type != SUNXI_VC1_PTYPE_B && Get(b, 2) != 0u)
-      return SUNXI_VC1_UNSUPPORTED;          /* RESPIC: a reduced-resolution picture (the engine does not scale) */
+   if (ap && seq->interlace && seq->extended_dmv &&
+       (type == SUNXI_VC1_PTYPE_P || ((out->interlaced_frame || out->field_picture) && type == SUNXI_VC1_PTYPE_B)))
+      ilace |= Unary(b, 0, 3) << 1;          /* DMVRANGE */
+   if (!ap && seq->multires) {
+      /* ST 421 §§7.1.1.10, 8.2.2 and 8.4.4.13. B and BI have no
+       * resolution field. Only an I picture can start a new size. */
+      if (type == SUNXI_VC1_PTYPE_I || type == SUNXI_VC1_PTYPE_P) {
+         const unsigned mode = Get(b, 2);
+         if (b->over || (type != SUNXI_VC1_PTYPE_I && (!st->have_resolution || mode != st->respic)))
+            return SUNXI_VC1_ERR;
+         next.respic = (uint8_t)mode;
+         next.have_resolution = true;
+      } else if (!st->have_resolution) {
+         return SUNXI_VC1_ERR;
+      }
+      out->respic = next.respic;
+      w = sunxi_vc1_mbs(w, out->respic & 1u);
+      h = sunxi_vc1_mbs(h, out->respic & 2u);
+   } else {
+      next.have_resolution = false;
+      next.respic = 0;
+   }
    if (!ap && seq->res_x8 && intra && Get1(b))
       return SUNXI_VC1_UNSUPPORTED;          /* X8 (WMV2-style) intra picture */
 
@@ -466,12 +560,58 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
    uint32_t mv = MV_RAW_MVTYPEMB | (mvrange & 3u) << 10;
    uint32_t qp = (pqindex & 31u) | (halfqp & 1u) << 8 | (pquantizer & 1u) << 9;
    uint32_t intencomp = 0;
+   unsigned field_flags = 0;
    unsigned mvmode = MV_1MV;
    bool ic = false, used = false, raw = true;
    unsigned ttmbf = 1u, ttfrm = 0u;
 
    if (type == SUNXI_VC1_PTYPE_P || type == SUNXI_VC1_PTYPE_B) {
-      if (type == SUNXI_VC1_PTYPE_P) {
+      bool fourmv = false;
+      if (out->field_picture) {
+         const unsigned low = pq > 12u ? 0u : 1u;
+         if (type == SUNXI_VC1_PTYPE_P) {
+            mvmode = kMvMode[low][Unary(b, 1, 4)];
+            if (mvmode == MV_IC) {
+               mvmode = kMvMode2[low][Unary(b, 1, 3)];
+               /* INTCOMPFIELD: 1 both, 00 top only, 01 bottom only. */
+               field_flags = Get1(b) ? 3u : 1u + Get1(b);
+               for (unsigned k = 0; k < 2; ++k) {
+                  unsigned scale = 32u, shift = 0;
+                  if (field_flags & (1u << k)) {
+                     scale = Get(b, 6);
+                     shift = Get(b, 6);
+                  }
+                  intencomp |= (scale | shift << 8) << (16u * k);
+               }
+               ic = true;
+            }
+         } else {
+            mvmode = kMvMode2[low][Unary(b, 1, 3)];
+            int rc = ParsePlane(b, PLANE_FORWARDMB, w, h, bitplanes, scratch, &raw, &used);
+            if (rc)
+               return rc;
+            if (!raw)
+               ilace &= ~ILACE_RAW_FORWARD;
+         }
+         ilace |= Get(b, 3) << 4;            /* MBMODETAB */
+         ilace |= Get(b, two_refs ? 3 : 2) << 8;
+         ilace |= Get(b, 3) << 12;
+         if (mvmode == MV_MIXED)
+            ilace |= (1u << 3) | (Get(b, 2) << 18);
+      } else if (out->interlaced_frame) {
+         fourmv = type == SUNXI_VC1_PTYPE_P && Get1(b);
+         /* PIC_MV.MVMODE and PIC_INTERLACE.MV4SWITCH encode the same choice. */
+         mvmode = fourmv ? MV_MIXED : MV_1MV;
+         ilace |= (uint32_t)fourmv << 3;
+         if (Get1(b)) {                      /* INTCOMP is reserved zero for B */
+            if (type == SUNXI_VC1_PTYPE_B)
+               return SUNXI_VC1_ERR;
+            const unsigned scale = Get(b, 6), shift = Get(b, 6);
+            intencomp = scale | shift << 8 | scale << 16 | shift << 24;
+            ilace |= 1u << 15;
+            ic = true;
+         }
+      } else if (type == SUNXI_VC1_PTYPE_P) {
          const unsigned low = pq > 12u ? 0u : 1u;
          mvmode = kMvMode[low][Unary(b, 1, 4)];
          if (mvmode == MV_IC) {
@@ -487,21 +627,34 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
             if (!raw)
                mv &= ~MV_RAW_MVTYPEMB;
          }
-      } else {
-         mvmode = Get1(b) ? MV_1MV : MV_HPEL_BILIN;
+      }
+      if (!out->field_picture && type == SUNXI_VC1_PTYPE_B) {
+         if (!out->interlaced_frame)
+            mvmode = Get1(b) ? MV_1MV : MV_HPEL_BILIN;
          int rc = ParsePlane(b, PLANE_DIRECTMB, w, h, bitplanes, scratch, &raw, &used);
          if (rc)
             return rc;
          if (!raw)
             ctrl &= ~CTRL_RAW_DIRECTMB;
       }
-      int rc = ParsePlane(b, PLANE_SKIPMB, w, h, bitplanes, scratch, &raw, &used);
-      if (rc)
-         return rc;
-      if (!raw)
-         ctrl &= ~CTRL_RAW_SKIPMB;
-      mv |= Get(b, 2) << 16;                 /* MVTAB */
-      ctrl |= Get(b, 2) << 22;               /* CBPTAB */
+      if (!out->field_picture) {
+         int rc = ParsePlane(b, PLANE_SKIPMB, w, h, bitplanes, scratch, &raw, &used);
+         if (rc)
+            return rc;
+         if (!raw)
+            ctrl &= ~CTRL_RAW_SKIPMB;
+      }
+      if (out->interlaced_frame) {
+         ilace |= Get(b, 2) << 4;            /* MBMODETAB */
+         ilace |= Get(b, 2) << 8;            /* IMVTAB */
+         ilace |= Get(b, 3) << 12;           /* ICBPTAB */
+         ilace |= Get(b, 2) << 16;           /* 2MVBPTAB */
+         if (fourmv || type == SUNXI_VC1_PTYPE_B)
+            ilace |= Get(b, 2) << 18;        /* 4MVBPTAB */
+      } else if (!out->field_picture) {
+         mv |= Get(b, 2) << 16;              /* MVTAB */
+         ctrl |= Get(b, 2) << 22;            /* CBPTAB */
+      }
       if (seq->dquant)
          qp = VopDquant(b, seq, pq, qp);
       if (seq->vstransform) {
@@ -509,6 +662,13 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
          ttfrm = ttmbf ? Get(b, 2) : 0u;
       }
    } else if (ap) {
+      if (out->interlaced_frame) {
+         int rc = ParsePlane(b, PLANE_FIELDTX, w, h, bitplanes, scratch, &raw, &used);
+         if (rc)
+            return rc;
+         if (!raw)
+            ilace &= ~ILACE_RAW_FIELDTX;
+      }
       /* AP I / BI: ACPRED is a bitplane; overlap smoothing per picture (CONDOVER) or per MB (OVERFLAGS) */
       int rc = ParsePlane(b, PLANE_ACPRED, w, h, bitplanes, scratch, &raw, &used);
       if (rc)
@@ -539,23 +699,45 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
       return SUNXI_VC1_ERR;
 
    /* the state the next picture sees */
-   sunxi_vc1_state next = *st;
    if (ap)
       next.rnd = (uint8_t)rnd;          /* AP: RNDCTRL is in the header */
    else if (intra)
       next.rnd = 1u;
    else if (type == SUNXI_VC1_PTYPE_P)
       next.rnd ^= 1u;
-   if (type == SUNXI_VC1_PTYPE_P) {
+   if (out->field_picture && type <= SUNXI_VC1_PTYPE_P) {
+      if (!second) {
+         next.prev_field_ic = type == SUNXI_VC1_PTYPE_I ? 0 : st->field_ic[1];
+         next.field_ic[1] = 0;
+      }
+      next.field_ic[second] = intencomp | field_flags << 30;
+      if (type == SUNXI_VC1_PTYPE_P) {
+         out->ic_b0 = second ? st->field_ic[0] : 0;
+         out->ic_f0 = second ? 0 : next.prev_field_ic;
+         ilace |= field_flags << 26;
+      }
+      next.last_p_ic = 0;
+      next.last_p_intencomp = 0;
+   } else if (type == SUNXI_VC1_PTYPE_P || type == SUNXI_VC1_PTYPE_I) {
       next.last_p_ic = ic;
       next.last_p_intencomp = intencomp;
-   } else if (type == SUNXI_VC1_PTYPE_I) {
-      next.last_p_ic = 0u;
-      next.last_p_intencomp = 0u;
+      next.field_ic[0] = next.field_ic[1] = next.prev_field_ic = 0;
    }
    if (type == SUNXI_VC1_PTYPE_B) {
-      ic = st->last_p_ic != 0u;            /* the forward reference compensated as the last P did (notes §2.6) */
-      intencomp = st->last_p_intencomp;
+      if (out->field_picture) {
+         /* The last anchor's second field supplies PIC_INTENCOMP.
+          * ICB0 holds its first field, ICF0 the older anchor's second.
+          * Both B fields read the same history and never advance it. */
+         field_flags = st->field_ic[1] >> 30;
+         ilace |= field_flags << 26;
+         intencomp = st->field_ic[1] & 0x3f3f3f3fu;
+         out->ic_b0 = st->field_ic[0];
+         out->ic_f0 = second ? 0 : st->prev_field_ic;
+         ic = field_flags != 0;
+      } else {
+         ic = st->last_p_ic != 0u;
+         intencomp = ic ? st->last_p_intencomp : 0u;
+      }
       const unsigned f = out->bfraction_index;
       mv |= kBfractionHw[f] | ((BFRACTION_LT_HALF_MASK >> f) & 1u) << 9;
    }
@@ -563,7 +745,7 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
    ctrl |= type | (out->rangeredfrm ? 1u << 8 : 0u) | (next.rnd & 1u) << 17 | (ttmbf & 1u) << 25 | (ttfrm & 3u) << 26;
    if (used)
       ctrl |= CTRL_BITPLANES;
-   mv |= (uint32_t)mvmode << 12 | (ic ? 1u << 14 : 0u);
+   mv |= (uint32_t)mvmode << 12 | (ic && !out->field_picture ? 1u << 14 : 0u);
 
    out->type = type;
    out->mb_start_bit = (unsigned)b->pos;
@@ -573,11 +755,13 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
    out->intensity_comp = ic;
    out->bitplanes_used = used;
    out->ephs = sunxi_vc1_ephs(seq);
-   out->pic_ctrl = ctrl;
+   out->pic_ctrl = ctrl | (out->interlaced_frame ? 2u << 4 : 0u);
+   if (out->field_picture)
+      out->pic_ctrl |= (3u << 4) | ((uint32_t)out->bottom_field << 6) | ((uint32_t)second << 7);
    out->pic_qp = qp;
    out->pic_mv = mv;
    out->intencomp = intencomp;
-   out->interlace = ILACE_RAW_FIELDTX | ILACE_RAW_FORWARD | dmvrange << 1;   /* progressive frame: the interlace planes absent */
+   out->interlace = ilace;
    *st = next;
    return SUNXI_VC1_OK;
 }
@@ -591,6 +775,226 @@ static int ParseSpMp(const sunxi_vc1_seq *seq, unsigned w, unsigned h, BR *b, su
  */
 #define AP_HEADER_BYTES 8192u
 #define AP_MAX_EPB      1024u
+
+/* Annex B figure 160 puts each reduced sample on an even output column
+ * and halfway between two lines. Interpolate at that phase,
+ * extend edges and round once. Never cross the Cb/Cr byte boundary. */
+void sunxi_vc1_expand_plane(uint8_t *dst, unsigned dst_pitch, const uint8_t *src, unsigned src_pitch,
+                            unsigned width, unsigned height, unsigned channels, unsigned respic)
+{
+   const bool hx = respic & 1u, hy = respic & 2u;
+   const unsigned sw = hx ? (width + 1u) / 2u : width;
+   const unsigned sh = hy ? (height + 1u) / 2u : height;
+   for (unsigned y = 0; y < height; ++y) {
+      const unsigned sy = hy ? y / 2u : y;
+      const uint8_t *a = src + (size_t)sy * src_pitch;
+      const unsigned ny = (y & 1u) ? (sy + 1u < sh ? sy + 1u : sy) : (sy ? sy - 1u : 0u);
+      const uint8_t *b = hy ? src + (size_t)ny * src_pitch : a;
+      uint8_t *d = dst + (size_t)y * dst_pitch;
+      if (!hx) {
+         for (unsigned x = 0; x < width * channels; ++x)
+            d[x] = (uint8_t)((3u * a[x] + b[x] + 2u) >> 2);
+         continue;
+      }
+      for (unsigned x = 0; x < width; ++x) {
+         const unsigned sx = x / 2u;
+         const unsigned nx = (x & 1u) && sx + 1u < sw ? sx + 1u : sx;
+         for (unsigned c = 0; c < channels; ++c) {
+            const unsigned i = sx * channels + c, j = nx * channels + c;
+            d[x * channels + c] = (uint8_t)((3u * (a[i] + a[j]) + b[i] + b[j] + 4u) >> 3);
+         }
+      }
+   }
+}
+
+size_t sunxi_vc1_field_offset(const uint8_t *data, size_t bytes)
+{
+   if (!data || bytes < 8u)
+      return bytes;
+   for (size_t i = 4; i <= bytes - 4u; ++i)
+      if (!data[i] && !data[i + 1] && data[i + 2] == 1u && data[i + 3] == 0x0cu)
+         return i;
+   return bytes;
+}
+
+int sunxi_vc1_join_slices(const uint8_t *src, size_t size, const sunxi_vc1_slice *slices,
+                          unsigned count, unsigned rows, bool field, bool second,
+                          const uint8_t **data, size_t *bytes, uint8_t **storage)
+{
+   if (!src || !slices || !count || !data || !bytes || !storage || !rows ||
+       count > rows || (second && !field))
+      return SUNXI_VC1_ERR;
+   size_t total = 0, end = 0;
+   unsigned previous = 0;
+   bool gaps = false;
+   for (unsigned i = 0; i < count; ++i) {
+      const size_t loc = slices[i].offset;
+      const size_t n = slices[i].bits / 8u + !!(slices[i].bits & 7u);
+      if (loc < end || loc > size || n > size - loc || n < 5u)
+         return SUNXI_VC1_ERR;
+      const uint8_t *p = src + loc;
+      if (p[0] || p[1] || p[2] != 1u)
+         return SUNXI_VC1_ERR;
+      if (i == 0) {
+         if (p[3] != (second ? 0x0cu : 0x0du))
+            return SUNXI_VC1_ERR;
+      } else if (p[3] == 0x0cu && field && !second) {
+         second = true;
+         previous = 0;
+      } else {
+         /* SLICE_ADDR is nine bits, followed by PIC_HEADER_FLAG. Keep
+          * the optional repeated picture header and all EPBs for VLD. */
+         if (p[3] != 0x0bu || slices[i].bits <= 42u)
+            return SUNXI_VC1_ERR;
+         const unsigned row = (unsigned)p[4] * 2u + (p[5] >> 7);
+         if (row <= previous || row >= (field ? (rows + 1u) / 2u : rows))
+            return SUNXI_VC1_ERR;
+         previous = row;
+      }
+      gaps |= i && loc != end;
+      end = loc + n;
+      total += n; /* disjoint ordered spans within size */
+   }
+   uint8_t *packed = NULL;
+   if (gaps) {
+      packed = malloc(total);
+      if (!packed)
+         return SUNXI_VC1_NO_MEMORY;
+      size_t pos = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         const size_t n = slices[i].bits / 8u + !!(slices[i].bits & 7u);
+         memcpy(packed + pos, src + slices[i].offset, n);
+         pos += n;
+      }
+   }
+   *storage = packed;
+   *data = packed ? packed : src + slices[0].offset;
+   *bytes = total;
+   return SUNXI_VC1_OK;
+}
+
+/* Start codes are byte-aligned in the escaped stream. */
+static size_t NextUnit(const uint8_t *src, size_t pos, size_t end)
+{
+   while (end - pos >= 4u) {
+      const uint8_t *p = memchr(src + pos + 2u, 1, end - pos - 3u);
+      if (!p)
+         break;
+      if (!p[-1] && !p[-2])
+         return (size_t)(p - src) - 2u;
+      pos = (size_t)(p - src) - 1u;
+   }
+   return end;
+}
+
+typedef struct {
+   const uint8_t *p, *end;
+   unsigned zeros, value, bits;
+} ApReader;
+
+/* Read up to eight unescaped bits, keeping at most seven for the next call. */
+static int ApRead(ApReader *r, unsigned n)
+{
+   if (r->bits < n) {
+      if (r->p == r->end)
+         return -1;
+      if (r->zeros >= 2u && *r->p == 3u && r->end - r->p > 1 && r->p[1] <= 3u) {
+         ++r->p;
+         r->zeros = 0;
+      }
+      unsigned v = *r->p++;
+      r->zeros = v ? 0u : r->zeros + 1u;
+      r->value = (r->value << 8) | v;
+      r->bits += 8u;
+   }
+   r->bits -= n;
+   return (int)((r->value >> r->bits) & ((1u << n) - 1u));
+}
+
+/* On A733, EPHS start code detection resynchronises at SLICE_ADDR but
+ * PICHDRLEN is zero. A repeated picture header would be read as MB data.
+ * Keep the nine address bits, clear PIC_HEADER_FLAG and repack the MB
+ * payload at its new bit alignment, including new prevention bytes. */
+static int CopySlice(ApReader picture, ApReader slice, unsigned header_bits,
+                     uint8_t *dst, size_t capacity, size_t *pos)
+{
+   int hi = ApRead(&slice, 8), lo = ApRead(&slice, 2);
+   if (hi < 0 || lo < 0 || !(lo & 1) || capacity - *pos < 2u)
+      return SUNXI_VC1_ERR;
+   while (header_bits) {
+      unsigned n = header_bits < 8u ? header_bits : 8u;
+      int v = ApRead(&picture, n);
+      if (v < 0 || v != ApRead(&slice, n))
+         return SUNXI_VC1_ERR;
+      header_bits -= n;
+   }
+   if (slice.p == slice.end && !slice.bits)
+      return SUNXI_VC1_ERR;
+   dst[(*pos)++] = (uint8_t)hi;
+   unsigned zeros = !hi, prefix = (unsigned)(lo & 2) << 6, take = 6;
+   while (slice.p != slice.end || slice.bits) {
+      unsigned n = slice.p == slice.end && slice.bits < take ? slice.bits : take;
+      int bits = ApRead(&slice, n);
+      if (bits < 0)
+         return SUNXI_VC1_ERR;
+      unsigned v = prefix | ((unsigned)bits << (take - n));
+      if (zeros == 2u && v <= 3u) {
+         if (*pos == capacity)
+            return SUNXI_VC1_ERR;
+         dst[(*pos)++] = 3;
+         zeros = 0;
+      }
+      if (*pos == capacity)
+         return SUNXI_VC1_ERR;
+      dst[(*pos)++] = (uint8_t)v;
+      zeros = v ? 0u : zeros + 1u;
+      prefix = 0;
+      take = 8;
+   }
+   return SUNXI_VC1_OK;
+}
+
+int sunxi_vc1_copy_ap(const uint8_t *src, size_t bytes, unsigned header_bits, unsigned rows,
+                      uint8_t *dst, size_t capacity, size_t *written, unsigned *removed)
+{
+   if (!src || !dst || !written || !removed || bytes < 5u || !header_bits || !rows ||
+       src[0] || src[1] || src[2] != 1 || (src[3] != 0x0d && src[3] != 0x0c))
+      return SUNXI_VC1_ERR;
+   const size_t first = NextUnit(src, 4, bytes);
+   ApReader picture = { .p = src + 4, .end = src + first };
+   size_t begin = 0, pos = 0;
+   unsigned last = 0, count = 0;
+   for (size_t i = first; i < bytes;) {
+      const size_t end = NextUnit(src, i + 4u, bytes);
+      if (src[i + 3] == 0x0b) {
+         if (end - i < 6u)
+            return SUNXI_VC1_ERR;
+         unsigned row = (unsigned)src[i + 4] * 2u + (src[i + 5] >> 7);
+         if (row <= last || row >= rows)
+            return SUNXI_VC1_ERR;
+         last = row;
+         if (src[i + 5] & 0x40u) {
+            size_t n = i + 4u - begin;
+            if (n > capacity - pos)
+               return SUNXI_VC1_ERR;
+            memcpy(dst + pos, src + begin, n);
+            pos += n;
+            ApReader slice = { .p = src + i + 4u, .end = src + end };
+            if (CopySlice(picture, slice, header_bits, dst, capacity, &pos))
+               return SUNXI_VC1_ERR;
+            ++count;
+            begin = end;
+         }
+      }
+      i = end;
+   }
+   if (bytes - begin > capacity - pos)
+      return SUNXI_VC1_ERR;
+   memcpy(dst + pos, src + begin, bytes - begin);
+   *written = pos + (bytes - begin);
+   *removed = count;
+   return SUNXI_VC1_OK;
+}
 
 static unsigned ApEscapedBit(unsigned bit, const uint16_t *epb, unsigned nEpb)
 {
@@ -606,8 +1010,8 @@ static int ParseAdvanced(const sunxi_vc1_seq *seq, unsigned w, unsigned h, const
 {
    if (bytes < 5u || data[0] || data[1] || data[2] != 1u)
       return SUNXI_VC1_ERR;
-   if (data[3] != 0x0Du)
-      return data[3] == 0x0Cu ? SUNXI_VC1_UNSUPPORTED : SUNXI_VC1_ERR;   /* 0x0C: a field picture */
+   if (data[3] != 0x0Du && data[3] != 0x0Cu)
+      return SUNXI_VC1_ERR;
    uint8_t buf[AP_HEADER_BYTES];
    uint16_t epb[AP_MAX_EPB];
    unsigned n = 0, nEpb = 0, zeros = 0;
@@ -625,9 +1029,10 @@ static int ParseAdvanced(const sunxi_vc1_seq *seq, unsigned w, unsigned h, const
    }
    sunxi_vc1_state st = *state;
    BR b = { buf, (size_t)n * 8u, 0u, false, SIZE_MAX };
-   const int rc = ParseSpMp(seq, w, h, &b, &st, bitplanes, scratch, out);
+   const int rc = ParseHeader(seq, data[3] == 0x0Cu, w, h, &b, &st, bitplanes, scratch, out);
    if (rc != SUNXI_VC1_OK)
       return rc;
+   out->ap_header_bits = out->mb_start_bit;
    out->mb_start_bit = ApEscapedBit(out->mb_start_bit, epb, nEpb);
    out->first_plane_bit = ApEscapedBit(out->first_plane_bit, epb, nEpb);
    *state = st;
@@ -640,7 +1045,7 @@ int sunxi_vc1_parse_picture(const sunxi_vc1_seq *seq, bool res_x8_unknown, unsig
 {
    if (!seq || !data || !state || !bitplanes || !scratch || !out || bytes == 0u || bytes > (SIZE_MAX >> 3))
       return SUNXI_VC1_ERR;
-   if (width_mbs == 0u || height_mbs == 0u || width_mbs * height_mbs > SUNXI_VC1_MAX_MBS)
+   if (width_mbs == 0u || height_mbs == 0u || width_mbs > SUNXI_VC1_MAX_MBS / height_mbs)
       return SUNXI_VC1_UNSUPPORTED;
    if (seq->profile == SUNXI_VC1_PROFILE_ADVANCED)
       return ParseAdvanced(seq, width_mbs, height_mbs, data, bytes, state, bitplanes, scratch, out);
@@ -650,7 +1055,7 @@ int sunxi_vc1_parse_picture(const sunxi_vc1_seq *seq, bool res_x8_unknown, unsig
    sunxi_vc1_seq s = *seq;
    sunxi_vc1_state st = *state;
    BR b = { data, bytes * 8u, 0u, false, SIZE_MAX };
-   int rc = ParseSpMp(&s, width_mbs, height_mbs, &b, &st, bitplanes, scratch, out);
+   int rc = ParseHeader(&s, false, width_mbs, height_mbs, &b, &st, bitplanes, scratch, out);
    if (res_x8_unknown && !s.res_x8 && expect_mb_bit != ~0u &&
        (rc == SUNXI_VC1_ERR || (rc == SUNXI_VC1_OK && out->mb_start_bit != expect_mb_bit &&
                                 (out->type == SUNXI_VC1_PTYPE_I || out->type == SUNXI_VC1_PTYPE_BI)))) {
@@ -659,7 +1064,7 @@ int sunxi_vc1_parse_picture(const sunxi_vc1_seq *seq, bool res_x8_unknown, unsig
       st = *state;
       BR b2 = { data, bytes * 8u, 0u, false, SIZE_MAX };
       sunxi_vc1_picture alt;
-      const int rc2 = ParseSpMp(&s, width_mbs, height_mbs, &b2, &st, bitplanes, scratch, &alt);
+      const int rc2 = ParseHeader(&s, false, width_mbs, height_mbs, &b2, &st, bitplanes, scratch, &alt);
       if (rc2 != SUNXI_VC1_ERR && (rc2 != SUNXI_VC1_OK || alt.mb_start_bit == expect_mb_bit)) {
          rc = rc2;
          *out = alt;
@@ -667,7 +1072,7 @@ int sunxi_vc1_parse_picture(const sunxi_vc1_seq *seq, bool res_x8_unknown, unsig
          st = *state;                         /* keep the first answer; redo its state change */
          BR b3 = { data, bytes * 8u, 0u, false, SIZE_MAX };
          s.res_x8 = 0u;
-         rc = ParseSpMp(&s, width_mbs, height_mbs, &b3, &st, bitplanes, scratch, out);
+         rc = ParseHeader(&s, false, width_mbs, height_mbs, &b3, &st, bitplanes, scratch, out);
       }
    }
    if (rc == SUNXI_VC1_OK)
