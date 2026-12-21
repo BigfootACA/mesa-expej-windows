@@ -108,7 +108,7 @@ if fs.is_file(_dxil_spv_root / 'dxil_spirv_c.cpp')
       _dxil_spv_root / 'bc/module.cpp',
       _dxil_spv_root / 'bc/metadata.cpp',
       _dxil_spv_root / 'bc/disassembler.cpp',
-      _dxil_spv_root / 'bc/module_dxbc_stub.cpp',
+      'sunxi_dxil_dxbc_stub.cpp',
       _dxil_spv_root / 'spirv_module.cpp',
       _dxil_spv_root / 'descriptor_qa.cpp',
       _dxil_spv_root / 'spirv_module_instrumentation.cpp',
