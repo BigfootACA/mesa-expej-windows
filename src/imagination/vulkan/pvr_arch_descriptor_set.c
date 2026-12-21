@@ -80,8 +80,36 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
    desc_mapping->size = range;
 }
 
+static inline void
+pvr_desc_set_set_lod_dep(struct pvr_descriptor_set *set,
+                         const struct pvr_descriptor_set_layout_binding *binding,
+                         uint32_t elem,
+                         bool lod_dep)
+{
+   const uint32_t idx = binding->first_desc_idx + elem;
+   if (idx < 64) {
+      if (lod_dep)
+         set->lod_dep_mask |= BITFIELD64_BIT(idx);
+      else
+         set->lod_dep_mask &= ~BITFIELD64_BIT(idx);
+   } else if (lod_dep) {
+      set->lod_dep_overflow = true;
+   }
+}
+
+static inline bool
+pvr_desc_set_get_lod_dep(const struct pvr_descriptor_set *set,
+                         const struct pvr_descriptor_set_layout_binding *binding,
+                         uint32_t elem)
+{
+   const uint32_t idx = binding->first_desc_idx + elem;
+   if (idx < 64)
+      return (set->lod_dep_mask & BITFIELD64_BIT(idx)) != 0;
+   return set->lod_dep_overflow;
+}
+
 static void
-write_sampler(const struct pvr_descriptor_set *set,
+write_sampler(struct pvr_descriptor_set *set,
               const VkDescriptorImageInfo *image_info,
               const struct pvr_descriptor_set_layout_binding *binding,
               uint32_t elem)
@@ -98,12 +126,20 @@ write_sampler(const struct pvr_descriptor_set *set,
       sampler = info_sampler;
    }
 
+   if (!sampler) {
+      pvr_desc_set_set_lod_dep(set, binding, elem, false);
+      memset(desc_mapping, 0, sizeof(struct pvr_sampler_descriptor));
+      return;
+   }
+
+   pvr_desc_set_set_lod_dep(set, binding, elem, !sampler->ignores_lod);
    struct pvr_sampler_descriptor sampler_desc = sampler->descriptor;
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
 }
 
 static void
-write_image_sampler(const struct pvr_descriptor_set *set,
+write_image_sampler(const struct pvr_device *device,
+                    struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
                     const struct pvr_descriptor_set_layout_binding *binding,
                     uint32_t elem)
@@ -118,17 +154,24 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                                     ? binding->immutable_samplers[elem]
                                     : info_sampler;
 
-   image_sampler_desc.sampler = sampler->descriptor;
+   if (sampler)
+      image_sampler_desc.sampler = sampler->descriptor;
+   bool single_mip = false;
 
-   if (image_info->imageView != VK_NULL_HANDLE) {
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      if (!device->vk.enabled_features.nullDescriptor)
+         image_sampler_desc.image = device->null_image_desc;
+   } else {
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+      single_mip = image_view->vk.level_count == 1;
       image_sampler_desc.image =
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
       /* A8 is sampled with U8, whose border table entry takes its value
        * from red. For opaque black the only stored channel is alpha = 1,
        * so the U8 entry must contain the same value as opaque white.
        */
-      if (image_view->vk.format == VK_FORMAT_A8_UNORM &&
+      if (sampler &&
+          image_view->vk.format == VK_FORMAT_A8_UNORM &&
           sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) {
          uint64_t border_mask;
          uint64_t border_white;
@@ -155,19 +198,34 @@ write_image_sampler(const struct pvr_descriptor_set *set,
       }
    }
 
+   pvr_desc_set_set_lod_dep(set,
+                            binding,
+                            elem,
+                            sampler &&
+                               !(sampler->ignores_lod ||
+                                 (sampler->same_min_mag_no_aniso && single_mip)));
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
 }
 
 static void
-write_input_attachment(const struct pvr_descriptor_set *set,
+write_input_attachment(const struct pvr_device *device,
+                       const struct pvr_descriptor_set *set,
                        const VkDescriptorImageInfo *image_info,
                        const struct pvr_descriptor_set_layout_binding *binding,
                        uint32_t elem)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      if (device->vk.enabled_features.nullDescriptor)
+         memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      else
+         memcpy(desc_mapping, &device->null_image_desc, sizeof(device->null_image_desc));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
@@ -176,16 +234,24 @@ write_input_attachment(const struct pvr_descriptor_set *set,
 }
 
 static void
-write_sampled_image(const struct pvr_descriptor_set *set,
+write_sampled_image(const struct pvr_device *device,
+                    const struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
                     const struct pvr_descriptor_set_layout_binding *binding,
-                    uint32_t elem,
-                    const struct pvr_device_info *dev_info)
+                    uint32_t elem)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      if (device->vk.enabled_features.nullDescriptor)
+         memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      else
+         memcpy(desc_mapping, &device->null_image_desc, sizeof(device->null_image_desc));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
@@ -278,6 +344,14 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
           binding->immutable_samplers) {
          for (uint32_t j = 0; j < binding->descriptor_count; j++) {
             write_sampler(set, NULL, binding, j);
+         }
+      } else if (binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                 binding->immutable_samplers) {
+         for (uint32_t j = 0; j < binding->descriptor_count; j++) {
+            pvr_desc_set_set_lod_dep(set,
+                                     binding,
+                                     j,
+                                     !binding->immutable_samplers[j]->ignores_lod);
          }
       }
    }
@@ -405,7 +479,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
                                 write->dstArrayElement + j);
@@ -414,11 +489,11 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 &write->pImageInfo[j],
                                 binding,
-                                write->dstArrayElement + j,
-                                dev_info);
+                                write->dstArrayElement + j);
          }
          break;
 
@@ -447,7 +522,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    &write->pImageInfo[j],
                                    binding,
                                    write->dstArrayElement + j);
@@ -519,6 +595,16 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                (uint8_t *)dst_set->mapping + dst_desc_offset;
 
             memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
+            if (src_binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                src_binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+               bool lod_dep = pvr_desc_set_get_lod_dep(src_set,
+                                                       src_binding,
+                                                       copy->srcArrayElement + j);
+               pvr_desc_set_set_lod_dep(dst_set,
+                                        dst_binding,
+                                        copy->dstArrayElement + j,
+                                        lod_dep);
+            }
          }
       }
    }
@@ -590,7 +676,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_image_sampler(set,
+            write_image_sampler(device,
+                                set,
                                 info,
                                 layout_binding,
                                 entry->array_element + j);
@@ -602,11 +689,11 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_sampled_image(set,
+            write_sampled_image(device,
+                                set,
                                 info,
                                 layout_binding,
-                                entry->array_element + j,
-                                dev_info);
+                                entry->array_element + j);
          }
          break;
 
@@ -644,7 +731,8 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)(data + j * entry->stride);
 
-            write_input_attachment(set,
+            write_input_attachment(device,
+                                   set,
                                    info,
                                    layout_binding,
                                    entry->array_element + j);

@@ -63,6 +63,7 @@
 #include "pvr_util.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "util/cache_ops.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
@@ -213,10 +214,14 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
 
       /* Vulkan requires all submitted uses to have completed before reset.
        * Keep exclusive ownership until that point, just like a framebuffer.
-       * Limit retained states to eight, each with at most 32 MiB scratch.
+       * Limit retained states to sixteen; all share one high-water SPM scratch.
        */
       if (entry->cache_idle)
          break;
+      if (entry->cache_subcmds > 1) {
+         entry->cache_subcmds--;
+         break;
+      }
       bool complete = true;
       for (uint32_t i = 0; i < entry->render_targets_count; i++) {
          struct pvr_render_target *rt = &entry->render_targets[i];
@@ -224,7 +229,7 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
             complete &= !rt->rt_dataset[view]->need_frag;
       }
       if (entry->cache_eligible && entry->cache_subcmds == 1 && complete) {
-         if (device->render_state_cache_count == 8) {
+         if (device->render_state_cache_count >= 16) {
             list_for_each_entry (struct pvr_render_state, old,
                                  &device->render_states, link) {
                if (!old->cache_idle)
@@ -310,6 +315,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       }
    }
 
+   const bool is_cpu_cached =
+      !!(mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
    if (fd_info && fd_info->handleType) {
       assert(
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
@@ -357,10 +365,12 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        */
       const uint64_t alignment = device->heaps.general_heap->page_size;
 
-      const uint32_t flags =
+      uint32_t flags =
          (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
             ? PVR_WINSYS_BO_FLAG_CPU_ACCESS
             : 0;
+      if (is_cpu_cached)
+         flags |= PVR_WINSYS_BO_FLAG_CPU_CACHED;
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
@@ -371,6 +381,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          goto err_vk_device_memory_destroy;
    }
 
+   mem->is_cpu_cached = is_cpu_cached;
    *pMem = pvr_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -415,7 +426,7 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
        * https://www.kernel.org/doc/html/latest/driver-api/dma-buf.html#c.dma_buf_ops
        */
       pMemoryFdProperties->memoryTypeBits =
-         BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
+         device->pdevice->memory_type_mask_dmabuf;
       return VK_SUCCESS;
    default:
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -524,6 +535,31 @@ VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
                                      uint32_t memoryRangeCount,
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
+   bool flushed = false;
+
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      const VkMappedMemoryRange *range = &pMemoryRanges[i];
+      VK_FROM_HANDLE(pvr_device_memory, mem, range->memory);
+
+      if (!mem || !mem->is_cpu_cached || !mem->bo->map)
+         continue;
+
+      const VkDeviceSize size =
+         vk_device_memory_range(&mem->vk, range->offset, range->size);
+      if (size == 0)
+         continue;
+
+      if (!flushed) {
+         util_pre_flush_fence();
+         flushed = true;
+      }
+
+      util_flush_range_no_fence((uint8_t *)mem->bo->map + range->offset, size);
+   }
+
+   if (flushed)
+      util_post_flush_fence();
+
    return VK_SUCCESS;
 }
 
@@ -532,6 +568,32 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
+   bool invalidated = false;
+
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      const VkMappedMemoryRange *range = &pMemoryRanges[i];
+      VK_FROM_HANDLE(pvr_device_memory, mem, range->memory);
+
+      if (!mem || !mem->is_cpu_cached || !mem->bo->map)
+         continue;
+
+      const VkDeviceSize size =
+         vk_device_memory_range(&mem->vk, range->offset, range->size);
+      if (size == 0)
+         continue;
+
+      if (!invalidated) {
+         util_pre_flush_fence();
+         invalidated = true;
+      }
+
+      util_flush_inval_range_no_fence((uint8_t *)mem->bo->map + range->offset,
+                                      size);
+   }
+
+   if (invalidated)
+      util_post_flush_inval_fence();
+
    return VK_SUCCESS;
 }
 
@@ -1029,7 +1091,7 @@ void pvr_GetBufferMemoryRequirements2(
     *    structure for the physical device is supported for the resource.
     */
    pMemoryRequirements->memoryRequirements.memoryTypeBits =
-      BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
+      device->pdevice->memory_type_mask_buffer;
 
    pMemoryRequirements->memoryRequirements.alignment = buffer->alignment;
 
@@ -1139,10 +1201,11 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     *    if the memory type 'i' in the VkPhysicalDeviceMemoryProperties
     *    structure for the physical device is supported for the resource.
     */
-   uint32_t memory_types = BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
+   uint32_t memory_types = device->pdevice->memory_type_mask_buffer;
    if ((image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
-       !image->vk.external_handle_types)
-      memory_types |= BITFIELD_BIT(PVR_MEMORY_TYPE_TRANSIENT);
+       !image->vk.external_handle_types &&
+       device->pdevice->transient_memory_type >= 0)
+      memory_types |= BITFIELD_BIT(device->pdevice->transient_memory_type);
 
    /* TODO: The returned size is aligned here in case of arrays/CEM (as is done
     * in GetImageMemoryRequirements()), but this should be known at image

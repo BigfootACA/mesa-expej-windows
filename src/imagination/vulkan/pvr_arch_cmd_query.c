@@ -187,7 +187,8 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
          VkResult result;
 
          /* Kick render. */
-         state->current_sub_cmd->gfx.barrier_store = true;
+         struct pvr_sub_cmd *prev_sub_cmd = state->current_sub_cmd;
+         prev_sub_cmd->gfx.barrier_store = true;
 
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
          if (result != VK_SUCCESS)
@@ -197,6 +198,9 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
                                                     PVR_SUB_CMD_TYPE_GRAPHICS);
          if (result != VK_SUCCESS)
             return;
+
+         if (prev_sub_cmd->gfx.dr_info == state->current_sub_cmd->gfx.dr_info)
+            prev_sub_cmd->gfx.dr_info = NULL;
 
          /* Use existing render setup, but load color attachments from HW
           * BGOBJ.

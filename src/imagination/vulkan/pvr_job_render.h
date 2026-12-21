@@ -76,6 +76,7 @@ struct pvr_render_job {
       bool frag_uses_atomic_ops : 1;
       bool disable_compute_overlap : 1;
       bool enable_bg_tag : 1;
+      bool pr_enable_bg_tag : 1;
       bool process_empty_tiles : 1;
       bool get_vis_results : 1;
       bool has_depth_attachment : 1;
@@ -111,6 +112,7 @@ struct pvr_render_job {
       uint32_t layer_size;
       enum ROGUE_CR_ZLS_FORMAT_TYPE zls_format;
       enum pvr_memlayout memlayout;
+      enum pvr_fbc_layout fbc;
 
       /* TODO: Is this really necessary? Maybe we can extract all useful
        * information and drop this member. */
@@ -131,6 +133,8 @@ struct pvr_render_job {
     * on partition store.
     */
    uint32_t max_tiles_in_flight;
+
+   uint32_t usc_clear_register[8];
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];

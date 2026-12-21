@@ -279,6 +279,66 @@ pvr_vk_format_is_combined_ds(VkFormat format)
    return vk_format_has_depth(format) && vk_format_has_stencil(format);
 }
 
+static inline bool
+pvr_format_is_emulated_bc(VkFormat vk_format)
+{
+   return vk_format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK &&
+          vk_format <= VK_FORMAT_BC7_SRGB_BLOCK;
+}
+
+/* All-zero BC1 blocks select color0 in 3-color+alpha mode (opaque black,
+ * alpha = 1.0), and BC6H has an implicit unit alpha channel in its RGBA16F
+ * backing storage. When transitioned from VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+ * initialize the decoded backing storage to (0, 0, 0, 1).
+ */
+static inline bool
+pvr_bc_zero_init_has_unit_alpha(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline VkFormat
+pvr_bc_backing_format(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC2_UNORM_BLOCK:
+   case VK_FORMAT_BC3_UNORM_BLOCK:
+   case VK_FORMAT_BC7_UNORM_BLOCK:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+   case VK_FORMAT_BC2_SRGB_BLOCK:
+   case VK_FORMAT_BC3_SRGB_BLOCK:
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return VK_FORMAT_R8_SNORM;
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return VK_FORMAT_R8G8_SNORM;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   default:
+      return vk_format;
+   }
+}
+
 static inline uint32_t
 pvr_vk_format_get_common_color_channel_count(VkFormat src_format,
                                              VkFormat dst_format)

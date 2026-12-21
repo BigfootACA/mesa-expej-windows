@@ -880,6 +880,29 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_spm_finish_scratch_buffer_store;
 
+   {
+      const struct pvr_texture_state_info null_tex_info = {
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .mem_layout = PVR_MEMLAYOUT_TWIDDLED,
+         .type = VK_IMAGE_VIEW_TYPE_2D,
+         .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .extent = { .width = 1, .height = 1, .depth = 1 },
+         .array_size = 1,
+         .mip_levels = 1,
+         .sample_count = 1,
+         .stride = 1,
+         .swizzle = { PIPE_SWIZZLE_0,
+                      PIPE_SWIZZLE_0,
+                      PIPE_SWIZZLE_0,
+                      PIPE_SWIZZLE_0 },
+         .addr = device->robustness_buffer->vma->dev_addr,
+      };
+      result =
+         pvr_arch_pack_tex_state(device, &null_tex_info, &device->null_image_desc);
+      if (result != VK_SUCCESS)
+         goto err_pvr_robustness_buffer_finish;
+   }
+
    result = pvr_arch_border_color_table_init(device);
    if (result != VK_SUCCESS)
       goto err_pvr_robustness_buffer_finish;
@@ -903,6 +926,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
+   device->render_state_cache_count = 0;
+   device->render_state_cache_hits = 0;
+   device->render_state_cache_misses = 0;
 
    *pDevice = pvr_device_to_handle(device);
 

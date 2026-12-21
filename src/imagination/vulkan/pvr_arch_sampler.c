@@ -231,6 +231,13 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
 
+   sampler->same_min_mag_no_aniso =
+      min_filter == mag_filter && !pCreateInfo->anisotropyEnable;
+   sampler->ignores_lod =
+      sampler->same_min_mag_no_aniso &&
+      pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      pCreateInfo->minLod == 0.0f && pCreateInfo->maxLod == 0.0f;
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;

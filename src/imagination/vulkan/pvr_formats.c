@@ -244,6 +244,10 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
        pdevice->formats.formats[format].bind != 0) {
+      if (util_format_description(format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+          !PVR_HAS_FEATURE(&pdevice->dev_info, astc)) {
+         return NULL;
+      }
       return &pdevice->formats.formats[format];
    }
 

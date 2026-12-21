@@ -211,6 +211,8 @@ struct pvr_sub_cmd_gfx {
     */
    bool frag_has_side_effects;
    bool has_pixel_merge_draw;
+   bool has_depth_list_merge_draw;
+   uint8_t pixel_merge_draw_count;
 
    /* True if any vertex shader used in this sub command contains both
     * texture reads and texture writes.
@@ -246,6 +248,8 @@ struct pvr_sub_cmd_compute {
    struct pvr_csb control_stream;
 
    uint32_t num_shared_regs;
+   uint32_t bc_decode_work;
+   uint64_t estimated_work;
 
    /* True if any shader used in this sub command uses atomic
     * operations.
@@ -255,6 +259,10 @@ struct pvr_sub_cmd_compute {
    bool uses_barrier;
 
    bool pds_sw_barrier_requires_clearing;
+
+   bool needs_shared_fence;
+
+   bool is_sliced_compute;
 };
 
 struct pvr_sub_cmd_transfer {

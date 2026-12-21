@@ -82,7 +82,31 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* Tightly-packed linear raw BC blocks appended inside total_size for
+    * emulated BC images created with VK_IMAGE_USAGE_TRANSFER_SRC_BIT so
+    * image-to-buffer and cross-format image copies remain bit-exact.
+    */
+   VkDeviceSize bc_raw_offset;
+   VkDeviceSize bc_raw_layer_size;
+   VkDeviceSize bc_raw_mip_offsets[14];
 };
+
+static inline bool
+pvr_image_has_bc_raw(const struct pvr_image *image)
+{
+   return image->bc_raw_offset != 0U;
+}
+
+static inline uint64_t
+pvr_image_get_bc_raw_addr(const struct pvr_image *image,
+                          uint32_t mip,
+                          uint32_t layer)
+{
+   return image->dev_addr.addr + image->bc_raw_offset +
+          (VkDeviceSize)layer * image->bc_raw_layer_size +
+          image->bc_raw_mip_offsets[mip];
+}
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
@@ -163,13 +187,38 @@ pvr_plane_from_aspect_const(const struct pvr_image *image,
 bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
                                 VkFormat format);
 
-/* Formats that may be TFBC compressed (see pvr_image_init()). */
-static inline bool pvr_image_format_may_fbc(VkFormat format)
+/* Formats exposed via the external DRM 16x4 FBCDC modifier ABI. */
+static inline bool pvr_fbc_modifier_format_supported(VkFormat format)
 {
    return format == VK_FORMAT_R8G8B8A8_UNORM ||
           format == VK_FORMAT_R8G8B8A8_SRGB ||
           format == VK_FORMAT_B8G8R8A8_UNORM ||
           format == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+static inline bool pvr_image_format_is_hdr32_fbc(VkFormat format)
+{
+   return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+          format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+          format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+          format == VK_FORMAT_R16G16_SFLOAT ||
+          format == VK_FORMAT_R16G16_UNORM ||
+          format == VK_FORMAT_R32_SFLOAT;
+}
+
+/* Formats that may be TFBC compressed (see pvr_image_init()). */
+static inline bool pvr_image_format_may_fbc(VkFormat format)
+{
+   return pvr_fbc_modifier_format_supported(format) ||
+          pvr_image_format_is_hdr32_fbc(format);
+}
+
+static inline bool pvr_depth_format_may_fbc(VkFormat format)
+{
+   return format == VK_FORMAT_D24_UNORM_S8_UINT ||
+          format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+          format == VK_FORMAT_D32_SFLOAT ||
+          format == VK_FORMAT_D16_UNORM;
 }
 
 struct pvr_image_view {

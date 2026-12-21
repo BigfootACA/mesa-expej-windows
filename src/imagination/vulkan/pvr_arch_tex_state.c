@@ -290,7 +290,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          } else {
             uint32_t array_layers = info->array_size;
 
-            if (iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+            if (iview_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
                array_layers /= 6;
 
             if (array_layers > 0)

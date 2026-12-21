@@ -723,6 +723,16 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.features.timestamp_buffer =
       drmIoctl(render_fd, DRM_IOCTL_PVR_DEV_QUERY, &timestamp_query) == 0;
 
+   struct drm_pvr_ioctl_create_bo_args cached_probe = {
+      .size = drm_ws->base.page_size,
+      .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED,
+   };
+   if (drmIoctl(render_fd, DRM_IOCTL_PVR_CREATE_BO, &cached_probe) == 0) {
+      struct drm_gem_close close_args = { .handle = cached_probe.handle };
+      drmIoctl(render_fd, DRM_IOCTL_GEM_CLOSE, &close_args);
+      drm_ws->base.features.cpu_cached_bo = true;
+   }
+
    result = pvr_ioctl(render_fd,
                       DRM_IOCTL_PVR_CREATE_VM_CONTEXT,
                       &create_vm_context_args,

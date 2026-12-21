@@ -175,6 +175,7 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
     */
    csb->end = (uint8_t *)csb->start + pvr_bo->bo->size - stream_reserved_space;
    csb->next = (uint8_t *)csb->start + current_state_update_size;
+   pvr_bo->csb_dirty_bytes = (uint32_t)current_state_update_size;
 
    list_addtail(&pvr_bo->link, &csb->pvr_bo_list);
 
@@ -223,6 +224,9 @@ void *pvr_arch_csb_alloc_dwords(struct pvr_csb *csb, uint32_t num_dwords)
 
    csb->next = (uint8_t *)csb->next + required_space;
    assert(csb->next <= csb->end);
+   const uint32_t used = (uint32_t)((uint8_t *)csb->next - (uint8_t *)csb->start);
+   if (used > csb->pvr_bo->csb_dirty_bytes)
+      csb->pvr_bo->csb_dirty_bytes = used;
 
    return p;
 }

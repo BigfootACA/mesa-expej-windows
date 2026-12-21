@@ -1399,6 +1399,216 @@ pvr_usc_zero_init_wg_mem(pco_ctx *ctx, unsigned start, unsigned count)
    return build_shader(ctx, b.shader, &data);
 }
 
+pco_shader *
+pvr_usc_zero_init_cs_shmem(pco_ctx *ctx,
+                           const pco_cs_data *cs,
+                           unsigned usc_slots)
+{
+   if (!cs->zero_global_shmem && !cs->global_shmem_pool_slots) {
+      if (cs->zero_shmem)
+         return pvr_usc_zero_init_wg_mem(ctx, cs->shmem.start, cs->shmem.count);
+      assert(cs->has_barrier_counter);
+      return pvr_usc_zero_init_wg_mem(ctx,
+                                      cs->shmem.start + cs->barrier_counter_dw,
+                                      1U);
+   }
+
+   pco_data data = {
+      .cs.shmem = cs->shmem,
+      .common.uses.usclib = cs->zero_shmem,
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_nir_options(),
+                                                  "zero_init_cs_shmem(%u, %u, %u, %u)",
+                                                  cs->shmem.start,
+                                                  cs->shmem.count,
+                                                  cs->global_shmem_bytes,
+                                                  cs->global_shmem_pool_slots);
+
+   if (cs->zero_shmem) {
+      usclib_zero_init_wg_mem(&b, nir_imm_int(&b, cs->shmem.count));
+   } else if (cs->has_barrier_counter) {
+      nir_store_shared(&b,
+                       nir_imm_int(&b, 0),
+                       nir_imm_int(&b, cs->barrier_counter_dw * sizeof(uint32_t)),
+                       .write_mask = 0x1,
+                       .align_mul = 4);
+   }
+
+   pco_shared_spill_acquire_and_zero(&b, cs, usc_slots);
+
+   nir_jump(&b, nir_jump_return);
+
+   return build_shader(ctx, b.shader, &data);
+}
+
+static nir_def *pvr_uscgen_add_addr_2x32(nir_builder *b,
+                                         nir_def *lo,
+                                         nir_def *hi,
+                                         nir_def *off)
+{
+   nir_def *new_lo = nir_iadd(b, lo, off);
+   nir_def *carry = nir_uadd_carry(b, lo, off);
+   nir_def *new_hi = nir_iadd(b, hi, carry);
+   return nir_vec2(b, new_lo, new_hi);
+}
+
+pco_shader *pvr_uscgen_buffer_copy(pco_ctx *ctx,
+                                   unsigned burst_dwords,
+                                   unsigned unroll,
+                                   unsigned local_size,
+                                   bool non_temporal)
+{
+   assert(burst_dwords == 4 || burst_dwords == 8 || burst_dwords == 16);
+   assert(unroll >= 1 && unroll <= 4);
+   assert(local_size >= 32 && local_size <= 256);
+
+   const unsigned burst_bytes = burst_dwords * sizeof(uint32_t);
+   const unsigned stride_bytes = local_size * burst_bytes;
+   const unsigned wg_stride_bytes = unroll * stride_bytes;
+
+   pco_data data = {
+      .common = {
+         .vtxins = 1,
+         .coeffs = 3,
+         .shareds = 4,
+         .sys_vals = {
+            [SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] = { .start = 0, .count = 1 },
+            [SYSTEM_VALUE_WORKGROUP_ID] = { .start = 0, .count = 3 },
+         },
+      },
+      .cs = {
+         .workgroup_size = { local_size, 1, 1 },
+      },
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_nir_options(),
+                                                  "buffer_copy_b%u_u%u_ls%u_%s",
+                                                  burst_dwords,
+                                                  unroll,
+                                                  local_size,
+                                                  non_temporal ? "nt" : "c");
+   b.shader->info.workgroup_size[0] = local_size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src_lo = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *src_hi = nir_load_preamble(&b, 1, 32, .base = 1);
+   nir_def *dst_lo = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *dst_hi = nir_load_preamble(&b, 1, 32, .base = 3);
+
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *wg = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+
+   nir_def *base_off = nir_iadd(&b,
+                                nir_imul_imm(&b, wg, wg_stride_bytes),
+                                nir_imul_imm(&b, lid, burst_bytes));
+
+   const enum gl_access_qualifier ld_access =
+      non_temporal ? ACCESS_NON_TEMPORAL : 0;
+
+   nir_def *offs[4];
+   nir_def *vals[4];
+   for (unsigned u = 0; u < unroll; u++) {
+      offs[u] = u == 0 ? base_off : nir_iadd_imm(&b, base_off, u * stride_bytes);
+      nir_def *saddr = pvr_uscgen_add_addr_2x32(&b, src_lo, src_hi, offs[u]);
+      vals[u] = nir_load_global_2x32(&b,
+                                     burst_dwords,
+                                     32,
+                                     saddr,
+                                     .access = ld_access,
+                                     .align_mul = 4,
+                                     .align_offset = 0);
+   }
+
+   for (unsigned u = 0; u < unroll; u++) {
+      nir_def *daddr = pvr_uscgen_add_addr_2x32(&b, dst_lo, dst_hi, offs[u]);
+      nir_store_global_2x32(&b,
+                            vals[u],
+                            daddr,
+                            .write_mask = BITFIELD_MASK(burst_dwords),
+                            .align_mul = 4,
+                            .align_offset = 0);
+   }
+
+   nir_jump(&b, nir_jump_return);
+
+   return build_shader(ctx, b.shader, &data);
+}
+
+pco_shader *pvr_uscgen_buffer_fill(pco_ctx *ctx,
+                                   unsigned burst_dwords,
+                                   unsigned unroll,
+                                   unsigned local_size)
+{
+   assert(burst_dwords == 4 || burst_dwords == 8 || burst_dwords == 16);
+   assert(unroll >= 1 && unroll <= 4);
+   assert(local_size >= 32 && local_size <= 256);
+
+   const unsigned burst_bytes = burst_dwords * sizeof(uint32_t);
+   const unsigned stride_bytes = local_size * burst_bytes;
+   const unsigned wg_stride_bytes = unroll * stride_bytes;
+
+   pco_data data = {
+      .common = {
+         .vtxins = 1,
+         .coeffs = 3,
+         .shareds = 3,
+         .sys_vals = {
+            [SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] = { .start = 0, .count = 1 },
+            [SYSTEM_VALUE_WORKGROUP_ID] = { .start = 0, .count = 3 },
+         },
+      },
+      .cs = {
+         .workgroup_size = { local_size, 1, 1 },
+      },
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_nir_options(),
+                                                  "buffer_fill_b%u_u%u_ls%u",
+                                                  burst_dwords,
+                                                  unroll,
+                                                  local_size);
+   b.shader->info.workgroup_size[0] = local_size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *dst_lo = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *dst_hi = nir_load_preamble(&b, 1, 32, .base = 1);
+   nir_def *fill_val = nir_load_preamble(&b, 1, 32, .base = 2);
+
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *wg = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+
+   nir_def *base_off = nir_iadd(&b,
+                                nir_imul_imm(&b, wg, wg_stride_bytes),
+                                nir_imul_imm(&b, lid, burst_bytes));
+
+   nir_def *comps[16];
+   for (unsigned c = 0; c < burst_dwords; c++)
+      comps[c] = fill_val;
+   nir_def *fill_vec = nir_vec(&b, comps, burst_dwords);
+
+   for (unsigned u = 0; u < unroll; u++) {
+      nir_def *off =
+         u == 0 ? base_off : nir_iadd_imm(&b, base_off, u * stride_bytes);
+      nir_def *daddr = pvr_uscgen_add_addr_2x32(&b, dst_lo, dst_hi, off);
+      nir_store_global_2x32(&b,
+                            fill_vec,
+                            daddr,
+                            .write_mask = BITFIELD_MASK(burst_dwords),
+                            .align_mul = 4,
+                            .align_offset = 0);
+   }
+
+   nir_jump(&b, nir_jump_return);
+
+   return build_shader(ctx, b.shader, &data);
+}
+
 pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
 {
    pco_data data = { 0 };

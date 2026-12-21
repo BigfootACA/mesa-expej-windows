@@ -23,12 +23,14 @@
 
 #include "git_sha1.h"
 
+#include "util/cache_ops.h"
 #include "util/disk_cache.h"
 #include "util/ralloc.h"
 
 #include "vk_util.h"
 #include "vk_log.h"
 
+#include "hwdef/rogue_hw_defs.h"
 #include "hwdef/rogue_hw_utils.h"
 
 #include "../expej_version.h"
@@ -148,6 +150,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_group = true,
+      .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = pvr_physical_device_supports_vulkan14(pdevice),
@@ -254,7 +257,7 @@ static void pvr_physical_device_get_supported_features(
       .geometryShader = false,
       .tessellationShader = false,
       .sampleRateShading = true,
-      .dualSrcBlend = false,
+      .dualSrcBlend = true,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
@@ -268,8 +271,8 @@ static void pvr_physical_device_get_supported_features(
       .multiViewport = false,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
-      .textureCompressionASTC_LDR = false,
-      .textureCompressionBC = false,
+      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, astc),
+      .textureCompressionBC = true,
       .occlusionQueryPrecise = false,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = false,
@@ -315,13 +318,13 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
-      .drawIndirectCount = false,
+      .drawIndirectCount = true,
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = false,
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
-      .shaderFloat16 = false,
+      .shaderFloat16 = true,
       .shaderInt8 = true,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = false,
@@ -638,7 +641,8 @@ static bool pvr_physical_device_get_properties(
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
       .maxUniformBufferRange = 64U * 1024U,
-      .maxStorageBufferRange = 128U * 1024U * 1024U,
+      .maxStorageBufferRange =
+         (uint32_t)MIN2(max_memory_alloc_size, 1024ULL * 1024ULL * 1024ULL),
       .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxPushDescriptors = PVR_MAX_PUSH_DESCRIPTORS,
       .maxMemoryAllocationCount = 4096U,
@@ -691,7 +695,7 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,
       .maxFragmentOutputAttachments = PVR_MAX_COLOR_ATTACHMENTS,
-      .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
+      .maxFragmentDualSrcAttachments = 1U,
       .maxFragmentCombinedOutputResources = 16U,
 
       /* Compute Shader Limits */
@@ -779,10 +783,11 @@ static bool pvr_physical_device_get_properties(
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .optimalBufferCopyRowPitchAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
-      .nonCoherentAtomSize = 1U,
+      .nonCoherentAtomSize =
+         pdevice->has_cpu_cached_memory ? (VkDeviceSize)util_cache_granularity() : 1U,
 
       /* Vulkan 1.1 */
-      .subgroupSize = 1,
+      .subgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
@@ -938,10 +943,11 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
       .maxInlineUniformTotalSize = 1024,
 
-      /* PCO implements fixed scalar subgroups. */
-      .minSubgroupSize = 1,
-      .maxSubgroupSize = 1,
-      .maxComputeWorkgroupSubgroups = max_compute_work_group_invocations,
+      /* PCO implements fixed 32-lane compute subgroups matching USC slots. */
+      .minSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
+      .maxSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
+      .maxComputeWorkgroupSubgroups =
+         max_compute_work_group_invocations / ROGUE_MAX_INSTANCES_PER_TASK,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
@@ -1222,18 +1228,48 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pdevice->memory.memoryHeaps[0].size = pvr_compute_heap_size();
    pdevice->memory.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
-   pdevice->memory.memoryTypeCount = PVR_MEMORY_TYPE_COUNT;
-   pdevice->memory.memoryTypes[PVR_MEMORY_TYPE_HOST_VISIBLE] = (VkMemoryType) {
-      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      .heapIndex = 0,
-   };
-   pdevice->memory.memoryTypes[PVR_MEMORY_TYPE_TRANSIENT] = (VkMemoryType) {
-      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                       VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
-      .heapIndex = 0,
-   };
+   const size_t cache_granule = util_cache_granularity();
+   const bool has_cpu_cached =
+      ws->features.cpu_cached_bo && cache_granule > 0 && cache_granule <= 256U;
+
+   pdevice->has_cpu_cached_memory = has_cpu_cached;
+   pdevice->memory.memoryTypeCount = 0;
+   pdevice->memory_type_mask_buffer = 0;
+   pdevice->memory_type_mask_dmabuf = 0;
+   pdevice->transient_memory_type = -1;
+
+   if (has_cpu_cached) {
+      uint32_t idx = pdevice->memory.memoryTypeCount++;
+      pdevice->memory.memoryTypes[idx] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+         .heapIndex = 0,
+      };
+      pdevice->memory_type_mask_buffer |= BITFIELD_BIT(idx);
+   }
+
+   {
+      uint32_t idx = pdevice->memory.memoryTypeCount++;
+      pdevice->memory.memoryTypes[idx] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+         .heapIndex = 0,
+      };
+      pdevice->memory_type_mask_buffer |= BITFIELD_BIT(idx);
+      pdevice->memory_type_mask_dmabuf |= BITFIELD_BIT(idx);
+   }
+
+   {
+      uint32_t idx = pdevice->memory.memoryTypeCount++;
+      pdevice->memory.memoryTypes[idx] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
+         .heapIndex = 0,
+      };
+      pdevice->transient_memory_type = (int32_t)idx;
+   }
 
    pvr_physical_device_get_supported_extensions(pdevice, &supported_extensions);
    pvr_physical_device_get_supported_features(pdevice, &supported_features);

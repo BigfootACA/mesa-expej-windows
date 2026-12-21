@@ -147,13 +147,31 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
 static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
-   VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
+   VkFormat plane_format =
+      pvr_bc_backing_format(vk_format_get_plane_format(image->vk.format, i));
 
    const uint32_t extent_alignment =
       image->vk.image_type == VK_IMAGE_TYPE_3D ? 4 : 1;
    const unsigned int cpp = vk_format_get_blocksize(plane_format);
-   VkExtent3D extent =
-      vk_image_extent_to_elements(&image->vk, plane->physical_extent);
+   VkExtent3D extent;
+
+   if (vk_format_is_compressed(plane_format) &&
+       (image->vk.mip_levels > 1 ||
+        image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+        image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) {
+      /* For compressed formats (especially non-POT ASTC block sizes), the
+       * Rogue TPU computes mip offsets from block counts rounded up to the
+       * next power of two rather than rounding texels before dividing.
+       */
+      extent = vk_image_extent_to_elements(&image->vk, image->vk.extent);
+      extent.width = util_next_power_of_two(extent.width);
+      extent.height = util_next_power_of_two(extent.height);
+      extent.depth = util_next_power_of_two(extent.depth);
+   } else if (pvr_format_is_emulated_bc(image->vk.format)) {
+      extent = plane->physical_extent;
+   } else {
+      extent = vk_image_extent_to_elements(&image->vk, plane->physical_extent);
+   }
 
    assert(image->vk.mip_levels <= ARRAY_SIZE(plane->mip_levels));
 
@@ -169,14 +187,25 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
                         align(extent.depth, extent_alignment);
       mip_level->offset = plane->layer_size;
 
-      plane->layer_size += mip_level->size;
+      if (image->fbc == PVR_FBC_8X8 && image->vk.mip_levels > 1) {
+         /* BXM-4-64 direct TFBC v50 mipmap layout: reserve inter-level
+          * compression header/alignment padding by physical POT dimensions.
+          */
+         plane->layer_size +=
+            (MIN2(extent.width, extent.height) >= 8U)
+               ? (mip_level->size + MAX2(mip_level->size / 32U, 128U))
+               : align(mip_level->size, 128U);
+      } else {
+         plane->layer_size += mip_level->size;
+      }
 
       extent.height = u_minify(extent.height, 1);
       extent.width = u_minify(extent.width, 1);
       extent.depth = u_minify(extent.depth, 1);
    }
 
-   if (image->vk.mip_levels > 1) {
+   if (image->vk.mip_levels > 1 &&
+       !(image->fbc == PVR_FBC_8X8 && image->vk.array_layers == 1)) {
       /* The hw calculates layer strides as if a full mip chain up until 1x1x1
        * were present so we need to account for that in the `layer_size`.
        */
@@ -213,6 +242,27 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
       offset = align(offset, image->alignment);
       image->planes[plane].offset = offset;
       offset += image->planes[plane].size;
+   }
+
+   if (pvr_format_is_emulated_bc(image->vk.format) &&
+       (image->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+      const uint32_t blk_bytes = vk_format_get_blocksize(image->vk.format);
+      VkDeviceSize raw_layer_size = 0;
+
+      for (uint32_t m = 0; m < image->vk.mip_levels; m++) {
+         const uint32_t bw =
+            DIV_ROUND_UP(u_minify(image->vk.extent.width, m), 4U);
+         const uint32_t bh =
+            DIV_ROUND_UP(u_minify(image->vk.extent.height, m), 4U);
+         const uint32_t bd = u_minify(image->vk.extent.depth, m);
+
+         image->bc_raw_mip_offsets[m] = raw_layer_size;
+         raw_layer_size += (VkDeviceSize)bw * bh * bd * blk_bytes;
+      }
+
+      image->bc_raw_offset = align64(offset, 16U);
+      image->bc_raw_layer_size = raw_layer_size;
+      offset = image->bc_raw_offset + raw_layer_size * image->vk.array_layers;
    }
 
    image->total_size = offset;
@@ -361,7 +411,8 @@ bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
                                 VkFormat format)
 {
    return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(36, 56, 104, 183) &&
-          pvr_device_supports_fbc(dev_info) && pvr_image_format_may_fbc(format);
+          pvr_device_supports_fbc(dev_info) &&
+          pvr_fbc_modifier_format_supported(format);
 }
 
 VkResult pvr_image_init(struct pvr_device *device,
@@ -396,33 +447,73 @@ VkResult pvr_image_init(struct pvr_device *device,
    if (wsi && wsi->headless_private)
       fbc_flags |= VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 
+   const bool is_bxm_183 =
+      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(36, 56, 104, 183);
+   const bool allow_mip_fbc =
+      image->vk.mip_levels == 1 ||
+      (is_bxm_183 &&
+       !(pCreateInfo->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+   const bool format_fbc_enabled =
+      pvr_fbc_modifier_format_supported(image->vk.format) ||
+      (is_bxm_183 && pvr_image_format_is_hdr32_fbc(image->vk.format));
    const bool can_compress = pvr_device_supports_fbc(dev_info) &&
+                !pvr_format_is_emulated_bc(image->vk.format) &&
                 image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
                 image->vk.extent.width >= 8 &&
                 image->vk.extent.height >= 8 &&
                 image->vk.image_type == VK_IMAGE_TYPE_2D &&
                 image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
-                image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+                allow_mip_fbc && image->vk.array_layers == 1 &&
                 image->plane_count == 1 &&
                 !(pCreateInfo->flags & ~fbc_flags) &&
                 pvr_image_view_formats_may_fbc(pCreateInfo) &&
                 !image->vk.external_handle_types &&
                 (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                 !(pCreateInfo->usage & ~PVR_FBC_MODIFIER_USAGE) &&
-                pvr_image_format_may_fbc(image->vk.format);
+                format_fbc_enabled;
+   /* Direct TPU sampling/transfer of ZLS-compressed depth corrupts D32F
+    * reads on BXM-4-64; keep TFBC enabled for pure ZLS depth attachments.
+    */
+   const VkImageUsageFlags depth_fbc_usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+   const bool can_compress_depth = pvr_device_supports_fbc(dev_info) &&
+                is_bxm_183 &&
+                image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+                image->vk.extent.width >= 32 &&
+                image->vk.extent.height >= 32 &&
+                image->vk.image_type == VK_IMAGE_TYPE_2D &&
+                image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+                image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+                image->plane_count == 1 &&
+                !pCreateInfo->flags &&
+                !image->vk.external_handle_types &&
+                (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+                !(pCreateInfo->usage & ~depth_fbc_usage) &&
+                pvr_depth_format_may_fbc(image->vk.format);
    if (image->vk.drm_format_mod == PVR_FORMAT_MOD_FBCDC_16X4_V13)
       image->fbc = PVR_FBC_16X4;
    else
-      image->fbc = can_compress ? PVR_FBC_8X8 : PVR_FBC_NONE;
+      image->fbc = (can_compress || can_compress_depth) ? PVR_FBC_8X8 : PVR_FBC_NONE;
 
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
 
    if (image->fbc) {
-      /* 8 header bytes per 256-byte block of 32bpp data. */
+      /* 8 header bytes per 256-byte block of 32bpp/64bpp data (reserve 1/16
+       * for 16bpp depth to stay safe if hardware uses 8x8 128-byte tiles).
+       * For mipmapped 8x8 TFBC, level 0's header precedes dev_addr and smaller
+       * levels use the inter-level padding reserved in
+       * pvr_image_plane_setup_mip_levels.
+       */
       const VkDeviceSize alignment =
          image->fbc == PVR_FBC_16X4 ? 256 : image->alignment;
-      image->fbc_header_size = align64(image->total_size / 32, alignment);
+      const VkDeviceSize base_body =
+         image->vk.mip_levels > 1 ? image->planes[0].mip_levels[0].size
+                                  : image->total_size;
+      const VkDeviceSize header_div =
+         vk_format_get_blocksize(image->vk.format) == 2 ? 16 : 32;
+      image->fbc_header_size = align64(base_body / header_div, alignment);
       image->total_size += image->fbc_header_size;
    }
 

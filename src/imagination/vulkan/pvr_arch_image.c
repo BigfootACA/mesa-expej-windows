@@ -20,6 +20,7 @@
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_formats.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
@@ -31,7 +32,8 @@ static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
 {
    const uint32_t base_level = info->base_level;
 
-   if (!vk_format_is_compressed(image->vk.format) ||
+   if (pvr_format_is_emulated_bc(image->vk.format) ||
+       !vk_format_is_compressed(image->vk.format) ||
        vk_format_is_compressed(info->format)) {
       return;
    }
@@ -98,6 +100,11 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       vk_format_get_ycbcr_info(iview->vk.format);
    if (ycbcr_image && !ycbcr_iview) {
       plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
+      const unsigned plane_idx = plane - &image->planes[0];
+      iview->vk.extent.width = vk_format_get_plane_width(
+         image->vk.format, plane_idx, iview->vk.extent.width);
+      iview->vk.extent.height = vk_format_get_plane_height(
+         image->vk.format, plane_idx, iview->vk.extent.height);
    } else {
       plane = &image->planes[0];
    }
@@ -112,11 +119,18 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.base_level = iview->vk.base_mip_level;
    info.mip_levels = iview->vk.level_count;
    info.extent = image->vk.extent;
+   if (ycbcr_image && !ycbcr_iview) {
+      const unsigned plane_idx = plane - &image->planes[0];
+      info.extent.width = vk_format_get_plane_width(
+         image->vk.format, plane_idx, info.extent.width);
+      info.extent.height = vk_format_get_plane_height(
+         image->vk.format, plane_idx, info.extent.height);
+   }
    info.aspect_mask = iview->vk.aspects;
    info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
    info.array_size = iview->vk.layer_count;
-   info.offset = iview->vk.base_array_layer * plane->layer_size;
+   info.offset = plane->offset + iview->vk.base_array_layer * plane->layer_size;
    info.mipmaps_present = (image->vk.mip_levels > 1) ? true : false;
    info.stride = plane->physical_extent.width;
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
@@ -125,7 +139,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
-   info.format = pCreateInfo->format;
+   info.format = pvr_bc_backing_format(pCreateInfo->format);
    info.layer_size = plane->layer_size;
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
@@ -171,7 +185,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    enum pipe_format pipe_format =
-      vk_format_to_pipe_format(iview->vk.view_format);
+      vk_format_to_pipe_format(pvr_bc_backing_format(iview->vk.view_format));
    if (util_format_is_depth_or_stencil(pipe_format)) {
       switch (pipe_format) {
       case PIPE_FORMAT_S8_UINT:
@@ -190,7 +204,15 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          break;
       }
    }
+   unsigned char bc_swizzle[4];
    format_swizzle = util_format_description(pipe_format)->swizzle;
+   if (pvr_format_is_emulated_bc(iview->vk.view_format) &&
+       !vk_format_has_alpha(iview->vk.view_format) &&
+       vk_format_has_alpha(pvr_bc_backing_format(iview->vk.view_format))) {
+      memcpy(bc_swizzle, format_swizzle, sizeof(bc_swizzle));
+      bc_swizzle[3] = PIPE_SWIZZLE_1;
+      format_swizzle = bc_swizzle;
+   }
 
    util_format_compose_swizzles(format_swizzle, input_swizzle, info.swizzle);
 

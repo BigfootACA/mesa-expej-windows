@@ -181,6 +181,9 @@ static uint64_t pvr_drm_get_alloc_flags(uint32_t ws_flags)
    if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS)
       drm_flags |= DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
 
+   if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_CACHED)
+      drm_flags |= DRM_PVR_BO_CPU_CACHED;
+
    return drm_flags;
 }
 
