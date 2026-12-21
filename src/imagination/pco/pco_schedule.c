@@ -52,8 +52,8 @@ static bool vertex_output_preparation(pco_instr *instr)
           instr->op == PCO_OP_MOVI32;
 }
 
-/* A deliberately small, side-effect-free SSA window. No operation, source
- * modifier, floating-point control or rounding point is changed by scheduling.
+/* A side-effect-free SSA window. No operation, source modifier,
+ * floating-point control or rounding point is changed by scheduling.
  */
 static bool vertex_output_window(pco_instr *instr, unsigned next_ssa)
 {
@@ -74,6 +74,10 @@ static bool vertex_output_window(pco_instr *instr, unsigned next_ssa)
    switch (instr->op) {
    case PCO_OP_FADD:
    case PCO_OP_FMUL:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
       srcs = 2;
       break;
    case PCO_OP_FMAD:
@@ -81,17 +85,34 @@ static bool vertex_output_window(pco_instr *instr, unsigned next_ssa)
          return false;
       srcs = 3;
       break;
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_ISNAN_CSEL:
+      srcs = 3;
+      break;
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FLOG:
+   case PCO_OP_FEXP:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
    case PCO_OP_MOV:
    case PCO_OP_MBYP:
    case PCO_OP_MOVI32:
       srcs = 1;
       break;
-   case PCO_OP_VEC:
-      if (!instr->num_srcs || instr->num_srcs > 16 ||
-          pco_ref_get_chans(dest) != instr->num_srcs)
+   case PCO_OP_VEC: {
+      if (!instr->num_srcs || instr->num_srcs > 16)
          return false;
-      srcs = instr->num_srcs;
-      break;
+      unsigned total_chans = 0;
+      pco_foreach_instr_src (psrc, instr) {
+         if (!vertex_output_source(*psrc, next_ssa) ||
+             pco_ref_get_bits(*psrc) != 32 || !pco_ref_get_chans(*psrc))
+            return false;
+         total_chans += pco_ref_get_chans(*psrc);
+      }
+      return total_chans == pco_ref_get_chans(dest);
+   }
    case PCO_OP_COMP:
       if (instr->num_srcs != 2 || pco_ref_get_chans(dest) != 1 ||
           !pco_ref_is_ssa(instr->src[0]) ||
@@ -106,8 +127,7 @@ static bool vertex_output_window(pco_instr *instr, unsigned next_ssa)
       return false;
    }
 
-   if (instr->num_srcs != srcs ||
-       (instr->op != PCO_OP_VEC && pco_ref_get_chans(dest) != 1))
+   if (instr->num_srcs != srcs || pco_ref_get_chans(dest) != 1)
       return false;
 
    pco_foreach_instr_src (psrc, instr) {
@@ -116,6 +136,22 @@ static bool vertex_output_window(pco_instr *instr, unsigned next_ssa)
          return false;
    }
    return true;
+}
+
+static bool vertex_output_hoistable_alu(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static bool is_early_vertex_output(pco_instr *instr, unsigned next_ssa)
@@ -134,14 +170,34 @@ static bool is_early_vertex_output(pco_instr *instr, unsigned next_ssa)
           !pco_ref_has_mods_set(instr->src[1]);
 }
 
-/* Keep every UVSW write in its original output order, and keep the final
- * write in place for pco_end's write/emit/endtask fusion. Moving only independent
- * work after an earlier write lets RA release its inputs before that work.
+static bool vertex_outputs_disjoint(const pco_instr *a, const pco_instr *b)
+{
+   unsigned a_start = pco_ref_get_imm(a->src[1]);
+   unsigned a_end = a_start + pco_instr_get_rpt(a);
+   unsigned b_start = pco_ref_get_imm(b->src[1]);
+   unsigned b_end = b_start + pco_instr_get_rpt(b);
+   return a_end <= b_start || b_end <= a_start;
+}
+
+static bool instr_in_list(pco_instr *const *list, unsigned count,
+                          const pco_instr *instr)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if (list[i] == instr)
+         return true;
+   return false;
+}
+
+/* Hoist each ready UVSW write (and its output-private preparation or small
+ * tail ALU chain) immediately after the latest definition of its live inputs,
+ * allowing writes to strictly disjoint UVS slot ranges to retire early and
+ * release their temp registers before independent vertex work runs.
  */
 static bool schedule_early_vertex_outputs(pco_shader *shader)
 {
    if (shader->stage != MESA_SHADER_VERTEX || shader->is_internal ||
        shader->is_grouped || shader->is_legalized ||
+       shader->data.vs.writes_uvs_inputs ||
        !list_is_singular(&shader->funcs))
       return false;
 
@@ -154,64 +210,915 @@ static bool schedule_early_vertex_outputs(pco_shader *shader)
       if (node->type != PCO_CF_NODE_TYPE_BLOCK)
          return false;
       pco_block *block = pco_cf_node_as_block(node);
-      pco_instr *last_write = NULL;
-      pco_foreach_instr_in_block (instr, block) {
-         if (instr->op == PCO_OP_UVSW_WRITE)
-            last_write = instr;
-      }
-      if (!last_write || !func->next_ssa)
+      if (!func->next_ssa)
          return false;
 
+      pco_instr *writes[64];
+      unsigned num_writes = 0;
+      pco_foreach_instr_in_block (instr, block) {
+         if (pco_op_info[instr->op].has_target_cf_node ||
+             !list_is_empty(&instr->phi_srcs))
+            return false;
+         switch (instr->op) {
+         case PCO_OP_UVSW_EMIT:
+         case PCO_OP_UVSW_CUT:
+         case PCO_OP_UVSW_ENDTASK:
+         case PCO_OP_UVSW_EMIT_ENDTASK:
+         case PCO_OP_UVSW_WRITE_EMIT_ENDTASK:
+            return false;
+         case PCO_OP_UVSW_WRITE:
+            if (num_writes < ARRAY_SIZE(writes))
+               writes[num_writes++] = instr;
+            break;
+         default:
+            break;
+         }
+      }
+      if (!num_writes)
+         return false;
+
+      void *mem = ralloc_context(NULL);
+      if (!mem)
+         return false;
+      pco_instr **def_instr = rzalloc_array(mem, pco_instr *, func->next_ssa);
+      unsigned *def_pos = rzalloc_array(mem, unsigned, func->next_ssa);
+      unsigned *use_count = rzalloc_array(mem, unsigned, func->next_ssa);
+      if (!def_instr || !def_pos || !use_count) {
+         ralloc_free(mem);
+         return false;
+      }
+
+      pco_foreach_instr_in_block (instr, block) {
+         pco_foreach_instr_dest (dest, instr) {
+            if (pco_ref_is_ssa(*dest) && dest->val < func->next_ssa)
+               def_instr[dest->val] = instr;
+         }
+         pco_foreach_instr_src (src, instr) {
+            if (pco_ref_is_ssa(*src) && src->val < func->next_ssa)
+               ++use_count[src->val];
+         }
+      }
+
+      for (unsigned wi = 0; wi < num_writes; ++wi) {
+         pco_instr *write = writes[wi];
+         if (!is_early_vertex_output(write, func->next_ssa))
+            continue;
+
+         /* Refresh 1-based instruction positions after any previous hoist. */
+         unsigned pos = 0;
+         unsigned write_pos = 0;
+         pco_foreach_instr_in_block (instr, block) {
+            ++pos;
+            if (instr == write)
+               write_pos = pos;
+            pco_foreach_instr_dest (dest, instr) {
+               if (pco_ref_is_ssa(*dest) && dest->val < func->next_ssa)
+                  def_pos[dest->val] = pos;
+            }
+         }
+         if (!write_pos)
+            continue;
+
+         enum { MAX_HOIST = 20, MAX_NEEDED = 24 };
+         pco_instr *hoist[MAX_HOIST];
+         unsigned hoist_count = 0;
+         unsigned hoist_alu = 0;
+         hoist[hoist_count++] = write;
+
+         unsigned needed[MAX_NEEDED];
+         unsigned needed_count = 0;
+         needed[needed_count++] = write->src[0].val;
+
+         pco_instr *best_hoist[MAX_HOIST];
+         unsigned best_count = 0;
+         pco_instr *best_target = NULL;
+         unsigned best_target_pos = write_pos;
+         unsigned best_crossed_alu = 0;
+
+         while (true) {
+            /* Find latest-defined SSA value still needed by hoist[]. */
+            unsigned max_idx = UINT_MAX;
+            unsigned max_p = 0;
+            for (unsigned i = 0; i < needed_count; ++i) {
+               unsigned p = def_pos[needed[i]];
+               if (p > max_p) {
+                  max_p = p;
+                  max_idx = i;
+               }
+            }
+            pco_instr *target = max_idx != UINT_MAX ? def_instr[needed[max_idx]] : NULL;
+
+            /* Verify every instruction strictly between target and write not in
+             * hoist[] is safe to cross, and count how many non-UVSW ops we cross.
+             */
+            bool path_ok = true;
+            unsigned crossed_alu = 0;
+            unsigned steps = 0;
+            pco_instr *scan = pco_prev_instr(write);
+            while (scan && scan->parent_block == block && scan != target) {
+               if (++steps > 256) {
+                  path_ok = false;
+                  break;
+               }
+               if (!instr_in_list(hoist, hoist_count, scan)) {
+                  if (vertex_output_window(scan, func->next_ssa)) {
+                     ++crossed_alu;
+                  } else if (is_early_vertex_output(scan, func->next_ssa) &&
+                             vertex_outputs_disjoint(write, scan)) {
+                     /* Disjoint UVS output write is safe to reorder past. */
+                  } else {
+                     path_ok = false;
+                     break;
+                  }
+               }
+               scan = pco_prev_instr(scan);
+            }
+            if (target && scan != target)
+               path_ok = false;
+
+            if (!path_ok)
+               break;
+
+            /* Record this valid hoist snapshot if it strictly frees live values. */
+            bool worth_it = crossed_alu > 0 &&
+               (hoist_alu == 0 ||
+                (crossed_alu >= 4 && needed_count <= pco_instr_get_rpt(write)));
+            if (worth_it &&
+                (max_p < best_target_pos ||
+                 (max_p == best_target_pos && crossed_alu > best_crossed_alu))) {
+               best_count = hoist_count;
+               memcpy(best_hoist, hoist, hoist_count * sizeof(*hoist));
+               best_target = target;
+               best_target_pos = max_p;
+               best_crossed_alu = crossed_alu;
+            }
+
+            /* Try expanding hoist[] with the latest-defined needed producer. */
+            if (!target || hoist_count >= MAX_HOIST ||
+                !vertex_output_window(target, func->next_ssa))
+               break;
+            bool is_prep = vertex_output_preparation(target);
+            if (!is_prep && !vertex_output_hoistable_alu(target))
+               break;
+
+            /* Only pull output-private producers whose every use is inside hoist[]. */
+            unsigned v = needed[max_idx];
+            unsigned internal_uses = 0;
+            for (unsigned h = 0; h < hoist_count; ++h) {
+               pco_foreach_instr_src (src, hoist[h]) {
+                  if (pco_ref_is_ssa(*src) && src->val == v)
+                     ++internal_uses;
+               }
+            }
+            if (internal_uses != use_count[v])
+               break;
+
+            /* Replace v in needed[] with target's SSA sources. */
+            needed[max_idx] = needed[--needed_count];
+            bool overflow = false;
+            pco_foreach_instr_src (src, target) {
+               if (!pco_ref_is_ssa(*src))
+                  continue;
+               bool seen = false;
+               for (unsigned i = 0; i < needed_count; ++i) {
+                  if (needed[i] == src->val) {
+                     seen = true;
+                     break;
+                  }
+               }
+               if (!seen) {
+                  if (needed_count >= MAX_NEEDED) {
+                     overflow = true;
+                     break;
+                  }
+                  needed[needed_count++] = src->val;
+               }
+            }
+            if (overflow)
+               break;
+
+            hoist[hoist_count++] = target;
+            if (!is_prep)
+               ++hoist_alu;
+         }
+
+         if (best_count) {
+            /* Collect best_hoist[] in original block order to preserve SSA order. */
+            pco_instr *ordered[MAX_HOIST];
+            unsigned ord_count = 0;
+            pco_foreach_instr_in_block (instr, block) {
+               if (instr_in_list(best_hoist, best_count, instr))
+                  ordered[ord_count++] = instr;
+            }
+            assert(ord_count == best_count);
+            struct list_head *cursor =
+               best_target ? &best_target->link : &block->instrs;
+            for (unsigned i = 0; i < ord_count; ++i) {
+               list_del(&ordered[i]->link);
+               list_add(&ordered[i]->link, cursor);
+               cursor = &ordered[i]->link;
+            }
+            progress = true;
+         }
+      }
+      ralloc_free(mem);
+   }
+   return progress;
+}
+
+static bool frag_sample_window_source(pco_ref ref, unsigned next_ssa)
+{
+   if (pco_ref_is_ssa(ref))
+      return ref.val < next_ssa;
+   if (pco_ref_is_imm(ref))
+      return true;
+   if (!pco_ref_is_reg(ref))
+      return false;
+
+   enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   if (cls == PCO_REG_CLASS_SPEC) {
+      return ref.val == PCO_SR_X_P || ref.val == PCO_SR_Y_P ||
+             ref.val == PCO_SR_X_S || ref.val == PCO_SR_Y_S;
+   }
+   return cls == PCO_REG_CLASS_CONST || cls == PCO_REG_CLASS_SHARED ||
+          cls == PCO_REG_CLASS_VTXIN || cls == PCO_REG_CLASS_COEFF;
+}
+
+static bool frag_sample_window(pco_instr *instr, unsigned next_ssa)
+{
+   if (!pco_instr_has_default_exec(instr) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1) ||
+       instr->num_dests != 1)
+      return false;
+
+   pco_ref dest = instr->dest[0];
+   if (!pco_ref_is_ssa(dest) || dest.val >= next_ssa ||
+       pco_ref_get_bits(dest) != 32 || pco_ref_has_mods_set(dest))
+      return false;
+
+   unsigned srcs;
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+      srcs = 2;
+      break;
+   case PCO_OP_FMAD:
+      if (pco_instr_get_lp(instr))
+         return false;
+      srcs = 3;
+      break;
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_ISNAN_CSEL:
+   case PCO_OP_BCMP_ZSEL_TRUE:
+   case PCO_OP_BCMP_ZSEL_FALSE:
+      srcs = 3;
+      break;
+   case PCO_OP_FADD_CSEL:
+      srcs = 4;
+      break;
+   case PCO_OP_LOGICAL:
+      if (instr->num_srcs != 4 || pco_ref_get_chans(dest) != 1 ||
+          !pco_ref_is_null(instr->src[0]) || !pco_ref_is_null(instr->src[2]) ||
+          !frag_sample_window_source(instr->src[1], next_ssa) ||
+          !frag_sample_window_source(instr->src[3], next_ssa) ||
+          pco_ref_get_bits(instr->src[1]) != 32 || pco_ref_get_chans(instr->src[1]) != 1 ||
+          pco_ref_get_bits(instr->src[3]) != 32 || pco_ref_get_chans(instr->src[3]) != 1)
+         return false;
+      return true;
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FLOG:
+   case PCO_OP_FEXP:
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSY:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_MOV:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOVI32:
+      srcs = 1;
+      break;
+   case PCO_OP_VEC:
+      if (!instr->num_srcs || instr->num_srcs > 16 ||
+          pco_ref_get_chans(dest) != instr->num_srcs)
+         return false;
+      srcs = instr->num_srcs;
+      break;
+   case PCO_OP_COMP:
+      if (instr->num_srcs != 2 || pco_ref_get_chans(dest) != 1 ||
+          !pco_ref_is_ssa(instr->src[0]) ||
+          !frag_sample_window_source(instr->src[0], next_ssa) ||
+          pco_ref_get_bits(instr->src[0]) != 32 ||
+          !pco_ref_is_imm(instr->src[1]) ||
+          pco_ref_has_mods_set(instr->src[1]) ||
+          pco_ref_get_imm(instr->src[1]) >= pco_ref_get_chans(instr->src[0]))
+         return false;
+      return true;
+   default:
+      return false;
+   }
+
+   if (instr->num_srcs != srcs ||
+       (instr->op != PCO_OP_VEC && pco_ref_get_chans(dest) != 1))
+      return false;
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (!frag_sample_window_source(*psrc, next_ssa) ||
+          pco_ref_get_bits(*psrc) != 32 || pco_ref_get_chans(*psrc) != 1)
+         return false;
+   }
+   return true;
+}
+
+static bool frag_sample_prep(pco_instr *instr, unsigned *alu_prep)
+{
+   switch (instr->op) {
+   case PCO_OP_VEC:
+   case PCO_OP_COMP:
+   case PCO_OP_MOV:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOVI32:
+      return true;
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+      if (*alu_prep >= 6)
+         return false;
+      ++(*alu_prep);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool frag_sample_sfu(const pco_instr *instr)
+{
+   return instr->op == PCO_OP_FRCP || instr->op == PCO_OP_FRSQ ||
+          instr->op == PCO_OP_FLOG || instr->op == PCO_OP_FEXP;
+}
+
+static unsigned frag_block_peak_live(pco_block *target_block, unsigned next_ssa,
+                                     const pco_instr *hold_smp,
+                                     const pco_instr *hold_until)
+{
+   unsigned n_instrs = 0;
+   pco_foreach_instr_in_block (instr, target_block)
+      ++n_instrs;
+   if (!n_instrs || !next_ssa)
+      return 0;
+
+   unsigned *root = malloc(next_ssa * sizeof(*root));
+   unsigned *chans = calloc(next_ssa, sizeof(*chans));
+   unsigned *start = malloc(next_ssa * sizeof(*start));
+   unsigned *end = calloc(next_ssa, sizeof(*end));
+   int *diff = calloc(n_instrs + 2, sizeof(*diff));
+   if (!root || !chans || !start || !end || !diff) {
+      free(root);
+      free(chans);
+      free(start);
+      free(end);
+      free(diff);
+      return UINT_MAX;
+   }
+
+   for (unsigned s = 0; s < next_ssa; ++s) {
+      root[s] = s;
+      start[s] = UINT_MAX;
+   }
+
+   pco_foreach_instr_in_block (instr, target_block) {
+      if (instr->op == PCO_OP_COMP && instr->num_dests == 1 &&
+          instr->num_srcs >= 1 && pco_ref_is_ssa(instr->dest[0]) &&
+          pco_ref_is_ssa(instr->src[0]) && instr->dest[0].val < next_ssa &&
+          instr->src[0].val < next_ssa) {
+         root[instr->dest[0].val] = root[instr->src[0].val];
+         continue;
+      }
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val < next_ssa)
+            chans[pdest->val] = pco_ref_get_chans(*pdest);
+      }
+   }
+
+   unsigned pos = 0;
+   unsigned hold_until_pos = 0;
+   pco_foreach_instr_in_block (instr, target_block) {
+      if (instr == hold_until)
+         hold_until_pos = pos;
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val < next_ssa) {
+            unsigned r = root[pdest->val];
+            if (pos < start[r])
+               start[r] = pos;
+            if (pos > end[r])
+               end[r] = pos;
+         }
+      }
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val < next_ssa) {
+            unsigned r = root[psrc->val];
+            if (pos > end[r])
+               end[r] = pos;
+         }
+      }
+      ++pos;
+   }
+
+   if (hold_smp && hold_until && pco_ref_is_ssa(hold_smp->src[2]) &&
+       hold_smp->src[2].val < next_ssa) {
+      unsigned cr = root[hold_smp->src[2].val];
+      if (hold_until_pos > end[cr])
+         end[cr] = hold_until_pos;
+   }
+
+   if (!list_is_singular(&target_block->parent_func->body)) {
+      pco_foreach_block_in_func (other_blk, target_block->parent_func) {
+         if (other_blk == target_block)
+            continue;
+         pco_foreach_instr_in_block (instr, other_blk) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (psrc->val < next_ssa) {
+                  unsigned r = root[psrc->val];
+                  if (start[r] != UINT_MAX)
+                     end[r] = n_instrs;
+               }
+            }
+            if (!pco_op_info[instr->op].has_target_cf_node) {
+               pco_foreach_phi_src_in_instr (phi_src, instr) {
+                  if (pco_ref_is_ssa(phi_src->ref) &&
+                      phi_src->ref.val < next_ssa) {
+                     unsigned r = root[phi_src->ref.val];
+                     if (start[r] != UINT_MAX)
+                        end[r] = n_instrs;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   for (unsigned s = 0; s < next_ssa; ++s) {
+      if (!chans[s] || start[s] == UINT_MAX || end[s] < start[s])
+         continue;
+      diff[start[s]] += (int)chans[s];
+      diff[end[s] + 1] -= (int)chans[s];
+   }
+
+   int cur = 0;
+   unsigned peak = 0;
+   for (unsigned i = 0; i < n_instrs; ++i) {
+      cur += diff[i];
+      if (cur > (int)peak)
+         peak = (unsigned)cur;
+   }
+
+   free(root);
+   free(chans);
+   free(start);
+   free(end);
+   free(diff);
+   return peak;
+}
+
+/* Hoist pure synchronous ITRSMP instructions (which have zero SSA inputs) to
+ * the end of the initial block-entry iterator prefix, eliminating mid-shader
+ * conditional DITR pre-fences (br.next) and allowing perspective 1/W reuse.
+ * Guarded by vector-aware peak live register count so USRM occupancy never drops.
+ */
+static bool schedule_early_iterated_samples(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       shader->is_grouped || shader->is_legalized ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+          !list_is_singular(&func->body) || !func->next_ssa)
+         return false;
+      pco_cf_node *node = pco_cf_node_head(&func->body);
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_block *block = pco_cf_node_as_block(node);
+
+      /* Walk the initial synchronous iterator prefix so DRC0 is known idle. */
+      pco_instr *prefix_end = NULL;
+      pco_instr *scan = pco_first_instr(block);
+      while (scan && scan->parent_block == block) {
+         if (scan->op == PCO_OP_COMP) {
+            prefix_end = scan;
+            scan = pco_next_instr(scan);
+            continue;
+         }
+         if ((scan->op == PCO_OP_DITR || scan->op == PCO_OP_DITRP ||
+              scan->op == PCO_OP_ITRSMP) &&
+             pco_instr_has_default_exec(scan) &&
+             pco_instr_get_sched(scan) == PCO_SCHED_WDF) {
+            prefix_end = scan;
+            scan = pco_next_instr(scan);
+            continue;
+         }
+         break;
+      }
+
+      pco_instr *instr = scan;
+      while (instr && instr->parent_block == block) {
+         pco_instr *next = pco_next_instr(instr);
+         if (instr->op != PCO_OP_ITRSMP || !pco_instr_has_default_exec(instr) ||
+             pco_instr_get_sched(instr) != PCO_SCHED_WDF ||
+             instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0])) {
+            instr = next;
+            continue;
+         }
+         bool has_ssa_src = false;
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            (void)psrc;
+            has_ssa_src = true;
+            break;
+         }
+         if (has_ssa_src) {
+            instr = next;
+            continue;
+         }
+
+         unsigned old_peak = frag_block_peak_live(block, func->next_ssa, NULL, NULL);
+         if (old_peak != UINT_MAX) {
+            struct list_head *orig_prev = instr->link.prev;
+            struct list_head *anchor =
+               prefix_end ? &prefix_end->link : &block->instrs;
+            list_del(&instr->link);
+            list_add(&instr->link, anchor);
+            unsigned new_peak = frag_block_peak_live(block, func->next_ssa, NULL, NULL);
+            if (new_peak != UINT_MAX &&
+                ALIGN_POT(new_peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS) <=
+                   ALIGN_POT(old_peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS)) {
+               prefix_end = instr;
+               progress = true;
+            } else {
+               list_del(&instr->link);
+               list_add(&instr->link, orig_prev);
+            }
+         }
+         instr = next;
+      }
+   }
+   return progress;
+}
+
+/* Hoist ready fragment SMP+WDF instructions (and up to a small bounded chain of
+ * coordinate-preparation ops) ahead of independent pure SSA ALU/SFU work so
+ * post-RA schedule_sample_waits can hide texture latency behind that work.
+ * Guarded by vector-aware peak live register count so USRM occupancy never drops.
+ */
+static bool schedule_early_fragment_samples(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       shader->is_grouped || shader->is_legalized ||
+       shader->data.fs.rematerialized_sample_coords ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+          list_is_empty(&func->body) || !func->next_ssa)
+         return false;
+      pco_cf_node *node = pco_cf_node_head(&func->body);
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_block *block = pco_cf_node_as_block(node);
+
       bool *needed = calloc(func->next_ssa, sizeof(*needed));
+      pco_instr *sunk[160];
+      pco_instr *window[160];
       if (!needed)
          return false;
 
       pco_instr *instr = pco_first_instr(block);
       while (instr && instr->parent_block == block) {
-         /* Sunk instructions contain no output, so the original successor is
-          * still the next possible target even after relinking the window.
-          */
          pco_instr *next = pco_next_instr(instr);
-         if (instr == last_write ||
-             !is_early_vertex_output(instr, func->next_ssa)) {
+         if (instr->op != PCO_OP_SMP || !pco_instr_has_default_exec(instr) ||
+             instr->num_dests != 1 || instr->num_srcs < 3 ||
+             !pco_ref_is_ssa(instr->dest[0]) ||
+             !pco_ref_is_ssa(instr->src[2]) ||
+             instr->src[2].val >= func->next_ssa) {
             instr = next;
             continue;
          }
+         pco_instr *wait = next;
+         if (!wait || wait->parent_block != block || wait->op != PCO_OP_WDF ||
+             !pco_refs_are_equal(wait->src[0], instr->src[0], false)) {
+            instr = next;
+            continue;
+         }
+         pco_instr *after_wait = pco_next_instr(wait);
 
          memset(needed, 0, func->next_ssa * sizeof(*needed));
-         needed[instr->src[0].val] = true;
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (psrc->val < func->next_ssa)
+               needed[psrc->val] = true;
+         }
+
+         unsigned sunk_count = 0;
+         unsigned win_count = 0;
+         unsigned sunk_alu = 0;
+         unsigned sunk_sfu = 0;
+         unsigned alu_prep = 0;
          pco_instr *prev = pco_prev_instr(instr);
-         /* Bound compile work per output, without assuming any shader shape. */
-         for (unsigned n = 0; n < 256 && prev && prev->parent_block == block;
+         for (unsigned n = 0; n < ARRAY_SIZE(window) && prev && prev->parent_block == block;
               ++n) {
-            pco_instr *before = pco_prev_instr(prev);
-            if (!vertex_output_window(prev, func->next_ssa))
+            if (!frag_sample_window(prev, func->next_ssa))
                break;
             unsigned dest = prev->dest[0].val;
             if (needed[dest]) {
-               /* Do not reschedule arithmetic needed by this output. Its
-                * latest definition is already the earliest legal boundary.
-                */
-               if (!vertex_output_preparation(prev))
+               if (!frag_sample_prep(prev, &alu_prep))
                   break;
+               window[win_count++] = prev;
                needed[dest] = false;
-               pco_foreach_instr_src (psrc, prev) {
-                  if (pco_ref_is_ssa(*psrc))
+               pco_foreach_instr_src_ssa (psrc, prev) {
+                  if (psrc->val < func->next_ssa)
                      needed[psrc->val] = true;
                }
             } else {
-               /* Backwards traversal plus insertion immediately after the
-                * write preserves the order of every sunk instruction.
-                */
-               list_del(&prev->link);
-               list_add(&prev->link, &instr->link);
-               progress = true;
+               window[win_count++] = prev;
+               sunk[sunk_count++] = prev;
+               if (frag_sample_sfu(prev))
+                  ++sunk_sfu;
+               else if (prev->op != PCO_OP_COMP && prev->op != PCO_OP_VEC &&
+                        prev->op != PCO_OP_MOV && prev->op != PCO_OP_MBYP &&
+                        prev->op != PCO_OP_MOVI32)
+                  ++sunk_alu;
             }
-            prev = before;
+            prev = pco_prev_instr(prev);
          }
-         instr = next;
+
+         if (sunk_count > 0 && (sunk_alu >= 3 || sunk_sfu >= 1)) {
+            unsigned old_peak = frag_block_peak_live(block, func->next_ssa, NULL, NULL);
+            if (old_peak != UINT_MAX) {
+               pco_instr *before_window = pco_prev_instr(window[win_count - 1]);
+               /* Sunk array is in reverse program order; inserting each right
+                * after wait restores their exact relative program order. */
+               for (unsigned i = 0; i < sunk_count; ++i) {
+                  list_del(&sunk[i]->link);
+                  list_add(&sunk[i]->link, &wait->link);
+               }
+               unsigned new_peak =
+                  frag_block_peak_live(block, func->next_ssa, instr, sunk[0]);
+               if (new_peak != UINT_MAX &&
+                   ALIGN_POT(new_peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS) <=
+                      ALIGN_POT(old_peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS)) {
+                  progress = true;
+               } else {
+                  /* Restore exact original window order before instr. */
+                  struct list_head *anchor =
+                     before_window ? &before_window->link : &block->instrs;
+                  for (unsigned i = win_count; i-- > 0;) {
+                     list_del(&window[i]->link);
+                     list_add(&window[i]->link, anchor);
+                     anchor = &window[i]->link;
+                  }
+               }
+            }
+         }
+
+         instr = after_wait;
       }
       free(needed);
+   }
+   return progress;
+}
+
+/* Balance texture-fetch latency hiding across serialized fragment SMP+WDF
+ * pairs. When an earlier SMP+WDF has almost no independent ALU/SFU work before
+ * its consumer while independent pure SSA ALU/SFU work sits later in the block
+ * (either unhidden between SMPs or as a large surplus after a later WDF) with
+ * all inputs already defined before the earlier SMP, hoist a register-neutral
+ * prefix right after the earlier WDF so post-RA schedule_sample_waits can hide
+ * texture latency without raising the USRM register bucket.
+ */
+static bool schedule_alu_into_fragment_smp_shadows(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+       shader->is_grouped || shader->is_legalized ||
+       shader->data.fs.rematerialized_sample_coords ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+          !list_is_singular(&func->body) || !func->next_ssa)
+         return false;
+      pco_cf_node *node = pco_cf_node_head(&func->body);
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_block *block = pco_cf_node_as_block(node);
+
+      unsigned *def_pos = malloc(func->next_ssa * sizeof(*def_pos));
+      bool *avail = calloc(func->next_ssa, sizeof(*avail));
+      if (!def_pos || !avail) {
+         free(def_pos);
+         free(avail);
+         return false;
+      }
+
+      for (unsigned round = 0; round < 3; ++round) {
+         pco_instr *smps[16];
+         pco_instr *waits[16];
+         pco_instr *first_cons[16];
+         unsigned smp_pos[16];
+         unsigned shadow_work[16];
+         unsigned num_smps = 0;
+
+         for (unsigned s = 0; s < func->next_ssa; ++s)
+            def_pos[s] = UINT_MAX;
+
+         unsigned pos = 0;
+         pco_foreach_instr_in_block (instr, block) {
+            pco_foreach_instr_dest_ssa (pdest, instr) {
+               if (pdest->val < func->next_ssa && def_pos[pdest->val] == UINT_MAX)
+                  def_pos[pdest->val] = pos;
+            }
+            if (instr->op == PCO_OP_SMP && pco_instr_has_default_exec(instr) &&
+                instr->num_dests == 1 && instr->num_srcs >= 3 &&
+                pco_ref_is_ssa(instr->dest[0]) && pco_ref_is_ssa(instr->src[2]) &&
+                instr->src[2].val < func->next_ssa && num_smps < ARRAY_SIZE(smps)) {
+               pco_instr *w = pco_next_instr(instr);
+               if (w && w->parent_block == block && w->op == PCO_OP_WDF &&
+                   pco_refs_are_equal(w->src[0], instr->src[0], false)) {
+                  smps[num_smps] = instr;
+                  waits[num_smps] = w;
+                  smp_pos[num_smps] = pos;
+                  first_cons[num_smps] = NULL;
+                  shadow_work[num_smps] = 0;
+                  ++num_smps;
+               }
+            }
+            ++pos;
+         }
+
+         if (num_smps < 1)
+            break;
+
+         /* Measure each SMP's existing shadow (independent ops right after WDF). */
+         for (unsigned m = 0; m < num_smps; ++m) {
+            unsigned smp_dest = smps[m]->dest[0].val;
+            pco_instr *stop = (m + 1 < num_smps) ? smps[m + 1] : NULL;
+            pco_instr *cur = pco_next_instr(waits[m]);
+            for (; cur && cur->parent_block == block && cur != stop;
+                 cur = pco_next_instr(cur)) {
+               bool uses_smp = false;
+               pco_foreach_instr_src_ssa (psrc, cur) {
+                  if (psrc->val == smp_dest) {
+                     uses_smp = true;
+                     break;
+                  }
+               }
+               if (uses_smp)
+                  break;
+               if (frag_sample_window(cur, func->next_ssa) &&
+                   cur->op != PCO_OP_COMP && cur->op != PCO_OP_VEC &&
+                   cur->op != PCO_OP_MOV && cur->op != PCO_OP_MBYP &&
+                   cur->op != PCO_OP_MOVI32)
+                  ++shadow_work[m];
+            }
+            first_cons[m] = cur;
+         }
+
+         unsigned old_peak = frag_block_peak_live(block, func->next_ssa, NULL, NULL);
+         if (old_peak == UINT_MAX)
+            break;
+         unsigned old_bucket =
+            ALIGN_POT(old_peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS);
+
+         bool moved = false;
+         /* Try exposed SMPs from latest to earliest so register lifetimes shrink first. */
+         for (int k = (int)num_smps - 1; k >= 0; --k) {
+            if (shadow_work[k] >= 4 || !first_cons[k] ||
+                first_cons[k]->parent_block != block)
+               continue;
+
+            for (unsigned s = 0; s < func->next_ssa; ++s)
+               avail[s] = def_pos[s] < smp_pos[k];
+
+            pco_instr *cands[64];
+            struct list_head *orig_prev[64];
+            unsigned cand_work[64];
+            bool cand_from_shadow[64];
+            unsigned num_cands = 0;
+            unsigned total_work = 0;
+            unsigned unhidden_work = 0;
+
+            /* Track whether scan cursor is inside a later SMP's shadow. */
+            int in_shadow_of = -1;
+            pco_instr *cur = first_cons[k];
+            for (unsigned scan = 0;
+                 scan < 256 && num_cands < ARRAY_SIZE(cands) &&
+                 cur && cur->parent_block == block;
+                 ++scan, cur = pco_next_instr(cur)) {
+               for (unsigned m = (unsigned)k + 1; m < num_smps; ++m) {
+                  if (cur == waits[m])
+                     in_shadow_of = (int)m;
+                  else if (cur == first_cons[m] && in_shadow_of == (int)m)
+                     in_shadow_of = -1;
+               }
+               /* Never steal from a later SMP whose own shadow is small. */
+               if (in_shadow_of >= 0 && shadow_work[in_shadow_of] < 14)
+                  continue;
+               if (!frag_sample_window(cur, func->next_ssa))
+                  continue;
+               bool ready = true;
+               pco_foreach_instr_src_ssa (psrc, cur) {
+                  if (psrc->val >= func->next_ssa || !avail[psrc->val]) {
+                     ready = false;
+                     break;
+                  }
+               }
+               if (!ready)
+                  continue;
+               bool is_work = cur->op != PCO_OP_COMP && cur->op != PCO_OP_VEC &&
+                  cur->op != PCO_OP_MOV && cur->op != PCO_OP_MBYP &&
+                  cur->op != PCO_OP_MOVI32;
+               if (is_work) {
+                  ++total_work;
+                  if (in_shadow_of < 0)
+                     ++unhidden_work;
+               }
+               cands[num_cands] = cur;
+               orig_prev[num_cands] = cur->link.prev;
+               cand_work[num_cands] = total_work;
+               cand_from_shadow[num_cands] = in_shadow_of >= 0;
+               avail[cur->dest[0].val] = true;
+               ++num_cands;
+            }
+
+            if (total_work < 4 || (unhidden_work < 4 && total_work < 14))
+               continue;
+
+            unsigned best_cut = 0;
+            unsigned best_peak = UINT_MAX;
+            unsigned best_work = 0;
+            /* Place right before first_cons[k] (after any existing shadow ops). */
+            struct list_head *insert_after = first_cons[k]->link.prev;
+
+            for (unsigned cut = 1; cut <= num_cands; ++cut) {
+               pco_instr *mv = cands[cut - 1];
+               list_del(&mv->link);
+               list_add(&mv->link, insert_after);
+               insert_after = &mv->link;
+
+               unsigned hw = cand_work[cut - 1];
+               unsigned rw = total_work - hw;
+               if (hw < 4)
+                  continue;
+               /* If stealing from a later SMP's shadow, keep >= 7 ops for it. */
+               if (cand_from_shadow[cut - 1] && rw < 7)
+                  continue;
+               unsigned peak =
+                  frag_block_peak_live(block, func->next_ssa, smps[k], mv);
+               if (peak == UINT_MAX ||
+                   ALIGN_POT(peak, ROGUE_USRM_GRANULARITY_IN_REGISTERS) > old_bucket)
+                  continue;
+               /* Prefer lowest peak register pressure, then more hidden work (up to 20). */
+               unsigned score_w = MIN2(hw, 20u);
+               if (peak < best_peak || (peak == best_peak && score_w > best_work)) {
+                  best_peak = peak;
+                  best_work = score_w;
+                  best_cut = cut;
+               }
+            }
+
+            for (unsigned i = 0; i < num_cands; ++i) {
+               list_del(&cands[i]->link);
+               list_add(&cands[i]->link, orig_prev[i]);
+            }
+            if (best_cut > 0) {
+               struct list_head *dst = first_cons[k]->link.prev;
+               for (unsigned i = 0; i < best_cut; ++i) {
+                  list_del(&cands[i]->link);
+                  list_add(&cands[i]->link, dst);
+                  dst = &cands[i]->link;
+               }
+               progress = true;
+               moved = true;
+               break;
+            }
+         }
+         if (!moved)
+            break;
+      }
+
+      free(def_pos);
+      free(avail);
    }
    return progress;
 }
@@ -222,7 +1129,7 @@ static bool schedule_early_vertex_outputs(pco_shader *shader)
  */
 #define PURE_SCHEDULE_MAX 64U
 #define PURE_SCHEDULE_VALUES (4U * PURE_SCHEDULE_MAX)
-#define PURE_SCHEDULE_BEAM 1U
+#define PURE_SCHEDULE_BEAM 4U
 
 struct pure_schedule_node {
    pco_instr *instr;
@@ -240,7 +1147,7 @@ struct pure_schedule_value {
  * one component cannot release that vector while another component is live.
  */
 struct pure_schedule_storage {
-   unsigned root, width, last_use;
+   unsigned root, width, first_def, last_use;
 };
 
 struct pure_schedule_state {
@@ -302,7 +1209,8 @@ static bool is_pure_schedule_alu(pco_instr *instr)
          continue;
       if (!pco_ref_is_reg(*src) ||
           (pco_ref_get_reg_class(*src) != PCO_REG_CLASS_CONST &&
-           pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED))
+           pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED &&
+           pco_ref_get_reg_class(*src) != PCO_REG_CLASS_VTXIN))
          return false;
    }
    return true;
@@ -545,9 +1453,9 @@ static void pure_schedule_search(struct pure_schedule_workspace *workspace,
       alus += nodes[i].pair_alu;
       height_sum += nodes[i].height;
    }
-   /* No same-operation schedule can beat this two-slot lower bound. */
-   if (old_groups == (alus + 1) / 2 + count - alus)
-      return;
+   /* Even when old_groups already reaches the two-slot lower bound, another
+    * legal order with the same group count can reduce peak register pressure.
+    */
    front[0].alus_left = alus;
    front[0].critical_sum = height_sum;
    for (unsigned used = 0; used < count; ++used) {
@@ -611,8 +1519,7 @@ static void pure_schedule_search(struct pure_schedule_workspace *workspace,
    for (unsigned p = 0; p < num_front; ++p) {
       struct pure_schedule_path *path = &front[p];
       if (path->groups < *best_groups ||
-          (path->groups == *best_groups && path->groups < old_groups &&
-           path->state.peak < *best_peak)) {
+          (path->groups == *best_groups && path->state.peak < *best_peak)) {
          *best_groups = path->groups;
          *best_peak = path->state.peak;
          memcpy(best_order, path->order, count * sizeof(*best_order));
@@ -622,6 +1529,8 @@ static void pure_schedule_search(struct pure_schedule_workspace *workspace,
 
 static bool pure_schedule_region(pco_instr **instrs, unsigned count,
                                  const struct pure_schedule_storage *storage,
+                                 unsigned next_ssa,
+                                 unsigned start_position,
                                  unsigned end_position,
                                  struct pure_schedule_workspace *workspace)
 {
@@ -701,7 +1610,27 @@ static bool pure_schedule_region(pco_instr **instrs, unsigned count,
    *state = *initial;
    for (unsigned i = 0; i < count; ++i)
       pure_schedule_emit(state, &nodes[i], values);
-   unsigned budget = state->peak, best_peak = budget;
+   unsigned old_peak = state->peak, best_peak = old_peak;
+   unsigned live_across = 0;
+   for (unsigned r = 0; r < next_ssa; ++r) {
+      if (storage[r].root != r || !storage[r].first_def ||
+          storage[r].first_def >= start_position ||
+          storage[r].last_use <= end_position)
+         continue;
+      bool in_region = false;
+      for (unsigned v = 0; v < value_count; ++v) {
+         if (storage[values[v].ssa].root == r) {
+            in_region = true;
+            break;
+         }
+      }
+      if (!in_region)
+         live_across += storage[r].width;
+   }
+   unsigned old_total = live_across + old_peak;
+   unsigned bucket_slack =
+      old_total ? (ALIGN_POT(old_total, ROGUE_USRM_GRANULARITY_IN_REGISTERS) - old_total) : 0;
+   unsigned budget = old_peak + MIN2(bucket_slack, 2u);
    unsigned old_groups = pure_schedule_groups(nodes, old_order, count);
    unsigned best_groups = old_groups;
    for (int i = count - 1; i >= 0; --i) {
@@ -723,11 +1652,8 @@ static bool pure_schedule_region(pco_instr **instrs, unsigned count,
                      next->src[2].val == instrs[count - 1]->dest[0].val));
    pure_schedule_search(workspace, count, budget, old_groups,
                         &best_groups, &best_peak, best_order, pin_last);
-   if (pco_should_print_shader_pass(instrs[0]->parent_func->parent_shader))
-      fprintf(stderr, "PCO_SSA_SCHEDULE nodes=%u cap=%u beam=%u expanded=%u workspace=%zu old_groups=%u new_groups=%u old_peak=%u new_peak=%u\n",
-              count, PURE_SCHEDULE_MAX, PURE_SCHEDULE_BEAM, workspace->expanded,
-              sizeof(*workspace), old_groups, best_groups, budget, best_peak);
-   if (best_groups >= old_groups)
+   if (best_groups > old_groups ||
+       (best_groups == old_groups && best_peak >= old_peak))
       goto done;
    pco_instr *anchor = pco_prev_instr(instrs[0]);
    struct list_head *cursor = anchor ? &anchor->link : &instrs[0]->parent_block->instrs;
@@ -746,7 +1672,9 @@ static bool schedule_pure_alu_block(pco_block *block)
 {
    pco_func *func = block->parent_func;
    pco_shader *shader = func->parent_shader;
-   if (shader->is_internal || shader->stage != MESA_SHADER_FRAGMENT ||
+   if (shader->is_internal ||
+       (shader->stage != MESA_SHADER_FRAGMENT &&
+        shader->stage != MESA_SHADER_VERTEX) ||
        shader->data.common.spilled_temps ||
        (shader->nir && shader->nir->info.float_controls_execution_mode) ||
        !list_is_singular(&shader->funcs) ||
@@ -819,6 +1747,12 @@ static bool schedule_pure_alu_block(pco_block *block)
    position = 0;
    pco_foreach_instr_in_block (instr, block) {
       ++position;
+      if (instr->op != PCO_OP_COMP) {
+         pco_foreach_instr_dest (dest, instr) {
+            if (pco_ref_is_ssa(*dest) && !storage[dest->val].first_def)
+               storage[dest->val].first_def = position;
+         }
+      }
       pco_foreach_instr_src (src, instr) {
          if (pco_ref_is_ssa(*src))
             storage[storage[src->val].root].last_use = position;
@@ -834,17 +1768,16 @@ static bool schedule_pure_alu_block(pco_block *block)
          continue;
       }
       pco_instr *region[PURE_SCHEDULE_MAX];
+      unsigned start_position = position + 1;
       unsigned count = 0;
-      while (instr && instr->parent_block == block && is_pure_schedule_alu(instr)) {
-         if (count < PURE_SCHEDULE_MAX)
-            region[count] = instr;
-         if (count <= PURE_SCHEDULE_MAX)
-            ++count;
+      while (count < PURE_SCHEDULE_MAX && instr &&
+             instr->parent_block == block && is_pure_schedule_alu(instr)) {
+         region[count++] = instr;
          ++position;
          instr = pco_next_instr(instr);
       }
-      if (count <= PURE_SCHEDULE_MAX)
-         progress |= pure_schedule_region(region, count, storage, position, workspace);
+      progress |= pure_schedule_region(region, count, storage, func->next_ssa,
+                                       start_position, position, workspace);
    }
    ralloc_free(ctx);
    return progress;
@@ -898,6 +1831,12 @@ bool pco_schedule(pco_shader *shader)
 
    if (debug_get_bool_option("PCO_EARLY_VERTEX_OUTPUTS", true))
       progress |= schedule_early_vertex_outputs(shader);
+
+   progress |= schedule_early_iterated_samples(shader);
+
+   progress |= schedule_early_fragment_samples(shader);
+
+   progress |= schedule_alu_into_fragment_smp_shadows(shader);
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_block_in_func (block, func) {

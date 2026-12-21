@@ -178,6 +178,7 @@ enum_map(OM_PERSP.t, F_PERSP_CTL, [
    ('iter_mul', 'iter_mul'),
    ('iter_mul_store', 'iter_mul_store'),
    ('mul_stored', 'mul_stored'),
+   ('none', 'none'),
 ])
 
 enum_map(OM_PCK_FMT.t, F_PCK_FORMAT, [
@@ -357,6 +358,12 @@ enum_map(OM_SAVMSK_MODE.t, F_MSK_MODE, [
    ('icmoc', 'icmoc'),
    ('icmi', 'icmi'),
    ('caxy', 'caxy'),
+])
+
+enum_map(OM_PHASE_RATE.t, F_PHAS_RATE, [
+   ('inst', 'inst'),
+   ('smp_sel', 'smp_sel'),
+   ('smp_full', 'smp_full'),
 ])
 
 class OpRef(object):
@@ -816,10 +823,10 @@ def group_map(op, hdr, enc_ops, srcs=[], iss=[], dests=[]):
       phase = OP_PHASE.enum.elems[_phase].cname
       io = IO.enum.elems[_io]
 
-      if not io.string.startswith('s'):
+      if not (src.startswith('s[') and src.endswith(']')):
          continue
 
-      val = int(io.string[1:]) + 1
+      val = int(src[2:-1]) + 1
 
       if is_self:
          if origin.type == 'dest':
@@ -1584,6 +1591,18 @@ encode_map(O_SAVMSK,
 encode_map(O_EMITPIX,
    encodings=[(I_EMITPIX, [('freep', OM_FREEP)])],
    op_ref_maps=[('backend', [], ['s0', 's2'])]
+)
+
+encode_map(O_PHAS_IMM,
+   encodings=[
+      (I_PHAS_IMM, [
+         ('exeaddrsrc', 's0'),
+         ('end', OM_PHAS_END),
+         ('rate', OM_PHASE_RATE),
+         ('commontmp', OM_PHAS_COMMONTMP)
+      ])
+   ],
+   op_ref_maps=[('backend', [], ['s0'])]
 )
 
 encode_map(O_BBYP0BM,
@@ -2521,6 +2540,34 @@ for compare, writes_p0 in [(O_BCMP, False), (O_BCMP_P0, True)]:
       ]
    )
 
+group_map(O_PCMP,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1_p2'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', False),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', OM_RPT)
+   ]),
+   enc_ops=[
+      ('0', O_MBYP, ['ft0'], [SRC(0)]),
+      ('1', O_MBYP, ['ft1'], [SRC(1)]),
+      ('2_tst', O_TST, ['ftt', DEST(0)], ['is1', 'is2'], [
+         (OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)
+      ]),
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+   ],
+   iss=[
+      ('is[1]', 'ft0'),
+      ('is[2]', 'ft1'),
+   ]
+)
+
 # Keep the BCMP's original comparison in P2. FT0/FT1 carry its operands;
 # FTE carries arbitrary unmodified arm bits, while the existing zero pack
 # provides the other arm in FT2. The predicate is never inverted.
@@ -2578,6 +2625,36 @@ for zsel_op, scalar_op, zero_true in [
       ],
       iss=[('is[0]', 's4'), ('is[1]', 'ft0'), ('is[2]', 'ft1'),
            ('is[4]', 'fte' if zero_true else 'ft2')],
+      dests=[('w[0]', ('2_mov', DEST(0)), 'w0')]
+   )
+
+# Compute scalar arithmetic in P0, test SRC(2) == ±0.0 in P2 via S2->FTE->IS1,
+# and select between exact +0.0 (FT2) and FT0 in MOVC, leaving P1/W1 free.
+for zsel_op, scalar_op, zero_true in [
+   (O_FADD_ZSEL_VAL_TRUE, O_FADD, True), (O_FADD_ZSEL_VAL_FALSE, O_FADD, False),
+   (O_FMUL_ZSEL_VAL_TRUE, O_FMUL, True), (O_FMUL_ZSEL_VAL_FALSE, O_FMUL, False),
+]:
+   group_map(zsel_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p2'), ('olchk', False), ('w1p', False),
+         ('w0p', True), ('cc', 'e1_zx'), ('end', False), ('atom', False), ('rpt', 1)
+      ]),
+      enc_ops=[
+         ('0', scalar_op, ['ft0'], [SRC(0), SRC(1)]),
+         ('2_tst', O_TST, ['ftt', '_'], [SRC(2), '_'], [
+            (OM_TST_OP_MAIN, 'zero'), (OM_TST_TYPE_MAIN, 'f32')
+         ]),
+         ('2_pck', O_PCK, ['ft2'], ['_'], [(OM_PCK_FMT, 'zero')]),
+         ('2_mov', O_MOVC, [DEST(0), '_'],
+            ['ftt', 'ft2' if zero_true else 'ft0', 'is4', '_', '_'])
+      ],
+      srcs=[
+         ('s[0]', ('0', SRC(0)), 's0'),
+         ('s[1]', ('0', SRC(1)), 's1'),
+         ('s[2]', ('2_tst', SRC(0)), 'is1')
+      ],
+      iss=[('is[0]', 's2'), ('is[1]', 'fte'),
+           ('is[4]', 'ft0' if zero_true else 'ft2')],
       dests=[('w[0]', ('2_mov', DEST(0)), 'w0')]
    )
 
@@ -2674,6 +2751,72 @@ group_map(O_CSEL,
    ]
 )
 
+group_map(O_ISNAN_CSEL,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1_p2'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', True),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', OM_RPT)
+   ]),
+   enc_ops=[
+      ('0', O_MBYP, ['ft0'], [SRC(1)]),
+      ('1', O_MBYP, ['ft1'], [SRC(2)]),
+      ('2_tst', O_TST, ['ftt', '_'], [SRC(0), 'is2'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)]),
+      ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft0', 'is4', '_', '_'])
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('2_tst', SRC(0)), 'is1'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+   ],
+   iss=[
+      ('is[0]', 's1'),
+      ('is[1]', 'fte'),
+      ('is[2]', 'fte'),
+      ('is[4]', 'ft1'),
+   ],
+   dests=[
+      ('w[0]', ('2_mov', DEST(0)), 'w0'),
+   ]
+)
+
+group_map(O_FADD_CSEL,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1_p2'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', True),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', OM_RPT)
+   ]),
+   enc_ops=[
+      ('0', O_FADD, ['ft0'], [SRC(0), SRC(1)]),
+      ('1', O_MBYP, ['ft1'], [SRC(2)]),
+      ('2_tst', O_TST, ['ftt', '_'], ['is1', '_'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)]),
+      ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft1', SRC(3), '_', '_'])
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('0', SRC(1)), 's1'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+      ('s[4]', ('2_mov', SRC(2)), 'is4'),
+   ],
+   iss=[
+      ('is[0]', 's4'),
+      ('is[1]', 'ft0'),
+      ('is[4]', 'fte'),
+   ],
+   dests=[
+      ('w[0]', ('2_mov', DEST(0)), 'w0'),
+   ]
+)
+
 group_map(O_PSEL,
    hdr=(I_IGRP_HDR_MAIN, [
       ('oporg', 'p0_p1_p2'),
@@ -2754,7 +2897,7 @@ group_map(O_FSIGN,
    enc_ops=[
       ('0', O_FMUL, ['ft0'], [SRC(0), 'pco_finf'], [(OM_SAT, True)]),
       ('1', O_MBYP, ['ft1'], ['pco_fnegone']),
-      ('2_tst', O_TST, ['ftt', '_'], ['is1', '_'], [(OM_TST_OP_MAIN, 'gezero'), (OM_TST_TYPE_MAIN, 's32'), (OM_PHASE2END, True)]),
+      ('2_tst', O_TST, ['ftt', '_'], ['is1', '_'], [(OM_TST_OP_MAIN, 'gezero'), (OM_TST_TYPE_MAIN, 'f32'), (OM_PHASE2END, True)]),
       ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft0', 'is4', '_', '_'])
    ],
    srcs=[
@@ -3678,6 +3821,23 @@ group_map(O_EMITPIX,
    srcs=[
       ('s[0]', ('backend', SRC(0)), 's0'),
       ('s[2]', ('backend', SRC(1)), 's2')
+   ]
+)
+
+group_map(O_PHAS_IMM,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'be'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', False),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', 1)
+   ]),
+   enc_ops=[('backend', O_PHAS_IMM)],
+   srcs=[
+      ('s[0]', ('backend', SRC(0)), 's0')
    ]
 )
 

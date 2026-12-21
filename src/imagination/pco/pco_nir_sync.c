@@ -28,6 +28,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+struct lower_barrier_state {
+   bool *uses_usclib;
+   bool has_counter;
+   unsigned counter_offset;
+};
+
 /**
  * \brief Lowers a barrier instruction.
  *
@@ -39,7 +45,7 @@
 static nir_def *lower_barrier(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    struct shader_info *info = &b->shader->info;
-   bool *uses_usclib = cb_data;
+   struct lower_barrier_state *st = cb_data;
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    mesa_scope exec_scope = nir_intrinsic_execution_scope(intr);
@@ -51,17 +57,21 @@ static nir_def *lower_barrier(nir_builder *b, nir_instr *instr, void *cb_data)
        exec_scope == SCOPE_SUBGROUP)
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 
-   /* TODO: We might be able to re-use barrier counters. */
-   unsigned counter_offset = info->shared_size;
-   info->shared_size += sizeof(uint32_t);
-   info->zero_initialize_shared_memory = true;
+   /* Reuse one epoch-tagged 32-bit barrier counter across all barriers in the
+    * workgroup and zero only that dword unless full shmem zeroing was requested.
+    */
+   if (!st->has_counter) {
+      st->counter_offset = ALIGN_POT(info->shared_size, sizeof(uint32_t));
+      info->shared_size = st->counter_offset + sizeof(uint32_t);
+      st->has_counter = true;
+   }
 
-   *uses_usclib = true;
+   *st->uses_usclib = true;
 
    unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
 
    b->cursor = nir_before_instr(instr);
-   usclib_barrier(b, nir_imm_int(b, num_slots), nir_imm_int(b, counter_offset));
+   usclib_barrier(b, nir_imm_int(b, num_slots), nir_imm_int(b, st->counter_offset));
 
    return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 }
@@ -81,6 +91,61 @@ static bool is_barrier(const nir_instr *instr, UNUSED const void *cb_data)
    return nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier;
 }
 
+static bool shift_shared_offsets(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 void *cb_data)
+{
+   const unsigned delta = *(const unsigned *)cb_data;
+   nir_src *offset_src;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      offset_src = &intr->src[0];
+      break;
+   case nir_intrinsic_store_shared:
+      offset_src = &intr->src[1];
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(offset_src, nir_iadd_imm(b, offset_src->ssa, delta));
+   if (nir_intrinsic_has_align_mul(intr)) {
+      unsigned align_mul = nir_intrinsic_align_mul(intr);
+      if (align_mul > sizeof(uint32_t)) {
+         nir_intrinsic_set_align_mul(intr, sizeof(uint32_t));
+         nir_intrinsic_set_align_offset(intr, 0);
+      }
+   }
+   return true;
+}
+
+static bool has_multislot_barrier(const nir_shader *shader)
+{
+   unsigned wg_size = shader->info.workgroup_size[0] *
+                      shader->info.workgroup_size[1] *
+                      shader->info.workgroup_size[2];
+   if (wg_size <= ROGUE_MAX_INSTANCES_PER_TASK)
+      return false;
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (!is_barrier(instr, NULL))
+               continue;
+            mesa_scope exec_scope =
+               nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr));
+            if (exec_scope != SCOPE_NONE && exec_scope != SCOPE_SUBGROUP)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /**
  * \brief Barrier lowering pass.
  *
@@ -89,11 +154,36 @@ static bool is_barrier(const nir_instr *instr, UNUSED const void *cb_data)
  */
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
 {
+   struct lower_barrier_state st = {
+      .uses_usclib = &data->common.uses.usclib,
+   };
+
+   /* Keep the barrier counter within direct common-store register range
+    * (< 256 dwords) to avoid per-barrier idx1 setup and indexed cf accesses.
+    */
+   if (data->cs.local_mem_dwords != 0 &&
+       shader->info.shared_size >= 240U * sizeof(uint32_t) &&
+       has_multislot_barrier(shader)) {
+      unsigned delta = sizeof(uint32_t);
+      nir_shader_intrinsics_pass(shader,
+                                 shift_shared_offsets,
+                                 nir_metadata_control_flow,
+                                 &delta);
+      shader->info.shared_size =
+         ALIGN_POT(shader->info.shared_size, sizeof(uint32_t)) + delta;
+      st.counter_offset = 0;
+      st.has_counter = true;
+   }
+
    bool progress = nir_shader_lower_instructions(shader,
                                                  is_barrier,
                                                  lower_barrier,
-                                                 &data->common.uses.usclib);
+                                                 &st);
 
+   if (st.has_counter) {
+      data->cs.has_barrier_counter = true;
+      data->cs.barrier_counter_dw = st.counter_offset >> 2;
+   }
    data->common.uses.barriers |= progress;
 
    return progress;
@@ -226,6 +316,11 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
                                              lower_usclib_atomic,
                                              &data->common.uses.usclib);
 
+   if (progress) {
+      data->common.uses.atomics = true;
+      data->common.uses.side_effects = true;
+   }
+
    return progress;
 }
 
@@ -239,10 +334,12 @@ lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_intrinsic_reduce:
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_as_uniform:
       /* In a scalar subgroup the only participating lane is the input lane. */
       return intr->src[0].ssa;
 
-   case nir_intrinsic_ballot: {
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_ballot_relaxed: {
       nir_def *components[NIR_MAX_VEC_COMPONENTS];
       components[0] = nir_b2iN(b, intr->src[0].ssa, intr->def.bit_size);
       for (unsigned i = 1; i < intr->def.num_components; i++)
@@ -262,25 +359,35 @@ lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
    }
 
    case nir_intrinsic_ballot_bit_count_reduce:
+      return nir_bit_count(b, nir_channel(b, intr->src[0].ssa, 0));
+
    case nir_intrinsic_ballot_bit_count_inclusive:
       return nir_iand_imm(b, nir_channel(b, intr->src[0].ssa, 0), 1);
 
    case nir_intrinsic_ballot_bit_count_exclusive:
-   case nir_intrinsic_ballot_find_lsb:
-   case nir_intrinsic_ballot_find_msb:
       return nir_imm_int(b, 0);
+
+   case nir_intrinsic_ballot_find_lsb:
+      return nir_find_lsb(b, nir_channel(b, intr->src[0].ssa, 0));
+
+   case nir_intrinsic_ballot_find_msb:
+      return nir_ufind_msb(b, nir_channel(b, intr->src[0].ssa, 0));
 
    case nir_intrinsic_load_subgroup_eq_mask:
    case nir_intrinsic_load_subgroup_le_mask:
-   case nir_intrinsic_load_subgroup_ge_mask:
       return nir_imm_ivec4(b, 1, 0, 0, 0);
 
+   case nir_intrinsic_load_subgroup_ge_mask:
+      return nir_imm_ivec4(b, ~0, 0, 0, 0);
+
    case nir_intrinsic_load_subgroup_lt_mask:
-   case nir_intrinsic_load_subgroup_gt_mask:
       return nir_imm_ivec4(b, 0, 0, 0, 0);
 
+   case nir_intrinsic_load_subgroup_gt_mask:
+      return nir_imm_ivec4(b, ~1, 0, 0, 0);
+
    case nir_intrinsic_load_subgroup_size:
-      return nir_imm_int(b, 1);
+      return nir_imm_int(b, ROGUE_MAX_INSTANCES_PER_TASK);
 
    case nir_intrinsic_load_subgroup_invocation:
       return nir_imm_int(b, 0);
@@ -321,7 +428,9 @@ static bool is_subgroup_intrinsic(const nir_instr *instr,
    case nir_intrinsic_reduce:
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_as_uniform:
    case nir_intrinsic_ballot:
+   case nir_intrinsic_ballot_relaxed:
    case nir_intrinsic_inverse_ballot:
    case nir_intrinsic_ballot_bitfield_extract:
    case nir_intrinsic_ballot_bit_count_reduce:
@@ -347,14 +456,287 @@ static bool is_subgroup_intrinsic(const nir_instr *instr,
    return false;
 }
 
+static bool is_cs_subgroup_sysval(const nir_instr *instr,
+                                  UNUSED const void *cb_data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_load_subgroup_id:
+   case nir_intrinsic_load_num_subgroups:
+   case nir_intrinsic_as_uniform:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+lower_cs_subgroup_sysval(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      return nir_imm_int(b, ROGUE_MAX_INSTANCES_PER_TASK);
+
+   case nir_intrinsic_load_subgroup_invocation:
+      return nir_iand_imm(b,
+                          nir_load_local_invocation_index(b),
+                          ROGUE_MAX_INSTANCES_PER_TASK - 1);
+
+   case nir_intrinsic_load_subgroup_id:
+      return nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
+
+   case nir_intrinsic_load_num_subgroups:
+      if (!b->shader->info.workgroup_size_variable) {
+         unsigned wg_size = b->shader->info.workgroup_size[0] *
+                            b->shader->info.workgroup_size[1] *
+                            b->shader->info.workgroup_size[2];
+         return nir_imm_int(b, DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK));
+      } else {
+         nir_def *ls = nir_load_workgroup_size(b);
+         nir_def *wg = nir_imul(b,
+                                nir_imul(b, nir_channel(b, ls, 0),
+                                         nir_channel(b, ls, 1)),
+                                nir_channel(b, ls, 2));
+         return nir_ushr_imm(b,
+                             nir_iadd_imm(b, wg, ROGUE_MAX_INSTANCES_PER_TASK - 1),
+                             5);
+      }
+
+   case nir_intrinsic_as_uniform:
+      /* PCO has no separate scalar register file; each lane keeps its own
+       * temp copy of uniform values, so as_uniform is an identity pass-through.
+       */
+      return intr->src[0].ssa;
+
+   default:
+      UNREACHABLE("");
+   }
+}
+
 bool pco_nir_lower_subgroups(nir_shader *shader)
 {
-   shader->info.api_subgroup_size = 1;
-   shader->info.min_subgroup_size = 1;
-   shader->info.max_subgroup_size = 1;
+   shader->info.api_subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK;
+   shader->info.min_subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK;
+   shader->info.max_subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK;
+
+   if (shader->info.stage != MESA_SHADER_COMPUTE) {
+      return nir_shader_lower_instructions(shader,
+                                           is_subgroup_intrinsic,
+                                           lower_subgroup_intrinsic,
+                                           NULL);
+   }
+
+   const nir_lower_subgroups_options opts = {
+      .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,
+      .ballot_bit_size = 32,
+      .ballot_components = 1,
+      .lower_to_scalar = true,
+      .lower_vote = true,
+      .lower_vote_feq = true,
+      .lower_vote_ieq = true,
+      .lower_vote_bool_eq = true,
+      .lower_first_invocation_to_ballot = true,
+      .lower_read_first_invocation = true,
+      .lower_subgroup_masks = true,
+      .lower_relative_shuffle = true,
+      .lower_shuffle_to_32bit = true,
+      .lower_quad = true,
+      .lower_quad_vote = true,
+      .lower_elect = true,
+      .lower_rotate_to_shuffle = true,
+      .lower_rotate_clustered_to_shuffle = true,
+      .lower_inverse_ballot = true,
+      .lower_reduce = true,
+      .lower_boolean_reduce = true,
+      .lower_boolean_shuffle = true,
+   };
+
+   bool total_progress = false;
+   bool progress;
+   do {
+      progress = nir_lower_subgroups(shader, &opts);
+      total_progress |= progress;
+   } while (progress);
+
+   total_progress |= nir_shader_lower_instructions(shader,
+                                                   is_cs_subgroup_sysval,
+                                                   lower_cs_subgroup_sysval,
+                                                   NULL);
+
+   return total_progress;
+}
+
+struct subgroup_cross_lane_state {
+   unsigned base;
+   unsigned ballot_stride;
+   unsigned stride;
+   unsigned num_subgroups;
+};
+
+static bool is_cs_subgroup_cross_lane(const nir_instr *instr,
+                                      UNUSED const void *cb_data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_ballot_relaxed:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_invocation:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+lower_cs_subgroup_shuffle_word(nir_builder *b,
+                               nir_def *data_base,
+                               nir_def *lane,
+                               nir_def *target,
+                               nir_def *word)
+{
+   nir_def *write_off = nir_iadd(b, data_base, nir_ishl_imm(b, lane, 2));
+   nir_store_shared(b, word, write_off, .write_mask = 1, .align_mul = 4);
+
+   nir_def *read_off = nir_iadd(b, data_base, nir_ishl_imm(b, target, 2));
+   return nir_load_shared(b, 1, 32, read_off, .align_mul = 4);
+}
+
+static nir_def *
+lower_cs_subgroup_cross_lane_instr(nir_builder *b,
+                                   nir_instr *instr,
+                                   void *cb_data)
+{
+   const struct subgroup_cross_lane_state *st = cb_data;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   nir_def *local_idx = nir_load_local_invocation_index(b);
+   nir_def *lane = nir_iand_imm(b, local_idx, ROGUE_MAX_INSTANCES_PER_TASK - 1);
+   nir_def *sg_base;
+   if (st->num_subgroups == 1) {
+      sg_base = nir_imm_int(b, st->base);
+   } else {
+      nir_def *sg_id = nir_ushr_imm(b, local_idx, 5);
+      sg_base = nir_iadd_imm(b, nir_imul_imm(b, sg_id, st->stride), st->base);
+   }
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_ballot_relaxed: {
+      nir_def *bit = nir_ishl(b, nir_b2i32(b, intr->src[0].ssa), lane);
+      nir_shared_atomic(b, 32, sg_base, bit, .atomic_op = nir_atomic_op_ior);
+      nir_def *res = nir_load_shared(b, 1, 32, sg_base, .align_mul = 4);
+      nir_store_shared(b, nir_imm_int(b, 0), sg_base, .write_mask = 1, .align_mul = 4);
+
+      if (intr->def.num_components == 1 && intr->def.bit_size == 32)
+         return res;
+
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      comps[0] = nir_u2uN(b, res, intr->def.bit_size);
+      for (unsigned i = 1; i < intr->def.num_components; i++)
+         comps[i] = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      return nir_vec(b, comps, intr->def.num_components);
+   }
+
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_read_invocation: {
+      nir_def *val = intr->src[0].ssa;
+      nir_def *target = nir_iand_imm(b, intr->src[1].ssa,
+                                     ROGUE_MAX_INSTANCES_PER_TASK - 1);
+      nir_def *data_base = st->ballot_stride
+                              ? nir_iadd_imm(b, sg_base, st->ballot_stride)
+                              : sg_base;
+
+      assert(val->num_components == 1);
+      unsigned bits = val->bit_size;
+      if (bits == 64) {
+         nir_def *pair = nir_unpack_64_2x32(b, val);
+         nir_def *lo = lower_cs_subgroup_shuffle_word(
+            b, data_base, lane, target, nir_channel(b, pair, 0));
+         nir_def *hi = lower_cs_subgroup_shuffle_word(
+            b, data_base, lane, target, nir_channel(b, pair, 1));
+         return nir_pack_64_2x32(b, nir_vec2(b, lo, hi));
+      }
+
+      nir_def *word = bits == 32 ? val
+                      : bits == 1 ? nir_b2i32(b, val)
+                                  : nir_u2u32(b, val);
+      nir_def *loaded = lower_cs_subgroup_shuffle_word(b, data_base, lane,
+                                                       target, word);
+      if (bits == 32)
+         return loaded;
+      if (bits == 1)
+         return nir_i2b(b, loaded);
+      return nir_u2uN(b, loaded, bits);
+   }
+
+   default:
+      UNREACHABLE("");
+   }
+}
+
+bool pco_nir_lower_subgroup_cross_lane(nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   bool has_ballot = false;
+   bool has_shuffle = false;
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_ballot_relaxed:
+               has_ballot = true;
+               break;
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_read_invocation:
+               has_shuffle = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if (!has_ballot && !has_shuffle)
+      return false;
+
+   unsigned num_subgroups = 8;
+   if (!shader->info.workgroup_size_variable) {
+      unsigned wg_size = shader->info.workgroup_size[0] *
+                         shader->info.workgroup_size[1] *
+                         shader->info.workgroup_size[2];
+      if (wg_size > 0)
+         num_subgroups = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
+   }
+
+   struct subgroup_cross_lane_state st = {
+      .base = ALIGN_POT(shader->info.shared_size, 4),
+      .ballot_stride = has_ballot ? sizeof(uint32_t) : 0,
+      .stride = (has_ballot ? sizeof(uint32_t) : 0) +
+                (has_shuffle ? ROGUE_MAX_INSTANCES_PER_TASK * sizeof(uint32_t) : 0),
+      .num_subgroups = num_subgroups,
+   };
+
+   shader->info.shared_size = st.base + st.num_subgroups * st.stride;
+   if (has_ballot)
+      shader->info.zero_initialize_shared_memory = true;
 
    return nir_shader_lower_instructions(shader,
-                                        is_subgroup_intrinsic,
-                                        lower_subgroup_intrinsic,
-                                        NULL);
+                                        is_cs_subgroup_cross_lane,
+                                        lower_cs_subgroup_cross_lane_instr,
+                                        &st);
 }

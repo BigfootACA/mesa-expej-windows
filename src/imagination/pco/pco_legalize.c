@@ -72,6 +72,7 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
    pco_ref new_ref = pco_ref_new_ssa(instr->parent_func,
                                      pco_ref_get_bits(*ref),
                                      pco_ref_get_chans(*ref));
+   pco_ref mov_dest = new_ref;
 
    pco_ref_xfer_mods(&new_ref, ref, true);
 
@@ -81,9 +82,9 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
    enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
    pco_instr *mov_instr;
    if (needs_s124)
-      mov_instr = pco_movs1(&b, new_ref, *ref, .exec_cnd = exec_cnd);
+      mov_instr = pco_movs1(&b, mov_dest, *ref, .exec_cnd = exec_cnd);
    else
-      mov_instr = pco_mbyp(&b, new_ref, *ref, .exec_cnd = exec_cnd);
+      mov_instr = pco_mbyp(&b, mov_dest, *ref, .exec_cnd = exec_cnd);
 
    if (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr) &&
        ref_needs_olchk(*ref)) {
@@ -149,7 +150,7 @@ static bool try_legalize_src_mappings(pco_instr *instr,
  */
 static bool shader_allows_source_bank_order(const pco_shader *shader)
 {
-   if (shader->is_internal || shader->is_grouped || shader->is_legalized ||
+   if (shader->is_grouped || shader->is_legalized ||
        !shader->nir || shader->nir->info.float_controls_execution_mode)
       return false;
 
@@ -165,7 +166,7 @@ static bool shader_allows_source_bank_order(const pco_shader *shader)
             case nir_op_fsub:
             case nir_op_fmul:
             case nir_op_ffma:
-               if (alu->fp_math_ctrl)
+               if (alu->fp_math_ctrl & ~nir_fp_preserve_inf)
                   return false;
                break;
             default:
@@ -192,6 +193,7 @@ static bool source_bank_order_ref(pco_ref ref)
    switch (pco_ref_get_reg_class(ref)) {
    case PCO_REG_CLASS_TEMP:
    case PCO_REG_CLASS_SHARED:
+   case PCO_REG_CLASS_COEFF:
    case PCO_REG_CLASS_CONST:
    case PCO_REG_CLASS_VTXIN:
    /* Reading a special register through either slot of the same
@@ -632,6 +634,123 @@ static bool try_legalize_ditr_fence(pco_instr *instr)
    return progress;
 }
 
+static bool mutex_release_needs_fence(pco_instr *instr)
+{
+   enum pco_mutex_op op = pco_instr_get_mutex_op(instr);
+   if (op != PCO_MUTEX_OP_RELEASE_WAKEUP ||
+       pco_ref_get_imm(instr->src[0]) != PCO_MUTEX_ID_BARRIER)
+      return true;
+
+   pco_block *blocks[8];
+   unsigned nblocks = 0;
+   pco_instr *walked[32];
+   unsigned nwalked = 0;
+   pco_instr *lock_instr = NULL;
+
+   blocks[nblocks++] = instr->parent_block;
+
+   pco_foreach_instr_in_func_from_rev (prev, instr) {
+      if (prev == instr)
+         continue;
+      if (nwalked >= ARRAY_SIZE(walked))
+         return true;
+      walked[nwalked++] = prev;
+
+      if (prev->parent_block != blocks[nblocks - 1]) {
+         if (nblocks >= ARRAY_SIZE(blocks))
+            return true;
+         blocks[nblocks++] = prev->parent_block;
+      }
+
+      if (prev->op == PCO_OP_MUTEX) {
+         if (pco_instr_get_mutex_op(prev) == PCO_MUTEX_OP_LOCK) {
+            lock_instr = prev;
+            break;
+         }
+         return true;
+      }
+
+      switch (prev->op) {
+      case PCO_OP_ST:
+      case PCO_OP_ST_REGBL:
+      case PCO_OP_ST32:
+      case PCO_OP_ST32_REGBL:
+      case PCO_OP_ST_TILED:
+      case PCO_OP_ATOMIC:
+      case PCO_OP_CNDST:
+      case PCO_OP_CNDEF:
+      case PCO_OP_CNDSM:
+      case PCO_OP_CNDLT:
+      case PCO_OP_CNDEND:
+         return true;
+      default:
+         break;
+      }
+
+      pco_foreach_instr_dest (pdest, prev) {
+         if (pco_ref_is_idx_reg(*pdest) ||
+             (pco_ref_is_reg(*pdest) &&
+              pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_COEFF))
+            return true;
+      }
+   }
+
+   if (!lock_instr)
+      return true;
+
+   /* Ensure no branch outside [lock_instr, instr] jumps into any visited block
+    * after lock_instr's block (which could bypass the lock with dirty coeff).
+    */
+   if (nblocks > 1) {
+      pco_foreach_instr_in_func (other, instr->parent_func) {
+         if (!pco_op_info[other->op].has_target_cf_node || !other->target_cf_node)
+            continue;
+         bool hits_interior = false;
+         for (unsigned i = 0; i + 1 < nblocks; ++i) {
+            if (other->target_cf_node == &blocks[i]->cf_node) {
+               hits_interior = true;
+               break;
+            }
+         }
+         if (!hits_interior)
+            continue;
+         bool in_walk = false;
+         for (unsigned i = 0; i < nwalked; ++i) {
+            if (walked[i] == other) {
+               in_walk = true;
+               break;
+            }
+         }
+         if (!in_walk)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool try_legalize_mutex_fence(pco_instr *instr)
+{
+   if (instr->op != PCO_OP_MUTEX)
+      return false;
+
+   if (pco_instr_get_mutex_op(instr) == PCO_MUTEX_OP_LOCK)
+      return false;
+
+   if (!mutex_release_needs_fence(instr))
+      return false;
+
+   /* Flush pending ALU/common-store writes before the control unit releases
+    * the mutex and wakes peer slots, so a waking slot cannot acquire the mutex
+    * and observe a stale barrier counter in common store.
+    */
+   pco_builder b =
+      pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
+   pco_fence(&b);
+
+   return true;
+}
+
 /**
  * \brief Try to legalizes an instruction.
  *
@@ -645,6 +764,7 @@ static bool try_legalize(pco_instr *instr)
 
    progress |= try_legalize_large_hwreg_offsets(instr, info);
    progress |= try_legalize_ditr_fence(instr);
+   progress |= try_legalize_mutex_fence(instr);
 
    return progress;
 }
@@ -679,16 +799,91 @@ static bool mirror_fma(const pco_instr *pos, const pco_instr *neg)
        !mirror_plain(pos, 0) || !mirror_plain(neg, 0))
       return false;
 
-   /* Each product must have exactly one negated factor. All other source
-    * modifiers are excluded so the sign is applied to the same value. */
+   /* Both products must multiply the same scalar SSAs with opposite overall
+    * sign. Exclude all other source modifiers. */
+   pco_ref p[2] = { pos->src[0], pos->src[1] };
+   pco_ref n[2] = { neg->src[0], neg->src[1] };
    for (unsigned s = 0; s < 2; ++s) {
-      pco_ref factor = neg->src[s];
-      factor.neg = false;
-      if (!mirror_scalar_ssa(pos->src[s]) ||
-          !pco_refs_are_equal(pos->src[s], factor, true))
+      p[s].neg = false;
+      n[s].neg = false;
+      if (!mirror_scalar_ssa(p[s]) || !mirror_scalar_ssa(n[s]))
          return false;
    }
-   return neg->src[0].neg != neg->src[1].neg;
+   bool direct = pco_refs_are_equal(p[0], n[0], true) &&
+                 pco_refs_are_equal(p[1], n[1], true);
+   bool swapped = !direct &&
+                  pco_refs_are_equal(p[0], n[1], true) &&
+                  pco_refs_are_equal(p[1], n[0], true);
+   if (!direct && !swapped)
+      return false;
+   bool pos_neg = pos->src[0].neg != pos->src[1].neg;
+   bool neg_neg = neg->src[0].neg != neg->src[1].neg;
+   return pos_neg != neg_neg;
+}
+
+static bool mirror_refs_negated(pco_ref a, pco_ref b)
+{
+   if (a.neg == b.neg)
+      return false;
+   a.neg = false;
+   b.neg = false;
+   return mirror_scalar_ssa(a) && mirror_scalar_ssa(b) &&
+          pco_refs_are_equal(a, b, true);
+}
+
+static bool mirror_can_negate_max_users(pco_block *block, pco_ref val)
+{
+   bool saw_use = false;
+   pco_foreach_instr_in_block (instr, block) {
+      unsigned uses_in_instr = 0;
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val != val.val)
+            continue;
+         if (++uses_in_instr > 1)
+            return false;
+         saw_use = true;
+         if (pco_ref_has_mods_set(*src))
+            return false;
+         unsigned s = src - instr->src;
+         switch (instr->op) {
+         case PCO_OP_FMAD:
+            if (!mirror_plain(instr, BITFIELD64_BIT(PCO_OP_MOD_SAT)))
+               return false;
+            break;
+         case PCO_OP_FADD:
+         case PCO_OP_FMUL:
+            if (!mirror_plain(instr, BITFIELD64_BIT(PCO_OP_MOD_SAT)))
+               return false;
+            if (s == 1 && (instr->src[0].neg || instr->src[0].flr ||
+                           (!pco_ref_is_ssa(instr->src[0]) &&
+                            !ref_src_map_valid(instr->src[0], PCO_IO_S1, NULL))))
+               return false;
+            break;
+         default:
+            return false;
+         }
+      }
+   }
+   return saw_use;
+}
+
+static void mirror_negate_max_users(pco_block *block, pco_ref val)
+{
+   pco_foreach_instr_in_block (instr, block) {
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val != val.val)
+            continue;
+         unsigned s = src - instr->src;
+         if ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL) && s == 1) {
+            pco_ref tmp = instr->src[0];
+            instr->src[0] = instr->src[1];
+            instr->src[1] = tmp;
+            instr->src[0].neg = true;
+            break;
+         }
+         src->neg = true;
+      }
+   }
 }
 
 static bool mirror_pure_consumer(const pco_instr *instr)
@@ -841,11 +1036,7 @@ static bool eliminate_masked_mirrored_fmas(pco_block *block)
          pco_instr *neg_prefix = ssa[neg->src[2].val].def;
          if (!mirror_fma(pos_prefix, neg_prefix) || ssa[neg->src[2].val].uses != 1)
             continue;
-         pco_ref inverted = pos_prefix->src[2];
-         if (!mirror_scalar_ssa(inverted))
-            continue;
-         inverted.neg = true;
-         if (!pco_refs_are_equal(inverted, neg_prefix->src[2], true))
+         if (!mirror_refs_negated(pos_prefix->src[2], neg_prefix->src[2]))
             continue;
 
          struct mirror_ssa *value = &ssa[neg->dest[0].val];
@@ -868,14 +1059,66 @@ static bool eliminate_masked_mirrored_fmas(pco_block *block)
          goto done;
       }
    }
+
+   /* Under default FP mode, max(0.0, -dot) agrees with -min(0.0, dot) up to
+    * signed zero. Rewrite when all uses of the max accept a negated operand,
+    * placing min right after pos so later ALU/minmax packing fuses them. */
+   pco_foreach_instr_in_block (max_instr, block) {
+      if (max_instr->op != PCO_OP_MAX ||
+          !mirror_plain(max_instr, BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN)) ||
+          pco_instr_get_tst_type_main(max_instr) != PCO_TST_TYPE_MAIN_F32)
+         continue;
+      int neg_slot = -1;
+      if (pco_refs_are_equal(max_instr->src[0], pco_zero, true) &&
+          mirror_scalar_ssa(max_instr->src[1]))
+         neg_slot = 1;
+      else if (pco_refs_are_equal(max_instr->src[1], pco_zero, true) &&
+               mirror_scalar_ssa(max_instr->src[0]))
+         neg_slot = 0;
+      if (neg_slot < 0)
+         continue;
+
+      pco_ref neg_ref = max_instr->src[neg_slot];
+      if (ssa[neg_ref.val].uses != 1)
+         continue;
+      pco_instr *neg = ssa[neg_ref.val].def;
+      if (!neg || neg->op != PCO_OP_FMAD || !mirror_scalar_ssa(neg->src[2]))
+         continue;
+      pco_instr *neg_prefix = ssa[neg->src[2].val].def;
+      if (!neg_prefix || ssa[neg->src[2].val].uses != 1)
+         continue;
+
+      for (pco_instr *pos = pco_prev_instr(neg); pos; pos = pco_prev_instr(pos)) {
+         if (!mirror_fma(pos, neg) || !mirror_scalar_ssa(pos->src[2]))
+            continue;
+         pco_instr *pos_prefix = ssa[pos->src[2].val].def;
+         if (!mirror_fma(pos_prefix, neg_prefix) ||
+             !mirror_refs_negated(pos_prefix->src[2], neg_prefix->src[2]))
+            continue;
+         if (!mirror_can_negate_max_users(block, max_instr->dest[0]))
+            break;
+
+         max_instr->op = PCO_OP_MIN;
+         max_instr->src[neg_slot] = pos->dest[0];
+         mirror_negate_max_users(block, max_instr->dest[0]);
+         list_del(&max_instr->link);
+         list_add(&max_instr->link, &pos->link);
+         pco_instr_delete(neg);
+         pco_instr_delete(neg_prefix);
+         progress = true;
+         goto done;
+      }
+   }
 done:
    ralloc_free(ssa);
    return progress;
 }
 
-static bool allow_default_fragment_fp(const pco_shader *shader)
+static bool allow_default_fp(const pco_shader *shader)
 {
-   if (shader->stage != MESA_SHADER_FRAGMENT || shader->is_internal ||
+   if ((shader->stage != MESA_SHADER_FRAGMENT &&
+        shader->stage != MESA_SHADER_VERTEX) ||
+       shader->is_internal ||
        !shader->nir || shader->nir->info.float_controls_execution_mode)
       return false;
    nir_foreach_function_with_impl (_, impl, shader->nir) {
@@ -885,7 +1128,8 @@ static bool allow_default_fragment_fp(const pco_shader *shader)
                continue;
             const nir_alu_instr *alu = nir_instr_as_alu(instr);
             if ((alu->op == nir_op_fadd || alu->op == nir_op_fsub ||
-                 alu->op == nir_op_ffma) && alu->fp_math_ctrl)
+                 alu->op == nir_op_ffma) &&
+                (alu->fp_math_ctrl & ~nir_fp_preserve_inf))
                return false;
          }
       }
@@ -904,14 +1148,19 @@ static bool legalize_negated_shared_add(pco_instr *instr)
        pco_instr_get_olchk(instr))
       return false;
    pco_ref value = instr->src[0], shared = instr->src[1];
-   if (!pco_ref_is_ssa(value) || !value.neg || !pco_ref_is_reg(shared) ||
-       pco_ref_get_reg_class(shared) != PCO_REG_CLASS_SHARED ||
+   bool value_ok = pco_ref_is_ssa(value) ||
+      (pco_ref_is_reg(value) && !pco_ref_is_idx_reg(value) &&
+       pco_ref_get_reg_class(value) == PCO_REG_CLASS_VTXIN);
+   if (!value_ok || !value.neg || !pco_ref_is_reg(shared) ||
+       (pco_ref_get_reg_class(shared) != PCO_REG_CLASS_SHARED &&
+        pco_ref_get_reg_class(shared) != PCO_REG_CLASS_COEFF) ||
        pco_ref_get_bits(value) != 32 || pco_ref_get_bits(shared) != 32 ||
        pco_ref_get_chans(value) != 1 || pco_ref_get_chans(shared) != 1 ||
        pco_ref_has_mods_set(shared))
       return false;
    value.neg = false;
-   if (pco_ref_has_mods_set(value))
+   if (pco_ref_has_mods_set(value) ||
+       (pco_ref_is_reg(value) && !ref_src_map_valid(value, PCO_IO_S1, NULL)))
       return false;
    pco_builder b = pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
    pco_fmad(&b, instr->dest[0], pco_fone, instr->src[0], shared);
@@ -934,12 +1183,19 @@ static bool fold_ssa_output_saturation(pco_instr *clamp, bool normalized_output)
    pco_instr *producer = NULL;
    pco_instr *vec = NULL;
    pco_block *block = clamp->parent_block;
+   pco_func *func = block->parent_func;
+   bool single_block = list_is_singular(&func->body);
+   if (!normalized_output && !single_block)
+      return false;
    pco_foreach_instr_in_block (instr, block) {
       if ((instr->op == PCO_OP_FMAD || (normalized_output &&
           (instr->op == PCO_OP_FMUL || instr->op == PCO_OP_FADD))) &&
           mirror_plain(instr, 0) && pco_refs_are_equal(instr->dest[0], value, true))
          producer = instr;
-
+   }
+   if (!producer)
+      return false;
+   pco_foreach_instr_in_func (instr, func) {
       pco_foreach_instr_src (src, instr) {
          if (!pco_ref_is_ssa(*src))
             continue;
@@ -1002,7 +1258,7 @@ bool pco_pre_ra_legalize(pco_shader *shader)
    assert(!shader->is_legalized);
 
    const struct pco_op_info *info;
-   bool default_fp = allow_default_fragment_fp(shader);
+   bool default_fp = allow_default_fp(shader);
    bool order_sources = shader_allows_source_bank_order(shader);
    bool use_nir_commutation = shader->stage == MESA_SHADER_FRAGMENT &&
       shader->data.common.native_texture_fetch && !shader->is_internal && shader->nir &&
@@ -1017,11 +1273,17 @@ bool pco_pre_ra_legalize(pco_shader *shader)
             progress |= eliminate_masked_mirrored_fmas(block);
       }
       pco_foreach_instr_in_func_safe (instr, func) {
+         enum pipe_format out_fmt = shader->data.fs.output_formats[FRAG_RESULT_DATA0];
+         bool norm_out = out_fmt == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                         out_fmt == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                         out_fmt == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                         out_fmt == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                         out_fmt == PIPE_FORMAT_R8G8B8A8_SRGB ||
+                         out_fmt == PIPE_FORMAT_B8G8R8A8_SRGB;
          if (default_fp && (legalize_negated_shared_add(instr) ||
-             (func->type == PCO_FUNC_TYPE_ENTRYPOINT && !func->num_params &&
-              list_is_singular(&func->body) &&
-              fold_ssa_output_saturation(instr, shader->data.fs.output_formats[FRAG_RESULT_DATA0] ==
-                                               PIPE_FORMAT_R8G8B8A8_UNORM)))) {
+             (shader->stage == MESA_SHADER_FRAGMENT &&
+              func->type == PCO_FUNC_TYPE_ENTRYPOINT && !func->num_params &&
+              fold_ssa_output_saturation(instr, norm_out)))) {
             progress = true;
             continue;
          }

@@ -167,6 +167,11 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
                   constreg_cmp);
 }
 
+bool pco_has_const_reg(uint32_t imm)
+{
+   return constreg_lookup(imm) != NULL;
+}
+
 /* Reject any ordinary or indexed SHARED write before changing the shader.
  * The driver reserves an appended pool range, but an indexed store could still
  * address that range. Application-side effects and function order do not prove
@@ -193,19 +198,19 @@ static bool preload_fs_literal(pco_shader *shader, pco_instr *instr)
 {
    pco_common_data *common = &shader->data.common;
    if (!common->fs_literal_capacity || shader->is_internal ||
-       shader->stage != MESA_SHADER_FRAGMENT || shader->is_grouped ||
+       (shader->stage != MESA_SHADER_FRAGMENT &&
+        shader->stage != MESA_SHADER_VERTEX) ||
+       shader->is_grouped ||
        shader->is_legalized || instr->op != PCO_OP_MOVI32 ||
        instr->num_dests != 1 || instr->num_srcs != 1 ||
        !pco_instr_has_default_exec(instr) || pco_instr_get_rpt(instr) != 1 ||
        pco_instr_get_olchk(instr) || pco_instr_get_atom(instr) ||
        pco_instr_get_end(instr) || !pco_ref_is_ssa(instr->dest[0]) ||
        pco_ref_get_bits(instr->dest[0]) != 32 ||
-       pco_ref_get_dtype(instr->dest[0]) != PCO_DTYPE_FLOAT ||
        pco_ref_get_chans(instr->dest[0]) != 1 ||
        pco_ref_has_mods_set(instr->dest[0]) ||
        !pco_ref_is_imm(instr->src[0]) ||
        pco_ref_get_bits(instr->src[0]) != 32 ||
-       pco_ref_get_dtype(instr->src[0]) != PCO_DTYPE_FLOAT ||
        pco_ref_get_chans(instr->src[0]) != 1 ||
        pco_ref_has_mods_set(instr->src[0]))
       return false;
@@ -265,8 +270,11 @@ static bool fold_negated_constant(pco_instr *mov, bool *progress)
       pco_foreach_instr_src_ssa (src, instr) {
          if (src->val != dest.val)
             continue;
-         if (instr->op != PCO_OP_FMAD || src - instr->src >= 2 ||
-             pco_instr_get_lp(instr) ||
+         unsigned slot = src - instr->src;
+         bool can_neg =
+            (instr->op == PCO_OP_FMAD && slot < 3 && !pco_instr_get_lp(instr)) ||
+            ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL) && slot == 0);
+         if (!can_neg ||
              pco_instr_get_rpt(instr) != 1 || !pco_refs_are_equal(*src, dest, true)) {
             needs_literal = true;
             continue;
@@ -299,7 +307,7 @@ bool pco_const_imms(pco_shader *shader)
             constreg_lookup(pco_ref_get_imm(instr->src[0]));
 
          if (!const_reg_def) {
-            if (allow_fs_pool && fold_negated_constant(instr, &progress))
+            if (fold_negated_constant(instr, &progress))
                continue;
             if (allow_fs_pool)
                progress |= preload_fs_literal(shader, instr);

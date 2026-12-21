@@ -43,6 +43,7 @@ struct pfo_state {
 
    nir_def *discard_cond_reg;
    bool has_discards;
+   bool discard_in_cf;
 
    nir_intrinsic_instr *last_discard_store;
 
@@ -90,7 +91,8 @@ static inline enum glsl_base_type base_type_from_fmt(enum pipe_format format)
 }
 
 static enum pipe_format
-to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
+to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input,
+              bool f16_unorm8)
 {
    switch (format) {
    case PIPE_FORMAT_B5G6R5_UNORM:
@@ -109,8 +111,32 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
-   case PIPE_FORMAT_B8G8R8A8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      if (f16_unorm8) {
+         if (input)
+            *input = nir_fsat(b, *input);
+         return PIPE_FORMAT_R16G16B16A16_FLOAT;
+      }
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      if (f16_unorm8) {
+         if (input) {
+            nir_def *sat = nir_fsat(b, *input);
+            nir_def *one = nir_imm_float(b, 1.0f);
+            *input = nir_vec4(b,
+                              nir_channel(b, sat, 0),
+                              nir_channel(b, sat, 1),
+                              nir_channel(b, sat, 2),
+                              one);
+         }
+         return PIPE_FORMAT_R16G16B16A16_FLOAT;
+      }
+      break;
 
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
@@ -363,10 +389,21 @@ static nir_def *lower_pfo_store(nir_builder *b,
    if (format == PIPE_FORMAT_NONE)
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 
-   format = to_pbe_format(b, format, &input);
-
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
-   nir_def *output = pack_to_format(b, input, src_type, format);
+   nir_def *output;
+   if (state->fs->dual_phase_blend) {
+      if (util_format_is_unorm(format))
+         input = nir_fsat(b, input);
+      output = nir_pad_vector_imm_int(b, input, 0, 4);
+   } else {
+      if (state->fs->packed_u8_blend != PCO_PACKED_U8_BLEND_NONE &&
+          (location == FRAG_RESULT_DATA0 || location == FRAG_RESULT_COLOR))
+         format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      else
+         format = to_pbe_format(b, format, &input, state->fs->f16_unorm8_outputs);
+
+      output = pack_to_format(b, input, src_type, format);
+   }
 
    /* Emit and track the new store. */
    nir_intrinsic_instr *store =
@@ -422,7 +459,7 @@ static nir_def *lower_pfo_load(nir_builder *b,
    if (format == PIPE_FORMAT_NONE)
       return nir_undef(b, intr->def.num_components, intr->def.bit_size);
 
-   format = to_pbe_format(b, format, NULL);
+   format = to_pbe_format(b, format, NULL, state->fs->f16_unorm8_outputs);
 
    nir_def *packed_comps[4];
    for (unsigned c = 0; c < ARRAY_SIZE(packed_comps); ++c) {
@@ -521,6 +558,8 @@ static nir_def *lower_pfo(nir_builder *b, nir_instr *instr, void *cb_data)
 
          state->has_discards = true;
          state->has_sample_check = true;
+         if (intr->instr.block->cf_node.parent != &b->impl->cf_node)
+            state->discard_in_cf = true;
          nir_def *val = nir_load_reg(b, state->discard_cond_reg);
          val = nir_ior(b, val, cond);
          state->last_discard_store =
@@ -536,12 +575,16 @@ static nir_def *lower_pfo(nir_builder *b, nir_instr *instr, void *cb_data)
 
    case nir_intrinsic_demote:
       state->has_discards = true;
+      if (intr->instr.block->cf_node.parent != &b->impl->cf_node)
+         state->discard_in_cf = true;
       state->last_discard_store =
          nir_build_store_reg(b, nir_imm_true(b), state->discard_cond_reg);
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 
    case nir_intrinsic_demote_if: {
       state->has_discards = true;
+      if (intr->instr.block->cf_node.parent != &b->impl->cf_node)
+         state->discard_in_cf = true;
       nir_def *val = nir_load_reg(b, state->discard_cond_reg);
       val = nir_ior(b, val, intr->src[0].ssa);
       state->last_discard_store =
@@ -646,14 +689,38 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
       return false;
 
    /* Insert isp feedback instruction before the first store,
+    * or before a guarded early-discard CF block when stores live inside it,
     * or if there are no stores, at the end.
     */
-   if (state->stores.size > 0)
+   nir_function_impl *impl = nir_shader_get_entrypoint(b->shader);
+   bool stores_in_cf = false;
+   util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
+      if ((*store)->instr.block->cf_node.parent != &impl->cf_node) {
+         stores_in_cf = true;
+         break;
+      }
+   }
+   bool early_guarded_discard = stores_in_cf && !has_depth_feedback &&
+      state->has_discards && !state->discard_in_cf &&
+      state->last_discard_store &&
+      state->last_discard_store->instr.block->cf_node.parent == &impl->cf_node;
+   if (early_guarded_discard) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
+         if (!nir_block_dominates(state->last_discard_store->instr.block,
+                                  (*store)->instr.block)) {
+            early_guarded_discard = false;
+            break;
+         }
+      }
+   }
+   if (early_guarded_discard)
+      b->cursor = nir_after_instr(&state->last_discard_store->instr);
+   else if (state->stores.size > 0 && !stores_in_cf)
       b->cursor = nir_before_instr(
          &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
    else
-      b->cursor = nir_after_block(
-         nir_impl_last_block(nir_shader_get_entrypoint(b->shader)));
+      b->cursor = nir_after_block(nir_impl_last_block(impl));
 
    nir_def *undef = nir_undef(b, 1, 32);
 
@@ -680,14 +747,21 @@ static bool sink_outputs(nir_shader *shader, struct pfo_state *state)
 {
    bool progress = false;
 
-   nir_instr *after_instr = nir_block_last_instr(
-      nir_impl_last_block(nir_shader_get_entrypoint(shader)));
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_block *last_block = nir_impl_last_block(impl);
 
    util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
       nir_instr *instr = &(*store)->instr;
+      nir_block *target_blk =
+         instr->block->cf_node.parent == &impl->cf_node ? last_block
+                                                        : instr->block;
+      nir_instr *last = nir_block_last_instr(target_blk);
+      if (last && last->type == nir_instr_type_jump)
+         last = nir_instr_prev(last);
+      if (instr == last)
+         continue;
 
-      progress |= nir_instr_move(nir_after_instr(after_instr), instr);
-      after_instr = instr;
+      progress |= nir_instr_move(nir_after_block_before_jump(target_blk), instr);
    }
 
    return progress;

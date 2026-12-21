@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /**
  * \brief Encodes instruction group alignment.
@@ -67,6 +68,9 @@ static unsigned pco_encode_igrp(struct util_dynarray *buf, pco_igrp *igrp)
 {
    uint8_t *ptr;
    unsigned bytes_encoded = 0;
+
+   assert(igrp->hdr.alutype == PCO_ALUTYPE_CONTROL ||
+          !igrp->hdr.end || igrp->hdr.rpt <= 1);
 
    /* Header. */
    ptr = util_dynarray_grow(buf, uint8_t, igrp->enc.len.hdr);
@@ -177,4 +181,21 @@ const void *pco_shader_binary_data(pco_shader *shader)
    if (!shader)
       return NULL;
    return shader->binary.data;
+}
+
+bool pco_attach_phase1(pco_shader *phase0, pco_shader *phase1)
+{
+   if (!phase0 || !phase1 || !phase0->binary.size || !phase1->binary.size)
+      return false;
+
+   /* Align phase 1 entry to 8 bytes (USC execution address granularity). */
+   while (phase0->binary.size & 7U)
+      util_dynarray_append_typed(&phase0->binary, uint8_t, 0xff);
+
+   phase0->data.fs.phase1_offset = phase0->binary.size;
+   phase0->data.fs.phase1_temps = phase1->data.common.temps;
+   phase0->data.fs.uses.fbfetch |= phase1->data.fs.uses.fbfetch;
+   void *dst = util_dynarray_grow_bytes(&phase0->binary, 1, phase1->binary.size);
+   memcpy(dst, phase1->binary.data, phase1->binary.size);
+   return true;
 }

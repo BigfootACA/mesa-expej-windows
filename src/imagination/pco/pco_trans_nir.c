@@ -37,6 +37,7 @@ typedef struct _trans_ctx {
    mesa_shader_stage stage; /** Shader stage. */
    enum pco_cf_node_flag flag; /** Implementation-defined control-flow flag. */
    bool ftz32b;
+   bool rtz16b;
    bool olchk;
    bool vulkan_memory_model;
 
@@ -390,6 +391,10 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    UNUSED unsigned base = nir_intrinsic_base(intr);
 
    unsigned component = nir_intrinsic_component(intr);
+   if (fs_data->is_phase1_blend) {
+      assert(!interp && pco_ref_is_scalar(dest) && component < fs_data->phase1_commontmp);
+      return pco_mov(&tctx->b, dest, pco_ref_hwreg(component, PCO_REG_CLASS_TEMP));
+   }
    unsigned chans = pco_ref_get_chans(dest);
 
    const nir_src offset = interp ? intr->src[1] : intr->src[0];
@@ -1262,9 +1267,12 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = tctx->vulkan_memory_model
-                                        ? PCO_MCU_CACHE_MODE_LD_BYPASS
-                                        : PCO_MCU_CACHE_MODE_LD_NORMAL);
+                 .mcu_cache_mode_ld =
+                    (tctx->vulkan_memory_model ||
+                     (nir_intrinsic_has_access(intr) &&
+                      (nir_intrinsic_access(intr) & ACCESS_NON_TEMPORAL)))
+                       ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                       : PCO_MCU_CACHE_MODE_LD_NORMAL);
 }
 
 static pco_instr *trans_load_global(trans_ctx *tctx,
@@ -1281,10 +1289,12 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = (tctx->vulkan_memory_model ||
-                                       (nir_intrinsic_access(intr) & ACCESS_COHERENT))
-                                        ? PCO_MCU_CACHE_MODE_LD_BYPASS
-                                        : PCO_MCU_CACHE_MODE_LD_NORMAL);
+                 .mcu_cache_mode_ld =
+                    (tctx->vulkan_memory_model ||
+                     (nir_intrinsic_access(intr) &
+                      (ACCESS_COHERENT | ACCESS_NON_TEMPORAL)))
+                       ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                       : PCO_MCU_CACHE_MODE_LD_NORMAL);
 }
 
 static pco_instr *
@@ -1795,20 +1805,46 @@ static pco_instr *lower_load_tex_smp_meta(trans_ctx *tctx,
    return load_descriptor_words(tctx, dest, base, chans, offset);
 }
 
-static pco_ref
-trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
-                        pco_ref direct, bool sampler)
+static bool
+trans_smp_state_load(nir_src src, bool sampler,
+                     nir_intrinsic_instr **load_out, nir_scalar *elem_out)
 {
    nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(src.ssa);
    if (!load ||
        load->intrinsic != (sampler ? nir_intrinsic_load_smp_state_pco :
                                      nir_intrinsic_load_tex_state_pco))
-      return direct;
+      return false;
 
    nir_scalar elem = nir_scalar_resolved(load->src[0].ssa, 0);
    if (nir_scalar_is_const(elem))
-      return direct;
+      return false;
 
+   *load_out = load;
+   *elem_out = elem;
+   return true;
+}
+
+static unsigned
+smp_indexed_state_base(const pco_common_data *common,
+                       nir_intrinsic_instr *load, bool sampler)
+{
+   bool combined = false;
+   unsigned base = fetch_resource_base_reg(common,
+                                           nir_intrinsic_desc_set(load),
+                                           nir_intrinsic_binding(load),
+                                           0, NULL, &combined);
+   if (sampler && combined)
+      base += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
+   if (sampler && nir_intrinsic_flags(load))
+      base += ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT;
+   return base + nir_intrinsic_component(load);
+}
+
+static pco_ref
+trans_smp_indexed_state(trans_ctx *tctx, nir_intrinsic_instr *load,
+                        nir_scalar elem, pco_ref direct, bool sampler,
+                        unsigned idx, unsigned *base_out)
+{
    unsigned stride;
    bool combined;
    pco_ref offset;
@@ -1822,6 +1858,9 @@ trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
       base += ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT;
    base += nir_intrinsic_component(load);
 
+   if (base_out)
+      *base_out = base;
+
    if (base > UINT8_MAX) {
       pco_ref bias = pco_ref_new_ssa32(tctx->func);
       pco_movi32(&tctx->b, bias, pco_ref_imm32(base));
@@ -1831,9 +1870,9 @@ trans_smp_indexed_state(trans_ctx *tctx, nir_src src,
       base = 0;
    }
 
-   pco_ref index = pco_ref_hwreg_idx(0, 0, PCO_REG_CLASS_INDEX);
+   pco_ref index = pco_ref_hwreg_idx(idx, idx, PCO_REG_CLASS_INDEX);
    pco_mbyp(&tctx->b, index, offset);
-   return pco_ref_hwreg_idx_vec(0, base, PCO_REG_CLASS_SHARED,
+   return pco_ref_hwreg_idx_vec(idx, base, PCO_REG_CLASS_SHARED,
                                 pco_ref_get_chans(direct));
 }
 
@@ -1880,12 +1919,34 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       UNREACHABLE("");
    }
 
-   /* Use IDX0 for one dynamic state operand. The other descriptor can use
-    * the ordinary register load, leaving IDX1 for large static operands.
+   /* Keep dynamic image and sampler descriptors in the shared bank. Reuse
+    * IDX0 when both address the same descriptor element within the 8-bit
+    * offset; otherwise use IDX1 for the sampler. When only one operand is
+    * dynamic, IDX1 stays free for try_legalize_large_hwreg_offsets.
     */
-   tex_state = trans_smp_indexed_state(tctx, intr->src[1], tex_state, false);
-   if (!pco_ref_is_idx_reg(tex_state))
-      smp_state = trans_smp_indexed_state(tctx, intr->src[2], smp_state, true);
+   nir_intrinsic_instr *tex_load = NULL, *smp_load = NULL;
+   nir_scalar tex_elem = { 0 }, smp_elem = { 0 };
+   bool tex_dyn = trans_smp_state_load(intr->src[1], false, &tex_load, &tex_elem);
+   bool smp_dyn = trans_smp_state_load(intr->src[2], true, &smp_load, &smp_elem);
+   unsigned tex_base = 0;
+
+   if (tex_dyn)
+      tex_state = trans_smp_indexed_state(tctx, tex_load, tex_elem, tex_state,
+                                          false, 0, &tex_base);
+   if (smp_dyn) {
+      unsigned smp_base =
+         smp_indexed_state_base(&tctx->shader->data.common, smp_load, true);
+      if (tex_dyn && tex_base <= UINT8_MAX && smp_base <= UINT8_MAX &&
+          nir_intrinsic_desc_set(tex_load) == nir_intrinsic_desc_set(smp_load) &&
+          nir_intrinsic_binding(tex_load) == nir_intrinsic_binding(smp_load) &&
+          nir_scalar_equal(tex_elem, smp_elem)) {
+         smp_state = pco_ref_hwreg_idx_vec(0, smp_base, PCO_REG_CLASS_SHARED,
+                                           pco_ref_get_chans(smp_state));
+      } else {
+         smp_state = trans_smp_indexed_state(tctx, smp_load, smp_elem, smp_state,
+                                             true, tex_dyn ? 1 : 0, NULL);
+      }
+   }
 
    pco_ref shared_lod = pco_ref_null();
 
@@ -3264,6 +3325,12 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 
    switch (op) {
    /* b2* ops are just sels. */
+   case nir_op_b2f16: {
+      pco_ref half_one = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, half_one, pco_ref_imm32(0x3c00u));
+      return pco_bcsel(&tctx->b, pco_ref_bits(dest, 32), src, half_one, pco_zero);
+   }
+
    case nir_op_b2f32:
    case nir_op_b2i8:
    case nir_op_b2i16:
@@ -3277,9 +3344,12 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
+      if (pco_ref_get_bits(src) == 16)
+         return pco_mov(&tctx->b, pco_ref_bits(dest, 32), pco_ref_bits(src, 32));
       assert(pco_ref_get_bits(src) == 32);
 
-      roundzero = (op != nir_op_f2f16_rtne);
+      roundzero = (op == nir_op_f2f16_rtz) ||
+                  (op == nir_op_f2f16 && tctx->rtz16b);
       pck_fmt = PCO_PCK_FMT_F16F16;
       unpck = false;
 
@@ -3288,6 +3358,8 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       break;
 
    case nir_op_f2f32:
+      if (pco_ref_get_bits(src) == 32)
+         return pco_mov(&tctx->b, dest, src);
       assert(pco_ref_get_bits(src) == 16);
 
       roundzero = false;
@@ -3316,6 +3388,11 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
+      if (pco_ref_get_bits(src) != 32) {
+         pco_ref full = pco_ref_new_ssa32(tctx->func);
+         trans_conv(tctx, nir_op_f2f32, full, src);
+         src = full;
+      }
       roundzero = (op != nir_op_f2i32_rtne);
       pck_fmt = (op == nir_op_f2u32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
       unpck = false;
@@ -3330,6 +3407,13 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_u2u16:
    case nir_op_u2u32:
       return trans_int_conv(tctx, dest, src, false);
+
+   case nir_op_i2f16:
+   case nir_op_u2f16: {
+      pco_ref full = pco_ref_new_ssa32(tctx->func);
+      trans_conv(tctx, op == nir_op_i2f16 ? nir_op_i2f32 : nir_op_u2f32, full, src);
+      return trans_conv(tctx, nir_op_f2f16, dest, full);
+   }
 
    case nir_op_i2f32:
    case nir_op_u2f32:
@@ -3401,7 +3485,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_fadd:
       instr = pco_fadd(&tctx->b, dest, src[0], src[1]);
-      instr->can_commute_inputs = !alu->fp_math_ctrl;
+      instr->can_commute_inputs = !(alu->fp_math_ctrl & ~nir_fp_preserve_inf);
       break;
 
    case nir_op_fsub:
@@ -3410,12 +3494,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_fmul:
       instr = pco_fmul(&tctx->b, dest, src[0], src[1]);
-      instr->can_commute_inputs = !alu->fp_math_ctrl;
+      instr->can_commute_inputs = !(alu->fp_math_ctrl & ~nir_fp_preserve_inf);
       break;
 
    case nir_op_ffma:
       instr = pco_fmad(&tctx->b, dest, src[0], src[1], src[2]);
-      instr->can_commute_inputs = !alu->fp_math_ctrl;
+      instr->can_commute_inputs = !(alu->fp_math_ctrl & ~nir_fp_preserve_inf);
       break;
 
    case nir_op_frcp:
@@ -3615,6 +3699,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_bcsel:
+      if (pco_ref_get_bits(dest) > 1 && pco_ref_get_bits(dest) < 32) {
+         dest = pco_ref_bits(dest, 32);
+         src[1] = pco_ref_bits(src[1], 32);
+         src[2] = pco_ref_bits(src[2], 32);
+      }
       instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
       break;
 
@@ -3678,6 +3767,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_shuffle(&tctx->b, dest, src[0], src[1]);
       break;
 
+   case nir_op_b2f16:
    case nir_op_b2f32:
    case nir_op_b2i8:
    case nir_op_b2i16:
@@ -3693,10 +3783,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
+   case nir_op_i2f16:
    case nir_op_i2f32:
    case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_u2f16:
    case nir_op_u2f32:
    case nir_op_u2u8:
    case nir_op_u2u16:
@@ -3882,7 +3974,7 @@ static pco_instr *trans_const(trans_ctx *tctx, nir_load_const_instr *nconst)
       pco_ref imm =
          pco_ref_imm(val, pco_bits(num_bits), pco_ref_get_dtype(dest));
 
-      pco_movi32(&tctx->b, comps[c], imm);
+      pco_movi32(&tctx->b, pco_ref_bits(comps[c], 32), pco_ref_bits(imm, 32));
    }
 
    pco_instr *instr = pco_vec(&tctx->b, dest, chans, comps);
@@ -3904,19 +3996,22 @@ static pco_instr *trans_undef(trans_ctx *tctx, nir_undef_instr *undef)
       return pco_mov(&tctx->b, dest, pco_ref_bits(pco_zero, 1));
    }
 
-   assert(num_bits == 32);
+   assert(num_bits <= 32);
 
    if (pco_ref_is_scalar(dest)) {
       assert(chans == 1);
 
       pco_ref imm = pco_ref_imm(0, pco_bits(num_bits), pco_ref_get_dtype(dest));
 
+      dest = pco_ref_bits(dest, 32);
+      imm = pco_ref_bits(imm, 32);
+
       return pco_movi32(&tctx->b, dest, imm);
    }
 
    pco_ref comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < chans; ++c)
-      comps[c] = pco_zero;
+      comps[c] = pco_ref_bits(pco_zero, num_bits);
 
    pco_instr *instr = pco_vec(&tctx->b, dest, chans, comps);
 
@@ -4198,6 +4293,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .vulkan_memory_model = nir->info.assume_no_data_races,
       .ftz32b =
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
+      .rtz16b =
+         !PVR_HAS_FEATURE(ctx->dev_info, usc_alu_roundingmode_rne) ||
+         nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16),
    };
 
    if (shader->stage == MESA_SHADER_FRAGMENT)

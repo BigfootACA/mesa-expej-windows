@@ -10,6 +10,7 @@
  * \brief PCO NIR compute-specific passes.
  */
 
+#include "hwdef/rogue_hw_defs.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "pco.h"
@@ -65,6 +66,14 @@ bool pco_nir_compute_instance_check(nir_shader *shader)
 
    if (shader->info.internal)
       return false;
+
+   if (!shader->info.workgroup_size_variable) {
+      unsigned wg_size = shader->info.workgroup_size[0] *
+                         shader->info.workgroup_size[1] *
+                         shader->info.workgroup_size[2];
+      if (wg_size > 0 && (wg_size % ROGUE_MAX_INSTANCES_PER_TASK) == 0)
+         return false;
+   }
 
    nir_function_impl *entrypoint = nir_shader_get_entrypoint(shader);
 
