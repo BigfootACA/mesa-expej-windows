@@ -179,7 +179,8 @@ stw_framebuffer_get_size(struct stw_framebuffer *fb)
    client_pos.x = 0;
    client_pos.y = 0;
 #ifndef _GAMING_XBOX
-   if (ClientToScreen(fb->hWnd, &client_pos) &&
+   if (!fb->winsys_framebuffer &&
+       ClientToScreen(fb->hWnd, &client_pos) &&
        GetWindowRect(fb->hWnd, &window_rect)) {
       fb->client_rect.left = client_pos.x - window_rect.left;
       fb->client_rect.top  = client_pos.y - window_rect.top;

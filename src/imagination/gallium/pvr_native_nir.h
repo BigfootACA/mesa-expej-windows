@@ -162,5 +162,9 @@ pco_shader *pvr_native_compile_shared_init(pco_ctx *ctx, const struct _pco_cs_da
 pco_shader *pvr_native_compile_compute(pco_ctx *ctx, const nir_shader *shader,
                                       struct pvr_native_compute_resources *resources,
                                       unsigned local_mem_dwords);
+pco_shader *pvr_native_compile_barrier_init(pco_ctx *ctx, const struct _pco_cs_data *shared,
+                                            unsigned first_dword);
+pco_shader *pvr_native_compile_mip_morton(pco_ctx *ctx);
+pco_shader *pvr_native_compile_mip_tail(pco_ctx *ctx);
 
 #endif

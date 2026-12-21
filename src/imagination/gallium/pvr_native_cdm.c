@@ -466,3 +466,231 @@ pvr_native_cdm_encode(const struct pvr_native_cdm *cdm, const struct pvr_device_
    });
    return true;
 }
+
+static bool
+cdm_shader_task_at(void *pds_map, uint32_t pds_offset, const struct pvr_device_info *info,
+                   struct pvr_pds_compute_shader_program *program, unsigned slot,
+                   struct pvr_native_cdm_kernel *kernel)
+{
+   pvr_pds_compute_shader(program, NULL, PDS_GENERATE_SIZES, info);
+   unsigned data_bytes = ALIGN_POT(program->data_size * sizeof(uint32_t), 16);
+   if (data_bytes + program->code_size * sizeof(uint32_t) > pds_slot_bytes)
+      return false;
+   unsigned start = slot * pds_slot_bytes;
+   uint32_t *map = (uint32_t *)((uint8_t *)pds_map + start);
+   memset(map, 0, pds_slot_bytes);
+   pvr_pds_compute_shader(program, map + data_bytes / sizeof(uint32_t), PDS_GENERATE_CODE_SEGMENT, info);
+   pvr_pds_compute_shader(program, map, PDS_GENERATE_DATA_SEGMENT, info);
+   kernel->pds_temps = program->temps_used;
+   kernel->data_dwords = data_bytes / sizeof(uint32_t);
+   kernel->data_offset = pds_offset + start;
+   kernel->code_offset = kernel->data_offset + data_bytes;
+   return true;
+}
+
+static bool
+cdm_mip_build_kernel(void *pds_map, uint32_t pds_offset, const struct pvr_device_info *info,
+                     const pco_data *data, uint32_t shader_usc,
+                     uint32_t init_usc, unsigned init_temps, unsigned pds_slot,
+                     struct pvr_native_cdm_kernel *out)
+{
+   unsigned shareds = data->common.shareds;
+   unsigned local_size = data->cs.workgroup_size[0] * data->cs.workgroup_size[1] * data->cs.workgroup_size[2];
+   local_size = ALIGN_POT(local_size, ROGUE_MAX_INSTANCES_PER_TASK);
+   struct pvr_pds_compute_shader_program program;
+   pvr_pds_compute_shader_program_init(&program);
+   const pco_range *sysvals = data->common.sys_vals;
+   if (sysvals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count)
+      program.local_input_regs[0] = sysvals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
+   for (unsigned i = 0; i < 3; i++) {
+      if (i < sysvals[SYSTEM_VALUE_WORKGROUP_ID].count)
+         program.work_group_input_regs[i] = sysvals[SYSTEM_VALUE_WORKGROUP_ID].start + i;
+   }
+   program.flattened_work_groups = true;
+   program.kick_usc = true;
+   pvr_pds_setup_doutu(&program.usc_task_control, shader_usc, data->common.temps,
+                       PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE, false);
+   if (init_usc) {
+      program.has_coefficient_update_task = true;
+      pvr_pds_setup_doutu(&program.usc_task_control_coeff_update, init_usc, init_temps,
+                          PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE, false);
+   }
+   *out = (struct pvr_native_cdm_kernel){
+      .groups = {1, 1, 1}, .local_size = local_size,
+      .max_instances = ROGUE_MAX_INSTANCES_PER_TASK, .unified_dwords = data->common.vtxins,
+      .shared_dwords = data->common.coeffs + shareds, .usc_dependency = shareds != 0,
+   };
+   return cdm_shader_task_at(pds_map, pds_offset, info, &program, pds_slot, out);
+}
+
+bool
+pvr_native_cdm_mip_init(const struct pvr_native_cdm *cdm,
+                        const struct pvr_device_info *info,
+                        const pco_data *morton_data, uint32_t morton_usc,
+                        uint32_t morton_init_usc, unsigned morton_init_temps,
+                        const pco_data *tail_data, uint32_t tail_usc,
+                        uint32_t tail_init_usc, unsigned tail_init_temps,
+                        void *pds_map, uint32_t pds_offset,
+                        uint64_t cmds_base_addr, unsigned cmds_slot_stride,
+                        unsigned morton_desc_off, unsigned odd_desc_off,
+                        unsigned tail_desc_off,
+                        uint64_t flush_scratch_addr, uint64_t flush_shared_addr,
+                        uint32_t *flush_shared_cpu,
+                        struct pvr_native_cdm_mip_state *out)
+{
+   STATIC_ASSERT(4 * pds_slot_bytes + PVR_NATIVE_CDM_MIP_SLOTS * (2 + PVR_NATIVE_CDM_MIP_MAX_ODD) * 64 <= page_bytes);
+   memset(out, 0, sizeof(*out));
+   memset(pds_map, 0, page_bytes);
+
+   if (!cdm_mip_build_kernel(pds_map, pds_offset, info, morton_data, morton_usc,
+                             morton_init_usc, morton_init_temps, 0, &out->morton_kernel) ||
+       !cdm_mip_build_kernel(pds_map, pds_offset, info, tail_data, tail_usc,
+                             tail_init_usc, tail_init_temps, 1, &out->tail_kernel))
+      return false;
+
+   /* Static fence PDS task in slot 2. */
+   struct pvr_pds_compute_shader_program program;
+   pvr_pds_compute_shader_program_init(&program);
+   program.fence = true;
+   program.clear_pds_barrier = true;
+   out->fence = (struct pvr_native_cdm_kernel){
+      .groups = {1, 1, 1}, .local_size = 1, .max_instances = 1,
+      .fence = true, .common_shared = true,
+   };
+   if (!cdm_shader_task_at(pds_map, pds_offset, info, &program, 2, &out->fence))
+      return false;
+
+   /* Static cache-flush PDS task in slot 3. */
+   uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS];
+   const struct pvr_native_texture_info tex = {
+      .address = flush_scratch_addr,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .width = PVR_IDFWDF_TEX_WIDTH, .height = PVR_IDFWDF_TEX_HEIGHT,
+      .pitch = PVR_IDFWDF_TEX_STRIDE * 16, .levels = 1,
+      .swizzle = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},
+      .wrap_s = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE, .wrap_t = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE,
+   };
+   if (!pvr_native_encode_texture(state, &tex))
+      return false;
+   memcpy(flush_shared_cpu, state, _PVR_IDFWDF_DATA_COUNT * sizeof(uint32_t));
+   flush_shared_cpu[PVR_IDFWDF_DATA_ADDR_LO] = flush_scratch_addr;
+   flush_shared_cpu[PVR_IDFWDF_DATA_ADDR_HI] = flush_scratch_addr >> 32;
+
+   struct pvr_pds_vertex_shader_sa_program flush_prog = {
+      .kick_usc = true, .clear_pds_barrier = PVR_NEED_SW_COMPUTE_PDS_BARRIER(info),
+   };
+   flush_prog.num_dma_kicks = pvr_pds_encode_dma_burst(flush_prog.dma_control, flush_prog.dma_address,
+                                                       0, _PVR_IDFWDF_DATA_COUNT, flush_shared_addr, false, info);
+   pvr_pds_setup_doutu(&flush_prog.usc_task_control, cdm->flush_usc, cdm->flush_temps,
+                       PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE, false);
+   pvr_pds_vertex_shader_sa(&flush_prog, NULL, PDS_GENERATE_SIZES, info);
+   unsigned flush_data_bytes = ALIGN_POT(flush_prog.data_size * sizeof(uint32_t), 16);
+   if (flush_data_bytes + flush_prog.code_size * sizeof(uint32_t) > pds_slot_bytes)
+      return false;
+   unsigned flush_start = 3 * pds_slot_bytes;
+   uint32_t *flush_map = (uint32_t *)((uint8_t *)pds_map + flush_start);
+   pvr_pds_vertex_shader_sa(&flush_prog, flush_map, PDS_GENERATE_DATA_SEGMENT, info);
+   pvr_pds_vertex_shader_sa(&flush_prog, flush_map + flush_data_bytes / sizeof(uint32_t), PDS_GENERATE_CODE_SEGMENT, info);
+   out->flush = (struct pvr_native_cdm_kernel){
+      .data_offset = pds_offset + flush_start, .code_offset = pds_offset + flush_start + flush_data_bytes,
+      .data_dwords = flush_data_bytes / sizeof(uint32_t), .shared_dwords = _PVR_IDFWDF_DATA_COUNT,
+      .groups = {1, 1, 1}, .local_size = 1, .max_instances = 1,
+      .common_shared = true, .all_uscs = true, .usc_dependency = true,
+   };
+
+   /* Per-slot shared register upload PDS tasks ((2 + MAX_ODD) * 64 bytes per slot). */
+   const unsigned slot_pds_stride = (2 + PVR_NATIVE_CDM_MIP_MAX_ODD) * 64;
+   for (unsigned s = 0; s < PVR_NATIVE_CDM_MIP_SLOTS; s++) {
+      uint64_t slot_va = cmds_base_addr + (uint64_t)s * cmds_slot_stride;
+      unsigned base = 4 * pds_slot_bytes + s * slot_pds_stride;
+      struct pvr_native_shared_upload upload;
+
+      out->morton_shared[s] = (struct pvr_native_cdm_kernel){
+         .data_offset = pds_offset + base, .code_offset = pds_offset + base + 32,
+         .data_dwords = 4, .shared_dwords = morton_data->common.shareds,
+         .groups = {1, 1, 1}, .local_size = 1, .max_instances = 1,
+         .common_shared = true, .all_uscs = true,
+      };
+      if (!pvr_native_encode_shared_upload(&upload, out->morton_shared[s].code_offset,
+                                            out->morton_shared[s].data_offset,
+                                            slot_va + morton_desc_off, morton_data->common.shareds, 0, 0))
+         return false;
+      memcpy((uint8_t *)pds_map + base, upload.data, sizeof(upload.data));
+      memcpy((uint8_t *)pds_map + base + 32, upload.code, sizeof(upload.code));
+
+      for (unsigned j = 0; j < PVR_NATIVE_CDM_MIP_MAX_ODD; j++) {
+         base += 64;
+         out->odd_shared[s][j] = (struct pvr_native_cdm_kernel){
+            .data_offset = pds_offset + base, .code_offset = pds_offset + base + 32,
+            .data_dwords = 4, .shared_dwords = tail_data->common.shareds,
+            .groups = {1, 1, 1}, .local_size = 1, .max_instances = 1,
+            .common_shared = true, .all_uscs = true,
+         };
+         if (!pvr_native_encode_shared_upload(&upload, out->odd_shared[s][j].code_offset,
+                                               out->odd_shared[s][j].data_offset,
+                                               slot_va + odd_desc_off + j * 8u * sizeof(uint32_t),
+                                               tail_data->common.shareds, 0, 0))
+            return false;
+         memcpy((uint8_t *)pds_map + base, upload.data, sizeof(upload.data));
+         memcpy((uint8_t *)pds_map + base + 32, upload.code, sizeof(upload.code));
+      }
+
+      base += 64;
+      out->tail_shared[s] = (struct pvr_native_cdm_kernel){
+         .data_offset = pds_offset + base, .code_offset = pds_offset + base + 32,
+         .data_dwords = 4, .shared_dwords = tail_data->common.shareds,
+         .groups = {1, 1, 1}, .local_size = 1, .max_instances = 1,
+         .common_shared = true, .all_uscs = true,
+      };
+      if (!pvr_native_encode_shared_upload(&upload, out->tail_shared[s].code_offset,
+                                            out->tail_shared[s].data_offset,
+                                            slot_va + tail_desc_off, tail_data->common.shareds, 0, 0))
+         return false;
+      memcpy((uint8_t *)pds_map + base, upload.data, sizeof(upload.data));
+      memcpy((uint8_t *)pds_map + base + 32, upload.code, sizeof(upload.code));
+   }
+
+   out->max_shared_dwords = MAX3(morton_data->common.shareds, tail_data->common.shareds, (unsigned)_PVR_IDFWDF_DATA_COUNT);
+   return true;
+}
+
+void
+pvr_native_cdm_mip_encode(const struct pvr_native_cdm_mip_state *state,
+                          unsigned slot, const unsigned morton_grid[2],
+                          bool run_morton, unsigned odd_cnt,
+                          const unsigned odd_groups[PVR_NATIVE_CDM_MIP_MAX_ODD],
+                          bool run_tail, uint32_t *commands)
+{
+   if (run_morton) {
+      struct pvr_native_cdm_kernel k = state->morton_kernel;
+      k.groups[0] = morton_grid[0];
+      k.groups[1] = morton_grid[1];
+      k.groups[2] = 1;
+      commands = cdm_emit_kernel(commands, &state->morton_shared[slot]);
+      commands = cdm_emit_kernel(commands, &k);
+      commands = cdm_emit_kernel(commands, &state->fence);
+      commands = cdm_emit_kernel(commands, &state->flush);
+      commands = cdm_emit_kernel(commands, &state->fence);
+   }
+   for (unsigned j = 0; j < odd_cnt; j++) {
+      struct pvr_native_cdm_kernel k = state->tail_kernel;
+      k.groups[0] = odd_groups[j];
+      k.groups[1] = 1;
+      k.groups[2] = 1;
+      commands = cdm_emit_kernel(commands, &state->odd_shared[slot][j]);
+      commands = cdm_emit_kernel(commands, &k);
+      commands = cdm_emit_kernel(commands, &state->fence);
+      commands = cdm_emit_kernel(commands, &state->flush);
+      commands = cdm_emit_kernel(commands, &state->fence);
+   }
+   if (run_tail) {
+      commands = cdm_emit_kernel(commands, &state->tail_shared[slot]);
+      commands = cdm_emit_kernel(commands, &state->tail_kernel);
+      commands = cdm_emit_kernel(commands, &state->fence);
+      commands = cdm_emit_kernel(commands, &state->flush);
+      commands = cdm_emit_kernel(commands, &state->fence);
+   }
+   ROGUE_CDMCTRL_STREAM_TERMINATE_pack(commands, &(struct ROGUE_CDMCTRL_STREAM_TERMINATE){
+      .block_type = ROGUE_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE,
+   });
+}

@@ -73,6 +73,8 @@ int pvr_native_os_open(void);
  * reported STATUS_DEVICE_REMOVED, or the descriptor belongs to an adapter
  * generation that has since been replaced. */
 bool pvr_native_os_device_removed(int fd);
+bool pvr_native_os_probe_removed(int fd);
+void pvr_native_os_dll_detach(void);
 
 int pvr_native_os_ioctl(int fd, unsigned long request, void *arg);
 void *pvr_native_os_mmap(void *addr, size_t length, int prot, int flags, int fd,
@@ -93,12 +95,21 @@ void pvr_native_os_sync_map(void *addr);
  * not the display engine: SUNXI_GPU_BO_FLAG_IOMMU_OK. */
 #define PVR_NATIVE_BO_ENGINE (1ull << 61)
 #define PVR_NATIVE_BO_VE_INPUT (1ull << 60) /* physical, below 4 GiB */
+#define PVR_NATIVE_BO_TFBC_16X4 (1ull << 59) /* metadata: SUNXI_GPU_BO_FLAG_TFBC_16X4 */
+#define PVR_NATIVE_IMPORT_FLAG_TFBC_16X4 (1u << 8) /* matches SUNXI_GPU_BO_FLAG_TFBC_16X4 */
 /* The primary named key (the d3d10umd frontend picks it) is shown from this
  * buffer from its next flip on; handle 0 takes that away. Returns 0, or 1 if
  * handle is 0 and pages that were bound to key are still on screen (the
  * buffer cannot be freed yet: ask again), or -errno. */
+#define PVR_NATIVE_SCANOUT_FLAG_TFBC_16X4 (1u << 0)
+#define PVR_NATIVE_SCANOUT_FLAG_RGBA      (1u << 1)
 int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
                                uint32_t pitch);
+int pvr_native_os_scanout_bind_ex(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
+                                  uint32_t pitch, uint32_t flags);
+bool pvr_native_os_tfbd_supported(void);
+bool pvr_native_os_share_fence_supported(void);
+void pvr_native_os_add_wait_seq(uint64_t seq);
 /* Zero-copy surfaces (sunxi_gpu_uapi.h "Shared surfaces"). Export: offer this
  * process's buffer under a surface's share token. Import: a new buffer handle
  * (GEM-closed like any other) on the pages offered under token; GPU-only, it
@@ -106,7 +117,7 @@ int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, ui
 int pvr_native_os_share_export(uint32_t handle, uint64_t token);
 /* True when C:\ProgramData\sunxi\<name> exists (a switch for all processes). */
 bool pvr_native_os_switch(const char *name);
-int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size);
+int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size, uint32_t *out_flags);
 int pvr_native_os_shared_token(uint32_t global_share, uint64_t *token, uint32_t *pitch);
 void pvr_native_os_addr_report(const char *tag, const void *addr);
 struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, size_t offset,
@@ -139,6 +150,8 @@ uint64_t pvr_native_os_sync_seq(uint32_t handle);
  * physical runs stay for the display engine's primaries. */
 #define PVR_NATIVE_RESOURCE_FLAG_ENGINE (1 << 14)
 #define PVR_NATIVE_RESOURCE_FLAG_VE_INPUT (1 << 15)
+/* Primary on disp0 (UI0) eligible for DE352 TFBD compressed 16x4 scanout. */
+#define PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD (1 << 16)
 struct pipe_context;
 struct pipe_resource;
 struct pipe_screen;
@@ -176,7 +189,10 @@ void pvr_native_os_stats(uint64_t stats[4]);
  * Seq: the newest job sequence submitted for WDDM node 0 (3D), 1 (compute)
  * or 2 (copy), 0 = none. The d3d10umd frontend repeats these declarations. */
 bool pvr_native_os_track_supported(void);
+bool pvr_native_os_video_nodes_supported(void);
 uint64_t pvr_native_os_track_seq(unsigned node);
+bool pvr_native_os_mpo_supported(void);
+int pvr_native_os_process_gpu_priority(void);
 int pvr_native_os_close(int fd);
 int pvr_native_os_fcntl(int fd, int cmd, int arg);
 int pvr_native_os_poll(struct pvr_native_os_pollfd *fds, unsigned count,

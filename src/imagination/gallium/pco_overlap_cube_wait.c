@@ -8,7 +8,9 @@
 #include "pco_builder.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(offsetof(pco_shader, funcs) == 40, "PCO shader ABI");
 static_assert(offsetof(pco_func, body) == 80, "PCO function ABI");
 static_assert(offsetof(pco_block, instrs) == 48, "PCO block ABI");
@@ -16,6 +18,7 @@ static_assert(offsetof(pco_instr, op) == 32 &&
               offsetof(pco_instr, dest) == 40 &&
               offsetof(pco_instr, src) == 56 &&
               offsetof(pco_instr, mod) == 80, "PCO instruction ABI");
+#endif
 
 bool __real_pco_group_instrs(pco_shader *shader);
 bool __wrap_pco_group_instrs(pco_shader *shader);

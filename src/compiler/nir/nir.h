@@ -479,7 +479,11 @@ typedef struct nir_variable {
     */
    char *name;
 
+#if defined(__MINGW32__) && !defined(_WIN64)
+   struct __attribute__((gcc_struct)) nir_variable_data {
+#else
    struct nir_variable_data {
+#endif
       /**
        * Storage class of the variable.
        *
@@ -839,7 +843,11 @@ typedef struct nir_variable {
       };
 
       /** Name of the node this payload will be enqueued to. */
+#if defined(__MINGW32__) && !defined(_WIN64)
+      union { const char *node_name; uint64_t _abi_node_name_pad; };
+#else
       const char *node_name;
+#endif
    } data;
 
    /**

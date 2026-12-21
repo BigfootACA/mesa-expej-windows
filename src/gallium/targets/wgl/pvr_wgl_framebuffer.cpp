@@ -58,7 +58,7 @@ bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *
 
 namespace {
 
-constexpr unsigned kImages = 2;              /* stw's front and back */
+constexpr unsigned kImages = 4;              /* ring of private render targets */
 constexpr UINT kVendorAllwinner = 0x58444152u; /* 'RADX' */
 
 struct Framebuffer {
@@ -377,12 +377,17 @@ bool
 fb_present(struct stw_winsys_framebuffer *pfb, int interval)
 {
    Framebuffer *fb = fb_cast(pfb);
-   LARGE_INTEGER q0;
-   QueryPerformanceCounter(&q0);
+   static int s_stats = -1;
+   if (s_stats < 0)
+      s_stats = GetFileAttributesA("C:\\ProgramData\\sunxi\\nativestats") != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+   LARGE_INTEGER q0 = {};
    static LONG64 s_last, s_between, s_inside;
    static unsigned s_frames;
-   if (s_last)
-      s_between += q0.QuadPart - s_last;
+   if (s_stats) {
+      QueryPerformanceCounter(&q0);
+      if (s_last)
+         s_between += q0.QuadPart - s_last;
+   }
    if (fb->lost || !fb->img[fb->cur] || !fb->shared)
       return false;
    struct stw_context *sctx = stw_current_context();
@@ -420,21 +425,19 @@ fb_present(struct stw_winsys_framebuffer *pfb, int interval)
       fb->dropped++;
    }
    fb->cur = (fb->cur + 1) % kImages;
-   {
+   if (s_stats) {
       LARGE_INTEGER q1;
       QueryPerformanceCounter(&q1);
       s_inside += q1.QuadPart - q0.QuadPart;
       s_last = q1.QuadPart;
       if (++s_frames == 512) {
-         if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nativestats") != INVALID_FILE_ATTRIBUTES) {
-            LARGE_INTEGER f;
-            QueryPerformanceFrequency(&f);
-            const double us = 1e6 / (double)f.QuadPart / 512.0;
-            char buf[160];
-            snprintf(buf, sizeof(buf), "SUNXI_WGL[pid=%lu]: us/frame: between presents %.0f, inside present %.0f (shown %u)\n",
-                     GetCurrentProcessId(), s_between * us, s_inside * us, fb->shown);
-            sunxi_trace_write(buf);
-         }
+         LARGE_INTEGER f;
+         QueryPerformanceFrequency(&f);
+         const double us = 1e6 / (double)f.QuadPart / 512.0;
+         char buf[160];
+         snprintf(buf, sizeof(buf), "SUNXI_WGL[pid=%lu]: us/frame: between presents %.0f, inside present %.0f (shown %u)\n",
+                  GetCurrentProcessId(), s_between * us, s_inside * us, fb->shown);
+         sunxi_trace_write(buf);
          s_between = s_inside = 0;
          s_frames = 0;
       }

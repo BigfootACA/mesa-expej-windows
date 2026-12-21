@@ -316,6 +316,10 @@ DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
          // We're being unloaded from the process.
          stw_cleanup_thread();
          stw_cleanup();
+#ifdef GALLIUM_POWERVR
+         extern void pvr_native_os_dll_detach(void);
+         pvr_native_os_dll_detach();
+#endif
       } else {
          // Process itself is terminating, and all threads and modules are
          // being detached.

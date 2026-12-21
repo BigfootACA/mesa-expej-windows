@@ -37,11 +37,23 @@ extern "C" {
 #define MAX_XFB_BUFFERS        4
 #define MAX_INLINABLE_UNIFORMS 4
 
+#if defined(__MINGW32__) && !defined(_WIN64)
+/* Keep binary layout identical to 64-bit Linux host precomp tools (pco_clc /
+ * vtn_bindgen2) when deserializing precompiled NIR on 32-bit Windows WOW64. */
+#define SHADER_INFO_GCC_STRUCT __attribute__((gcc_struct))
+typedef struct SHADER_INFO_GCC_STRUCT shader_info {
+   union { const char *name; uint64_t _abi_name_pad; };
+
+   /* Descriptive name provided by the client; may be NULL */
+   union { const char *label; uint64_t _abi_label_pad; };
+#else
+#define SHADER_INFO_GCC_STRUCT
 typedef struct shader_info {
    const char *name;
 
    /* Descriptive name provided by the client; may be NULL */
    const char *label;
+#endif
 
    /* Shader is internal, and should be ignored by things like NIR_DEBUG=print */
    bool internal;
@@ -353,7 +365,7 @@ typedef struct shader_info {
    bool assume_no_data_races:1;
 
    union {
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          /* Which inputs are doubles */
          uint64_t double_inputs;
 
@@ -374,7 +386,7 @@ typedef struct shader_info {
          bool needs_edge_flag:1;
       } vs;
 
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          /** The output primitive type */
          enum mesa_prim output_primitive;
 
@@ -397,7 +409,7 @@ typedef struct shader_info {
          uint8_t active_stream_mask:4;
       } gs;
 
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          bool uses_discard:1;
          bool uses_fbfetch_output:1;
          bool fbfetch_coherent:1;
@@ -511,7 +523,7 @@ typedef struct shader_info {
          enum gl_frag_stencil_layout stencil_back_layout:3;
       } fs;
 
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          uint16_t workgroup_size_hint[3];
 
          uint8_t user_data_components_amd:4;
@@ -555,7 +567,7 @@ typedef struct shader_info {
       } cs;
 
       /* Applies to both TCS and TES. */
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          enum tess_primitive_mode _primitive_mode;
 
          /** The number of vertices in the TCS output patch. */
@@ -602,7 +614,7 @@ typedef struct shader_info {
       } tess;
 
       /* Applies to MESH and TASK. */
-      struct {
+      struct SHADER_INFO_GCC_STRUCT {
          /* Bit mask of MS outputs that are used
           * with an index that is NOT the local invocation index.
           */

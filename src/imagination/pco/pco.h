@@ -78,6 +78,12 @@ void pco_internal_shader_cache_put(pco_ctx *ctx,
                                     const uint8_t key[32],
                                     const pco_shader *shader);
 
+#define PCO_DISK_CACHE_CTRL_DISABLE (1u << 0)
+#define PCO_DISK_CACHE_CTRL_ENABLE  (1u << 1)
+#define PCO_DISK_CACHE_CTRL_CLEAR   (1u << 2)
+void pco_disk_cache_control(uint32_t flags);
+void pco_disk_cache_get_stats(uint64_t *hits, uint64_t *misses, uint64_t *disk_hits);
+
 void pco_validate_shader(pco_shader *shader, const char *when);
 
 void pco_print_shader_stats(pco_shader *shader, FILE *fp);

@@ -83,7 +83,8 @@ enum { page_size = 4096, render_command_stride = 2 * page_size,
        program_offset = 0x2000, data_offset = 0x40 };
 enum { mip_data_offset = 0x100, mip_shader_offset = 0x100,
        max_mip_transfers = 13 };
-enum { copy_program_offset = program_offset + page_size, mip_program_offset = copy_program_offset + page_size };
+enum { copy_program_offset = program_offset + page_size, mip_program_offset = copy_program_offset + page_size,
+       mip_cdm_pds_offset = 0xc000, mip_cdm_usc_offset = 0xc000 };
 enum { native_texture_3d_levels = 10 };
 enum { native_border_table_bytes = 256 * 1024 };
 #ifdef HAVE_POWERVR
@@ -141,8 +142,11 @@ enum {
    cmd_chunks = (render_draws + cmd_chunk_draws - 1) / cmd_chunk_draws,
    large_usc_offset = 0x5000000,
    large_usc_slot_size = 1024 * 1024,
+   ubo_arena_slot_size = 4 * 1024 * 1024,
+   ubo_arena_max_copy = 16384,
    scissor_offset = render_draws * render_command_stride,
-   batch_draw_limit = page_size / (2 * sizeof(uint32_t)),
+   scissor_slot_size = 3 * page_size,
+   batch_draw_limit = 1400,
    rt_slot_size = 8 * 1024 * 1024,
    render_va_size = 216 * 1024 * 1024,
 };
@@ -277,7 +281,7 @@ static const int32_t native_priority_value[NATIVE_PRIORITY_COUNT] = {
 struct native_render_slot {
    uint32_t geometry_sync, fragment_sync;
    uint64_t serial;
-   unsigned large_usc_used, first_command, command_count;
+   unsigned large_usc_used, ubo_used, first_command, command_count;
    enum native_priority priority;
    bool busy, geometry_pending, fragment_accesses_buffers, external_shader_writes;
 };
@@ -299,6 +303,7 @@ struct native_render {
     * to a buffer: see native_draw_command_memory(). scissors: the tables
     * that follow the command slots in the address space. */
    struct pvr_native_bo draw_commands[cmd_chunks], draw_pds[cmd_chunks];
+   struct pvr_native_bo ubo_arena[render_slots];
    unsigned draw_command_count;
    size_t tile_stride;
    pco_shader *color_load[2][PIPE_FORMAT_COUNT];
@@ -475,6 +480,10 @@ struct native_screen {
    uint64_t compute_context_va[NATIVE_PRIORITY_COUNT];
    struct pvr_native_bo compute_commands, compute_shader, compute_shared_spill;
    struct pvr_native_bo compute_private;
+   unsigned hw_max_threads;
+   struct pvr_native_bo mip_cdm_pds, mip_cdm_usc, mip_cdm_cmds;
+   struct pvr_native_cdm_mip_state mip_cdm;
+   bool mip_cdm_ready, mip_cdm_failed;
    struct native_spill_buffer {
       struct pvr_native_bo bo;
       unsigned stride;
@@ -534,6 +543,7 @@ struct native_screen {
     * into (native_take_readback): creating one costs more than the copy. */
    struct pipe_resource *readback_cache[6];
    unsigned readback_next;
+   struct native_context *draw_copy;
    enum pipe_format resolve_format[2];
    mtx_t mutex;
    bool lost, mip_shader_ready[2];
@@ -605,6 +615,13 @@ struct native_resource {
     * (native_emit_draw_locked copies it into the draw), so a CPU map of it
     * need not wait for the GPU: see native_cpu_only_constants(). */
    bool gpu_reads_address;
+   /* L1-cached CPU shadow for small CPU-only constant buffers (<= 16 KiB) so
+    * per-draw UpdateSubresource / UBO arena copies avoid 145 MB/s WC reads. */
+   uint8_t *cpu_const_shadow;
+   /* Per-batch UBO snapshot cache: deduplicates unchanged small UBOs copied
+    * into render->ubo_arena[] within the same render submission. */
+   uint64_t ubo_snap_serial, ubo_snap_rev, ubo_snap_va;
+   unsigned ubo_snap_off, ubo_snap_size;
    /* The CPU mapping of bo is cached (Windows): see native_sync_cpu_cached(). */
    bool cpu_cached;
    /* bo is one physically contiguous run of pages (Windows), which the
@@ -685,6 +702,7 @@ struct native_uniform_buffer {
 struct native_compute_state {
    pco_shader *shader, *shared_init;
    struct pvr_native_compute_resources resources;
+   unsigned orig_block[3];
 };
 
 /* These generated stages bake draw layout into NIR. Key the cached copy by
@@ -907,8 +925,15 @@ static bool native_make_export_linear_locked(struct native_screen *screen, struc
 static bool native_fbc_modifier_resource(const struct native_screen *screen, const struct pipe_resource *templ);
 #endif
 static struct native_resource native_mip_color_view(struct native_resource *res, unsigned level);
+static bool native_prepare_mip_cdm(struct native_screen *screen);
+static bool native_cdm_mips_supported(const struct native_screen *screen,
+                                      const struct native_resource *res,
+                                      unsigned first, unsigned last);
+static int native_cdm_mips_locked(struct native_screen *screen, struct native_resource *res,
+                                  unsigned first, unsigned last);
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
-                                       unsigned first, unsigned last, unsigned fixed_from);
+                                       unsigned first, unsigned last, unsigned fixed_from,
+                                       bool force_async);
 static bool native_blit_mipmap(struct pipe_context *base, struct native_resource *res,
                               unsigned first_level, unsigned last_level);
 
@@ -1057,7 +1082,10 @@ static bool native_shareable_color_format(enum pipe_format format)
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R8_UNORM:
       return true;
    default:
       return false;
@@ -1534,7 +1562,10 @@ static void native_drop_retired_texture_locked(struct native_screen *screen,
    size_t size = retired->bo.size;
    if (pvr_native_bo_destroy(screen->fd, screen->vm, &retired->bo)) {
       screen->lost = true;
-      return;
+      /* pvr_native_bo_destroy() already unmapped retired->bo.map (and queued it
+       * for deferred KMD orphan release on Windows). Clear the slot anyway so
+       * subsequent cleanup never leaves cached textures pinned in RAM. */
+      retired->bo = (struct pvr_native_bo){0};
    }
    if (retired->reuse_until)
       screen->cached_texture_bytes -= size;
@@ -1582,11 +1613,17 @@ static bool native_retire_resource_locked(struct native_screen *screen, struct n
 {
    const struct pipe_resource *resource = &res->base;
    const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER;
+   const unsigned buffer_allowed = vertex_input |
+      (!p_atomic_read(&res->gpu_write_binding) ? PIPE_BIND_STREAM_OUTPUT : 0u);
    bool buffer = resource->target == PIPE_BUFFER && (resource->bind & vertex_input) &&
-                 !(resource->bind & ~vertex_input) && !res->stream_upload &&
+                 !(resource->bind & ~buffer_allowed) && !res->stream_upload &&
                  res->bo.size <= native_retire_buffer_max;
    bool cache = res->bo.map && native_can_cache_texture(res, res->bo.size);
-   if ((!buffer && !cache && !native_can_retire_texture(res)) || screen->lost)
+   if ((!buffer && !cache && !native_can_retire_texture(res)) || screen->lost
+#ifdef _WIN32
+       || pvr_native_os_device_removed(screen->fd)
+#endif
+   )
       return false;
 #ifdef HAVE_POWERVR
    if (res->shared || res->scanout)
@@ -1714,7 +1751,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    /* A primary (d3d10umd): see scanout_contiguous. Only a hint. */
    if (!buffer)
       allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY |
-                       PVR_NATIVE_RESOURCE_FLAG_ENGINE | PVR_NATIVE_RESOURCE_FLAG_VE_INPUT;
+                       PVR_NATIVE_RESOURCE_FLAG_ENGINE | PVR_NATIVE_RESOURCE_FLAG_VE_INPUT |
+                       PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD;
 #endif
    unsigned bind = templ->bind;
    /* Mesa adds SAMPLER_VIEW to renderbuffer allocations. A depth-only
@@ -1826,7 +1864,12 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
     * 600 MHz) they are exact, so compression is on again.
     * PVR_NATIVE_NO_FBC=1 keeps private images uncompressed. */
    const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", false);
-   bool compressed_mips = !no_fbc && templ->target == PIPE_TEXTURE_2D && templ->last_level &&
+   bool cdm_mip = !debug_get_bool_option("PVR_NATIVE_NO_CDM_MIP", false);
+#ifdef _WIN32
+   if (pvr_native_os_switch("nocdmmip"))
+      cdm_mip = false;
+#endif
+   bool compressed_mips = !no_fbc && !cdm_mip && templ->target == PIPE_TEXTURE_2D && templ->last_level &&
       templ->format == PIPE_FORMAT_R8G8B8A8_UNORM && (bind & private_color) == private_color &&
       !(bind & (external | PIPE_BIND_SHADER_IMAGE)) && samples == 1 &&
       !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
@@ -1874,6 +1917,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
        (!(templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) || compress_sampled_color) &&
        !(bind & PIPE_BIND_SHADER_IMAGE) &&
        samples == 1 && res->twiddled && !templ->last_level &&
+       size >= 128 * 1024 &&
        pvr_native_fbc_extent_supported(templ->width0, templ->height0) &&
        PVR_HAS_FEATURE(&screen->info, tpu_image_state_v2) &&
        PVR_GET_FEATURE_VALUE(&screen->info, fbcdc_algorithm, 0) == 50) {
@@ -1963,6 +2007,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       if (res->cpu_cached)
          flags |= PVR_NATIVE_BO_CPU_CACHED;
 #ifdef _WIN32
+      if (scanout_fbc)
+         flags |= PVR_NATIVE_BO_TFBC_16X4;
       /* Only explicitly encoder-bound NV12 images request low physical
        * pages. A regular allocation still permits the staging fallback. */
       if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_VE_INPUT) && templ->target == PIPE_TEXTURE_2D &&
@@ -1972,15 +2018,19 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
             !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS |
                                               PVR_NATIVE_BO_VE_INPUT);
       }
-      /* A linear 32-bit image the frontend wants shown from its own
-       * storage: try for one run of pages. Without one (old kernel driver,
-       * fragmented memory) it is an ordinary image, and presenting it copies. */
+      /* A 32-bit image the frontend wants shown from its own storage (linear or
+       * DE352 TFBD 16x4 compressed): try for one run of pages. Without one (old
+       * kernel driver, fragmented memory) it is an ordinary image, and presenting
+       * it copies. */
+      const bool win32_tfbc_scanout = scanout_fbc &&
+         (templ->flags & (PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_ENGINE));
       if ((templ->flags & (PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_ENGINE)) &&
           templ->target == PIPE_TEXTURE_2D &&
-          cpp == 4 && samples == 1 && templ->nr_samples <= 1 && !templ->last_level && res->stride &&
-          !res->twiddled && !res->compression_header && !res->compress_on_clear && !scanout_fbc &&
-          !res->cpu_cached && !screen->lost) {
-         /* Only for the G2D (a zero-copy surface, not a primary): IOMMU pages do. */
+          (cpp == 4 || (cpp == 1 && templ->format == PIPE_FORMAT_R8_UNORM && !scanout_fbc)) &&
+          samples == 1 && templ->nr_samples <= 1 && !templ->last_level && res->stride &&
+          !res->twiddled && ((!res->compression_header && !scanout_fbc) || win32_tfbc_scanout) &&
+          !res->compress_on_clear && !res->cpu_cached && !screen->lost) {
+         /* Only for the G2D / shared MPO (not a private primary): IOMMU pages do. */
          const uint64_t engine = (templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT) ? 0 : PVR_NATIVE_BO_ENGINE;
          res->scanout_contiguous =
             !native_create_resource_bo_locked(screen, &res->bo, size, flags | PVR_NATIVE_BO_CONTIGUOUS | engine);
@@ -1991,8 +2041,16 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
 #endif
       ret = native_create_resource_bo_locked(screen, &res->bo, size, flags);
    }
-   if (!ret)
+   if (!ret) {
       res->revision = ++screen->resource_revision;
+      if (buffer && templ->bind == PIPE_BIND_CONSTANT_BUFFER &&
+          size <= ubo_arena_max_copy && res->bo.map &&
+          (templ->usage == PIPE_USAGE_DEFAULT || templ->usage == PIPE_USAGE_DYNAMIC ||
+           templ->usage == PIPE_USAGE_STREAM) &&
+          !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT))) {
+         res->cpu_const_shadow = calloc(1, size);
+      }
+   }
    mtx_unlock(&screen->mutex);
    if (ret) {
       free(res->depth_slices);
@@ -2021,6 +2079,29 @@ static struct pipe_resource *native_resource_create(struct pipe_screen *base,
 {
 #ifdef HAVE_POWERVR
    struct native_screen *screen = (struct native_screen *)base;
+#ifdef _WIN32
+   if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD) &&
+       (templ->bind & PIPE_BIND_RENDER_TARGET) &&
+       pvr_native_os_tfbd_supported() &&
+       native_fbc_modifier_resource(screen, templ)) {
+      if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_SCANOUT) &&
+          !(templ->flags & PVR_NATIVE_RESOURCE_FLAG_ENGINE)) {
+         struct pipe_resource *resource = native_resource_alloc(base, templ, native_explicit_fbc);
+         if (resource) {
+            if (((struct native_resource *)resource)->scanout_contiguous)
+               return resource;
+            /* Contiguous BO unavailable: release compressed resource and fall back to linear. */
+            pipe_resource_reference(&resource, NULL);
+         }
+      } else if (templ->bind & PIPE_BIND_SHARED) {
+         /* Shared GPU-to-GPU / flip-model swapchain surface in lossless TFBC 16x4:
+          * works for PowerVR PBE/TPU and DE352 VI0/UI0 DirectFlip scanout. */
+         struct pipe_resource *resource = native_resource_alloc(base, templ, native_explicit_fbc);
+         if (resource)
+            return resource;
+      }
+   }
+#endif
    if (!screen->ro && (templ->bind & PIPE_BIND_SCANOUT) &&
        (templ->bind & PIPE_BIND_RENDER_TARGET) && native_fbc_modifier_resource(screen, templ)) {
       struct pipe_resource *resource = native_resource_alloc(base, templ, native_explicit_fbc);
@@ -2175,6 +2256,8 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    }
 #endif
    free(res->snapshot_copy);
+   free(res->cpu_const_shadow);
+   res->cpu_const_shadow = NULL;
    if (screen->snapshot.owner == res) {
       screen->snapshot.owner = NULL;
       screen->snapshot.active = screen->snapshot.valid = false;
@@ -2193,7 +2276,11 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    /* Keep the BO and its VA alive while previously submitted GPU jobs
     * still reference it. Reuse is gated by the exported completion fence.
     */
-   if (private_upload && !screen->lost) {
+   if (private_upload && !screen->lost
+#ifdef _WIN32
+       && !pvr_native_os_device_removed(screen->fd)
+#endif
+   ) {
       for (unsigned i = 0; i < ARRAY_SIZE(screen->idle_upload); i++) {
          if (screen->idle_upload[i].bo.handle)
             continue;
@@ -2455,7 +2542,7 @@ bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *
    struct native_screen *screen = (struct native_screen *)ctx->screen;
    struct native_resource *res = (struct native_resource *)resource;
    if (!key || !res->scanout_contiguous || !res->bo.handle || !res->stride || res->twiddled ||
-       res->compression_header)
+       (res->compression_header && !res->scanout_fbc))
       return false;
    /* Through the context, so that a threaded one hands its batches over. */
    struct pipe_fence_handle *fence = NULL;
@@ -2470,8 +2557,15 @@ bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *
    if (ok && (res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)))
       ok = native_materialize_clear(screen, res) && native_finish_draws_locked(screen);
    const uint32_t handle = res->bo.handle, stride = res->stride;
+   uint32_t bind_flags = 0u;
+   if (res->scanout_fbc) {
+      bind_flags |= PVR_NATIVE_SCANOUT_FLAG_TFBC_16X4;
+      if (resource->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          resource->format == PIPE_FORMAT_R8G8B8X8_UNORM)
+         bind_flags |= PVR_NATIVE_SCANOUT_FLAG_RGBA;
+   }
    mtx_unlock(&screen->mutex);
-   return ok && !pvr_native_os_scanout_bind(key, handle, resource->width0, resource->height0, stride);
+   return ok && !pvr_native_os_scanout_bind_ex(key, handle, resource->width0, resource->height0, stride, bind_flags);
 }
 
 /*
@@ -2483,11 +2577,13 @@ bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *
  */
 static bool native_share_ready_locked(struct native_screen *screen, struct native_resource *res)
 {
-   bool ok = !screen->lost && native_finish_draws_locked(screen) && native_make_export_linear_locked(screen, res);
+   bool ok = !screen->lost && native_finish_draws_locked(screen);
+   if (ok && !res->scanout_fbc)
+      ok = native_make_export_linear_locked(screen, res);
    /* A clear that was only recorded so far has to be in the pixels now. */
    if (ok && (res->pending_clear || (screen->snapshot.active && screen->snapshot.owner == res)))
       ok = native_materialize_clear(screen, res) && native_finish_draws_locked(screen);
-   return ok && !res->twiddled && !res->compression_header && !res->scanout_fbc && res->stride && res->bo.handle;
+   return ok && !res->twiddled && (!res->compression_header || res->scanout_fbc) && res->stride && res->bo.handle;
 }
 
 bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token)
@@ -2613,7 +2709,7 @@ bool pvr_native_share_flush(struct pipe_context *ctx, struct pipe_resource *reso
     * clear before, and never got the pipelined path, 1.0.0.203). */
    bool ok = !screen->lost && native_submit_draws_locked(screen);
    ok = ok && !res->pending_clear && !(screen->snapshot.active && screen->snapshot.owner == res) &&
-        !res->twiddled && !res->compression_header && !res->scanout_fbc && res->stride && res->bo.handle;
+        !res->twiddled && (!res->compression_header || res->scanout_fbc) && res->stride && res->bo.handle;
    const uint32_t tail = ok ? native_render_tail_sync(screen) : 0;
    const uint32_t handle = res->bo.handle;
    mtx_unlock(&screen->mutex);
@@ -2644,11 +2740,16 @@ struct pipe_resource *pvr_native_share_import(struct pipe_screen *base, const st
       return NULL;
    uint32_t handle = 0;
    uint64_t size = 0;
-   if (pvr_native_os_share_import(token, &handle, &size))
+   uint32_t bo_flags = 0;
+   if (pvr_native_os_share_import(token, &handle, &size, &bo_flags))
       return NULL;
+   const bool tfbc_16x4 = (bo_flags & PVR_NATIVE_IMPORT_FLAG_TFBC_16X4) != 0u;
+   const size_t body_bytes = (size_t)stride * templ->height0;
+   const size_t hdr_bytes = tfbc_16x4 ? align(body_bytes / 32, 256) : 0;
    struct pvr_native_bo bo = {.handle = handle, .size = (size_t)size};
    struct native_resource *res = NULL;
-   if (size >= (uint64_t)stride * templ->height0 && size <= SIZE_MAX && !(size & (page_size - 1)))
+   if ((!tfbc_16x4 || pvr_native_fbc_layout_supported(PVR_NATIVE_FBC_16X4, templ->width0, templ->height0, stride)) &&
+       size >= (uint64_t)body_bytes + hdr_bytes && size <= SIZE_MAX && !(size & (page_size - 1)))
       res = calloc(1, sizeof(*res));
    mtx_lock(&screen->mutex);
    uint64_t address = res && !screen->lost ? util_vma_heap_alloc(&screen->general, bo.size, page_size) : 0;
@@ -2680,6 +2781,8 @@ struct pipe_resource *pvr_native_share_import(struct pipe_screen *base, const st
    res->base = *templ;
    res->base.screen = base;
    res->stride = stride;
+   res->scanout_fbc = tfbc_16x4;
+   res->compression_header = hdr_bytes;
    res->share_token = token;
    res->share_imported = true;
    pipe_reference_init(&res->base.reference, 1);
@@ -2843,9 +2946,18 @@ static bool native_cpu_only_constants(const struct native_resource *res)
    const struct pipe_resource *r = &res->base;
    return r->target == PIPE_BUFFER && (r->bind & PIPE_BIND_CONSTANT_BUFFER) &&
           !(r->bind & ~PIPE_BIND_CONSTANT_BUFFER) &&
-          (r->usage == PIPE_USAGE_DYNAMIC || r->usage == PIPE_USAGE_STREAM) &&
+          (r->usage == PIPE_USAGE_DEFAULT || r->usage == PIPE_USAGE_DYNAMIC ||
+           r->usage == PIPE_USAGE_STREAM) &&
           !(r->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
-          !res->gpu_reads_address && res->bo.map;
+          !res->gpu_reads_address && !res->gpu_write_binding && res->bo.map;
+}
+
+static void native_const_shadow_flush(struct native_resource *res)
+{
+   if (res->cpu_const_shadow && !res->gpu_reads_address && res->bo.map) {
+      memcpy(res->bo.map, res->cpu_const_shadow, res->bo.size);
+   }
+   res->gpu_reads_address = true;
 }
 
 /* A retired buffer storage of this size whose fence has passed: reused for a
@@ -3127,8 +3239,10 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
     * can share the contents with pending draws without submitting them.
     */
    const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
+   const bool no_gpu_write = !p_atomic_read(&res->gpu_write_binding);
+   const unsigned vertex_allowed = vertex_input | (no_gpu_write ? PIPE_BIND_STREAM_OUTPUT : 0u);
    bool vertex_buffer = resource->target == PIPE_BUFFER &&
-                        (resource->bind & vertex_input) && !(resource->bind & ~vertex_input) &&
+                        (resource->bind & vertex_input) && !(resource->bind & ~vertex_allowed) &&
                         !(resource->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT));
    /* The retirement queue already keeps submitted vertex/index addresses
     * valid until the fragment fence. Only private, bounded BOs can be
@@ -3136,9 +3250,10 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    /* Constant buffers too: their draws captured the address when recorded
     * (native_uniform_address), and a full UpdateSubresource of one each frame
     * (ANGLE's uniforms) waited for the GPU every frame. */
-   const unsigned renamable = vertex_input | PIPE_BIND_CONSTANT_BUFFER;
+   const unsigned renamable = vertex_allowed | PIPE_BIND_CONSTANT_BUFFER;
    bool renamable_buffer = resource->target == PIPE_BUFFER &&
-                           (resource->bind & renamable) && !(resource->bind & ~renamable) &&
+                           (resource->bind & (vertex_input | PIPE_BIND_CONSTANT_BUFFER)) &&
+                           !(resource->bind & ~renamable) &&
                            !(resource->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT));
    /* CPU-only dynamic constants (native_cpu_only_constants) are copied into
     * each draw when it is recorded, so a concurrent map is already safe: a
@@ -3152,7 +3267,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    rename_buffer &= !res->shared && !res->scanout;
 #endif
    bool vertex_read = (usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_READ &&
-                      (resource->bind & vertex_input) && !(resource->bind & ~vertex_input);
+                      (resource->bind & vertex_input) && !(resource->bind & ~vertex_allowed);
    bool concurrent_buffer_map = resource->target == PIPE_BUFFER &&
                                 ((usage & PIPE_MAP_UNSYNCHRONIZED) || vertex_read ||
                                  native_cpu_only_constants(res));
@@ -3442,6 +3557,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
    *out_transfer = transfer;
    if (mapping->linear)
       return mapping->linear;
+   if (buffer && res->cpu_const_shadow && native_cpu_only_constants(res))
+      return res->cpu_const_shadow + box->x;
    return (uint8_t *)res->bo.map + box->y * res->stride + box->x * cpp;
 }
 
@@ -3517,6 +3634,8 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
          res->texture_maps--;
       mtx_unlock(&screen->mutex);
    }
+   if (transfer->usage & PIPE_MAP_WRITE)
+      native_sync_cpu_cached(ctx->screen, transfer->resource);
    free(mapping->linear);
    pipe_resource_reference(&transfer->resource, NULL);
    /* The usual consecutive maps can share one descriptor. Overlapping
@@ -3758,7 +3877,7 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
    if (buffer != (dst->target == PIPE_BUFFER) ||
        !native_owns_resource(ctx->screen, src) || !native_owns_resource(ctx->screen, dst))
       return;
-   ((struct native_resource *)src)->gpu_reads_address = true;
+   native_const_shadow_flush((struct native_resource *)src);
    native_sync_cpu_cached(ctx->screen, src);
    native_sync_cpu_cached(ctx->screen, dst);
    unsigned cpp = buffer ? 1 : util_format_get_blocksize(src->format);
@@ -3852,6 +3971,8 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
    }
 
    if (buffer && source->height == 1 && source->depth == 1 && !source->y && !dsty &&
+       !(((struct native_resource *)dst)->cpu_const_shadow &&
+         native_cpu_only_constants((struct native_resource *)dst)) &&
        native_copy_buffer_gpu(ctx, dst, dstx, src, source->x, source->width))
       return;
    if (!buffer && native_copy_linear_gpu(ctx, dst, dst_level, dstx, dsty, dstz, src, src_level, source))
@@ -5273,12 +5394,50 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
             break;
          gpu_last = level;
       }
+      bool try_cdm_mip = !debug_get_bool_option("PVR_NATIVE_NO_CDM_MIP", false);
+#ifdef _WIN32
+      if (pvr_native_os_switch("nocdmmip"))
+         try_cdm_mip = false;
+#endif
+      if (try_cdm_mip && !res->compression_header && !res->texture_maps &&
+          native_blit_rgba8(format) && first_layer == 0 && last_layer == 0) {
+         /* Hybrid split: TPU+PBE TQ3D is 2x faster on large (>256x256) L0->L1/L2
+          * reductions, while a single CDM kick is 4x faster on all remaining levels
+          * (<=256x256 down to 1x1) by eliminating per-level FW dispatch overhead. */
+         unsigned split = base;
+         while (split + 2 < last &&
+                (uint64_t)u_minify(texture->width0, split) *
+                u_minify(texture->height0, split) > 256u * 256u &&
+                !(native_image_offset(res, split + 1, 0) & 63))
+            split++;
+         mtx_lock(&screen->mutex);
+         int cdm_ret = -ENOTSUP;
+         if (native_cdm_mips_supported(screen, res, split, last) &&
+             native_prepare_mip_cdm(screen)) {
+            int head_ret = 0;
+            if (split > base)
+               head_ret = native_transfer_mips_locked(screen, res, base, split, split, true);
+            if (!head_ret)
+               cdm_ret = native_cdm_mips_locked(screen, res, split, last);
+            else if (head_ret != -ENOTSUP)
+               cdm_ret = head_ret;
+         }
+         if (cdm_ret != -ENOTSUP) {
+            if (cdm_ret)
+               screen->lost = true;
+            native_record_alpha_mips(screen, res, base, last, !cdm_ret);
+            res->pristine_clear = false;
+         }
+         mtx_unlock(&screen->mutex);
+         if (cdm_ret != -ENOTSUP)
+            return !cdm_ret;
+      }
       /* Keep the small mapped reduction's byte results, while letting the
        * CPU build the consuming draw before the transfer queue finishes. */
       if (mapped_private && !res->texture_maps && gpu_last > base &&
           gpu_last == transfer_last && transfer_last < last) {
          mtx_lock(&screen->mutex);
-         int transfer = native_transfer_mips_locked(screen, res, base, last, transfer_last);
+         int transfer = native_transfer_mips_locked(screen, res, base, last, transfer_last, false);
          if (transfer != -ENOTSUP) {
             if (transfer)
                screen->lost = true;
@@ -5939,6 +6098,14 @@ static void native_render_fini(struct native_screen *screen)
       pvr_native_bo_destroy(fd, vm, &render->draw_pds[i]);
       pvr_native_bo_destroy(fd, vm, &render->draw_commands[i]);
    }
+   for (unsigned i = 0; i < ARRAY_SIZE(render->ubo_arena); i++) {
+      if (render->ubo_arena[i].handle) {
+         uint64_t address = render->ubo_arena[i].address;
+         size_t size = render->ubo_arena[i].size;
+         pvr_native_bo_destroy(fd, vm, &render->ubo_arena[i]);
+         util_vma_heap_free(&screen->general, address, size);
+      }
+   }
    pvr_native_bo_destroy(fd, vm, &render->border);
    pvr_native_bo_destroy(fd, vm, &render->scissors);
    pvr_native_render_static_destroy(fd, vm, &render->static_bo);
@@ -5970,11 +6137,11 @@ static bool native_render_init(struct native_screen *screen)
    const unsigned border_size = native_border_table_bytes + page_size;
    /* The command slots below the scissor tables, 13 MiB, and the draws' PDS
     * pages, 7 MiB, get memory when a draw first uses them. */
-   const unsigned commands_size = scissor_offset + render_slots * page_size;
+   const unsigned commands_size = scissor_offset + render_slots * scissor_slot_size;
    int fd = screen->fd;
    uint32_t vm = screen->vm;
    if (pvr_native_render_static_create(fd, vm, screen->heaps, &render->static_bo) ||
-       pvr_native_bo_create(fd, vm, render->va + scissor_offset, render_slots * page_size, flags,
+       pvr_native_bo_create(fd, vm, render->va + scissor_offset, render_slots * scissor_slot_size, flags,
                             &render->scissors) ||
        pvr_native_bo_create(fd, vm, render->va + commands_size, border_size, flags, &render->border) ||
        /* Not the 53 MiB of shader slots of the draws below it: a draw only
@@ -6745,7 +6912,8 @@ static void native_set_min_samples(struct pipe_context *base, unsigned min_sampl
 
 static void
 native_bind_buffer(struct pipe_context *base, struct native_uniform_buffer *binding,
-                   struct pipe_resource *resource, unsigned offset, unsigned size)
+                   struct pipe_resource *resource, unsigned offset, unsigned size,
+                   bool eager_gpu_address)
 {
    bool valid = resource && native_owns_resource(base->screen, resource) &&
                 resource->target == PIPE_BUFFER && !(offset & 3) &&
@@ -6753,8 +6921,8 @@ native_bind_buffer(struct pipe_context *base, struct native_uniform_buffer *bind
    pipe_resource_reference(&binding->buffer, valid ? resource : NULL);
    binding->offset = valid ? offset : 0;
    binding->size = valid ? size : 0;
-   if (valid)
-      ((struct native_resource *)resource)->gpu_reads_address = true;
+   if (valid && eager_gpu_address)
+      native_const_shadow_flush((struct native_resource *)resource);
 }
 
 static void native_set_constants(struct pipe_context *base, mesa_shader_stage shader, unsigned index,
@@ -6782,7 +6950,7 @@ static void native_set_constants(struct pipe_context *base, mesa_shader_stage sh
          buffer = upload;
       }
 #endif
-      native_bind_buffer(base, &stage_buffers[index], buffer, offset, size);
+      native_bind_buffer(base, &stage_buffers[index], buffer, offset, size, true);
       pipe_resource_reference(&upload, NULL);
       return;
    }
@@ -6793,7 +6961,7 @@ static void native_set_constants(struct pipe_context *base, mesa_shader_stage sh
          shader == MESA_SHADER_GEOMETRY ? ctx->geometry_ubos : ctx->fragment_ubos;
       struct native_uniform_buffer *binding = &buffers[index - 1];
       native_bind_buffer(base, binding, buf ? buf->buffer : NULL,
-                         buf ? buf->buffer_offset : 0, buf ? buf->buffer_size : 0);
+                         buf ? buf->buffer_offset : 0, buf ? buf->buffer_size : 0, false);
       return;
    }
    struct native_uniforms *uniforms = shader == MESA_SHADER_VERTEX ? &ctx->vertex_uniforms :
@@ -6841,22 +7009,76 @@ static const void *native_uniform_data(const struct native_uniforms *uniforms)
    if (!uniforms->dwords)
       return NULL;
    const struct native_resource *res = (const struct native_resource *)uniforms->buffer;
-   return res ? (const uint8_t *)res->bo.map + uniforms->offset : (const void *)uniforms->values;
+   if (!res)
+      return (const void *)uniforms->values;
+   const uint8_t *base = (res->cpu_const_shadow && native_cpu_only_constants(res))
+                         ? res->cpu_const_shadow : (const uint8_t *)res->bo.map;
+   return base + uniforms->offset;
 }
 
-static uint64_t native_uniform_address(const struct native_uniforms *uniforms,
-                                        unsigned inline_dwords, uint64_t inline_address)
+/* Copy small CPU-only constant buffers into the active render slot's UBO arena
+ * so per-draw UpdateSubresource / DISCARD updates stay wait-free and never
+ * exhaust the buffer retirement slots (ANGLE D3D11 binds WebGL default uniforms
+ * to UBO slot 1 and updates them >1000 times per frame). */
+static uint64_t native_ubo_gpu_address_locked(struct native_screen *screen,
+                                              struct native_resource *resource,
+                                              unsigned offset, unsigned size)
+{
+   if (!resource)
+      return 0;
+   if (size && size <= ubo_arena_max_copy &&
+       offset <= resource->bo.size && size <= resource->bo.size - offset &&
+       native_cpu_only_constants(resource)) {
+      struct native_render *render = &screen->render;
+      const uint64_t batch_tag = render->submit_serial + 1;
+      if (resource->ubo_snap_serial == batch_tag &&
+          resource->ubo_snap_rev == resource->revision &&
+          resource->ubo_snap_off == offset &&
+          resource->ubo_snap_size == size) {
+         return resource->ubo_snap_va;
+      }
+      const unsigned sidx = render->next_slot;
+      struct native_render_slot *slot = &render->slots[sidx];
+      struct pvr_native_bo *arena = &render->ubo_arena[sidx];
+      if (!arena->map && !screen->lost) {
+         (void)native_create_resource_bo_locked(screen, arena, ubo_arena_slot_size,
+                                                DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS);
+      }
+      const unsigned aligned = ALIGN_POT(size, 64);
+      if (arena->map && slot->ubo_used + aligned <= ubo_arena_slot_size) {
+         const unsigned dst_off = slot->ubo_used;
+         const uint8_t *src_map = resource->cpu_const_shadow
+                                  ? resource->cpu_const_shadow : (const uint8_t *)resource->bo.map;
+         memcpy((uint8_t *)arena->map + dst_off, src_map + offset, size);
+         slot->ubo_used += aligned;
+         const uint64_t va = arena->address + dst_off;
+         resource->ubo_snap_serial = batch_tag;
+         resource->ubo_snap_rev = resource->revision;
+         resource->ubo_snap_off = offset;
+         resource->ubo_snap_size = size;
+         resource->ubo_snap_va = va;
+         return va;
+      }
+   }
+   native_const_shadow_flush(resource);
+   return resource->bo.address + offset;
+}
+
+static uint64_t native_uniform_address(struct native_screen *screen,
+                                       const struct native_uniforms *uniforms,
+                                       unsigned inline_dwords, uint64_t inline_address)
 {
    if (uniforms->dwords == inline_dwords)
       return inline_address;
    struct native_resource *resource = (struct native_resource *)uniforms->buffer;
-   resource->gpu_reads_address = true;
-   return resource->bo.address + uniforms->offset;
+   return native_ubo_gpu_address_locked(screen, resource, uniforms->offset,
+                                        uniforms->dwords * sizeof(uint32_t));
 }
 
-static bool native_write_ubo_descriptors(const struct native_uniform_buffer *buffers,
-                                          uint32_t mask, uint64_t default_address, unsigned default_bytes,
-                                          uint32_t *words)
+static bool native_write_ubo_descriptors(struct native_screen *screen,
+                                         const struct native_uniform_buffer *buffers,
+                                         uint32_t mask, uint64_t default_address, unsigned default_bytes,
+                                         uint32_t *words)
 {
    if (mask & 1) {
       words[0] = (uint32_t)default_address;
@@ -6867,12 +7089,12 @@ static bool native_write_ubo_descriptors(const struct native_uniform_buffer *buf
    mask >>= 1;
    u_foreach_bit(slot, mask) {
       const struct native_uniform_buffer *binding = &buffers[slot];
-      const struct native_resource *resource = (const struct native_resource *)binding->buffer;
+      struct native_resource *resource = (struct native_resource *)binding->buffer;
 #ifdef HAVE_POWERVR
       if (resource && !native_wait_shared(resource, POLLIN))
          return false;
 #endif
-      uint64_t address = resource ? resource->bo.address + binding->offset : 0;
+      uint64_t address = resource ? native_ubo_gpu_address_locked(screen, resource, binding->offset, binding->size) : 0;
       words[0] = (uint32_t)address;
       words[1] = address >> 32;
       words[2] = binding->size;
@@ -7100,6 +7322,7 @@ static unsigned native_wrap(unsigned wrap)
    case PIPE_TEX_WRAP_REPEAT: return 0;
    case PIPE_TEX_WRAP_MIRROR_REPEAT: return 1;
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return 2;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: return 3;
    case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 4;
    case PIPE_TEX_WRAP_CLAMP: return 5;
    default: return UINT_MAX;
@@ -7232,10 +7455,16 @@ static bool native_texture_state(struct native_screen *screen, const struct nati
          sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
          sampler->min_img_filter != sampler->mag_img_filter)))
       return false;
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); i++)
-      if (!compute && view->texture == ctx->color[i])
-         return false;
    struct native_resource *tex = (struct native_resource *)view->texture;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->color); i++) {
+      if (!compute && view->texture == ctx->color[i]) {
+         if (tex->pending_clear && !native_materialize_clear(screen, tex))
+            return false;
+         if (screen->render.batch.count && !native_finish_draws_locked(screen))
+            return false;
+         break;
+      }
+   }
    if (tex->depth_compressed && (view->format != tex->base.format || view->target != PIPE_TEXTURE_2D) &&
        !native_make_depth_plain_locked(screen, tex))
       return false;
@@ -7808,6 +8037,7 @@ static unsigned native_pack_vertex_streams(struct native_screen *screen, unsigne
 static bool native_draw_failure(const char *reason)
 {
    fprintf(stderr, "PowerVR native draw rejected: %s\n", reason);
+   fflush(stderr);
    return false;
 }
 
@@ -9298,6 +9528,7 @@ static bool native_submit_draws_inner_locked(struct native_screen *screen)
    slot->fragment_accesses_buffers = batch->fragment_accesses_buffers;
    slot->external_shader_writes = batch->external_shader_writes;
    slot->large_usc_used = 0;
+   slot->ubo_used = 0;
    /* CPU command storage is reusable after its own fragment fence. */
    render->next_slot = (render->next_slot + 1) % render->slot_count;
    indexed->index = (indexed->index + 1) & 3;
@@ -9560,6 +9791,9 @@ native_compute_fini(struct native_screen *screen)
    }
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->compute_commands);
    pvr_native_bo_destroy(screen->fd, screen->vm, &screen->compute_shader);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_cdm_pds);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_cdm_usc);
+   native_compute_free_buffer(screen, &screen->mip_cdm_cmds);
    native_compute_free_buffer(screen, &screen->compute_shared_spill);
    native_compute_free_buffer(screen, &screen->compute_private);
    if (screen->compute_va) {
@@ -9667,6 +9901,26 @@ native_create_compute_state(struct pipe_context *base, const struct pipe_compute
       ralloc_free(nir);
       return NULL;
    }
+   for (unsigned i = 0; i < 3; i++)
+      cs->orig_block[i] = nir->info.workgroup_size[i];
+   const unsigned threads = (unsigned)nir->info.workgroup_size[0] *
+                            (unsigned)nir->info.workgroup_size[1] *
+                            (unsigned)nir->info.workgroup_size[2];
+   if (!nir->info.workgroup_size_variable && screen->hw_max_threads &&
+       threads > screen->hw_max_threads) {
+      /* Coarsen >hw_max_threads workgroups (e.g. 512/1024 on 256-thread BXM)
+       * into hw_max_threads hardware invocations with barrier-safe loops. */
+      NIR_PASS(_, nir, nir_lower_workgroup_size, screen->hw_max_threads);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
    mtx_lock(&screen->mutex);
    cs->shader = pvr_native_compile_compute(screen->compiler, nir, &cs->resources,
                                             screen->compute_local_mem_dwords);
@@ -9725,7 +9979,7 @@ native_set_shader_buffers(struct pipe_context *base, mesa_shader_stage stage, un
       if (buffer && buffer->buffer && native_owns_resource(base->screen, buffer->buffer))
          p_atomic_set(&((struct native_resource *)buffer->buffer)->gpu_write_binding, true);
       native_bind_buffer(base, &slots[first + i], buffer ? buffer->buffer : NULL,
-                         buffer ? buffer->buffer_offset : 0, buffer ? buffer->buffer_size : 0);
+                         buffer ? buffer->buffer_offset : 0, buffer ? buffer->buffer_size : 0, true);
    }
 }
 
@@ -9787,8 +10041,18 @@ native_write_images(struct native_screen *screen, const struct pipe_image_view v
          const unsigned swizzle[] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
          if (!native_texel_buffer_state(res, view->format, view->u.buf.offset, count, swizzle, words))
             return false;
+         unsigned pack = PVR_PCK_FORMAT_INVALID;
+         bool scale, roundzero, split;
+         enum pco_pck_format pck = pco_pipe_to_pck_format(view->format, &scale, &roundzero, &split);
+         if (pck != (enum pco_pck_format)~0) {
+            pack = pck | (scale << PVR_PCK_INFO_SCALE_OFFSET) |
+                   (split << PVR_PCK_INFO_SPLIT_OFFSET) | (roundzero << PVR_PCK_INFO_ROUNDZERO_OFFSET);
+         }
          memcpy(shared + slot, words, 4 * sizeof(uint32_t));
+         shared[slot + 4 + PCO_IMAGE_META_LAYER_SIZE] = 0;
          shared[slot + 4 + PCO_IMAGE_META_BUFFER_ELEMS] = count;
+         shared[slot + 4 + PCO_IMAGE_META_Z_SLICE] = 0;
+         shared[slot + 4 + PCO_IMAGE_META_PCK_INFO] = pack | PCO_IMAGE_META_NATIVE_BOUND;
          continue;
       }
       if (view->u.tex.level > res->base.last_level ||
@@ -10096,10 +10360,11 @@ native_launch_grid(struct pipe_context *base, const struct pipe_grid_info *grid)
       return;
    }
    const pco_data *data = pco_shader_data(cs->shader);
+   const unsigned *expected_block = cs->orig_block[0] ? cs->orig_block : data->cs.workgroup_size;
    for (unsigned i = 0; i < 3; i++) {
-      if (grid->block[i] != data->cs.workgroup_size[i]) {
+      if (grid->block[i] != expected_block[i]) {
          fprintf(stderr, "PowerVR native compute block size %u differs from shader size %u at axis %u\n",
-                 grid->block[i], data->cs.workgroup_size[i], i);
+                 grid->block[i], expected_block[i], i);
          return;
       }
       if (!grid->indirect && !grid->grid[i])
@@ -12673,6 +12938,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
           !native_submit_draws_locked(screen))
          return false;
    }
+   if (batch->count && render->slots[render->next_slot].ubo_used + 131072 > ubo_arena_slot_size &&
+       !native_submit_draws_locked(screen))
+      return false;
 #ifdef HAVE_POWERVR
    if (batch->count && batch->shared_read_count + shared_read_count > ARRAY_SIZE(batch->shared_reads) &&
        !native_submit_draws_locked(screen))
@@ -12687,6 +12955,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       return false;
    if (!batch->count) {
       render->slots[render->next_slot].large_usc_used = 0;
+      render->slots[render->next_slot].ubo_used = 0;
       /* Nothing renders: the records of the shared ring are all free, so
        * start it again at its beginning instead of walking on through
        * memory that no draw has touched yet. (Were a render still running
@@ -12702,7 +12971,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
     */
    bool new_scissor = !batch->count || memcmp(batch->scissor, scissor, sizeof(scissor));
    unsigned scissor_index = batch->count ? batch->scissor_index + new_scissor : 0;
-   unsigned table_offset = scissor_offset + render->next_slot * page_size;
+   unsigned table_offset = scissor_offset + render->next_slot * scissor_slot_size;
    /* Reuse the same command and shader pages for the first draws of each
     * fence slot. Its fragment fence was waited above. Longer linked streams
     * continue in the shared ring and must wait for each record's owner. */
@@ -12831,14 +13100,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    const unsigned fragment_texture_slots = util_last_bit(resources->textures.fragment);
    uint64_t fragment_constant_address = state + offsetof(struct pvr_native_draw_memory, fragment_shared) +
       pvr_native_fragment_constant_base(fragment_texture_slots) * sizeof(uint32_t);
-   uint64_t vertex_uniform_address = native_uniform_address(&ctx->vertex_uniforms, vertex_dwords,
+   uint64_t vertex_uniform_address = native_uniform_address(screen, &ctx->vertex_uniforms, vertex_dwords,
                                                             state + const_offset);
    uint64_t fragment_uniform_address = pair->dynamic_filter ? fragment_constant_address :
-      native_uniform_address(&ctx->fragment_uniforms, fragment_dwords, fragment_constant_address);
-   if (!native_write_ubo_descriptors(ctx->vertex_ubos, resources->vertex_ubos,
+      native_uniform_address(screen, &ctx->fragment_uniforms, fragment_dwords, fragment_constant_address);
+   if (!native_write_ubo_descriptors(screen, ctx->vertex_ubos, resources->vertex_ubos,
                                      vertex_uniform_address, ctx->vertex_uniforms.dwords * sizeof(uint32_t),
                                      vertex_ubos) ||
-       !native_write_ubo_descriptors(ctx->fragment_ubos, resources->fragment_ubos,
+       !native_write_ubo_descriptors(screen, ctx->fragment_ubos, resources->fragment_ubos,
                                      fragment_uniform_address, ctx->fragment_uniforms.dwords * sizeof(uint32_t),
                                      fragment + fragment_dwords))
       return native_draw_failure("uniform buffer fence");
@@ -12991,8 +13260,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          }
       }
       const struct native_uniforms *uniforms = &ctx->geometry_uniforms;
-      uint64_t uniform_address = native_uniform_address(uniforms, 0, 0);
-      if (!native_write_ubo_descriptors(ctx->geometry_ubos, resources->geometry_ubos,
+      uint64_t uniform_address = native_uniform_address(screen, uniforms, 0, 0);
+      if (!native_write_ubo_descriptors(screen, ctx->geometry_ubos, resources->geometry_ubos,
                                         uniform_address, uniforms->dwords * sizeof(uint32_t),
                                         shared + gs_base))
          return native_draw_failure("geometry uniform buffer fence");
@@ -14062,6 +14331,29 @@ static void native_color_blit_fini(struct native_context *copy)
    pipe_resource_reference(&copy->vertices[0], NULL);
 }
 
+static bool native_ensure_draw_copy(struct pipe_context *base, struct native_screen *screen)
+{
+   if (p_atomic_read(&screen->draw_copy))
+      return true;
+   struct native_context *copy = malloc(sizeof(*copy));
+   if (!copy)
+      return false;
+   if (!native_color_blit_init(base, copy, false)) {
+      free(copy);
+      return false;
+   }
+   mtx_lock(&screen->mutex);
+   if (screen->draw_copy) {
+      mtx_unlock(&screen->mutex);
+      native_color_blit_fini(copy);
+      free(copy);
+   } else {
+      p_atomic_set(&screen->draw_copy, copy);
+      mtx_unlock(&screen->mutex);
+   }
+   return true;
+}
+
 static bool native_color_blit_locked(struct native_screen *screen, struct native_context *copy,
                                      struct pipe_resource *dst, struct pipe_resource *src,
                                      bool linear)
@@ -14178,18 +14470,19 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
       return native_copy_color_region(screen, target, source, &box);
    }
 
-   struct native_context copy;
-   if (!native_color_blit_init(base, &copy, false))
+   if (!native_ensure_draw_copy(base, screen))
       return false;
    mtx_lock(&screen->mutex);
+   struct native_context *copy = screen->draw_copy;
    bool copied = native_finish_draws_locked(screen) &&
-                 native_color_blit_locked(screen, &copy, dst, src, false) &&
+                 native_color_blit_locked(screen, copy, dst, src, false) &&
                  native_finish_draws_locked(screen);
+   copy->color[0] = NULL;
+   copy->fragment_samplers = (struct native_sampler_bindings){0};
    if (copied)
       native_cache_scalar_upload(screen, target, source);
    screen->lost = !copied;
    mtx_unlock(&screen->mutex);
-   native_color_blit_fini(&copy);
    return copied;
 }
 
@@ -14199,16 +14492,17 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
 static bool native_try_copy_color(struct pipe_context *base, struct pipe_resource *dst, struct pipe_resource *src)
 {
    struct native_screen *screen = (struct native_screen *)base->screen;
-   struct native_context copy;
    if (dst == src || dst->width0 != src->width0 || dst->height0 != src->height0 ||
-       !native_color_blit_init(base, &copy, false))
+       !native_ensure_draw_copy(base, screen))
       return false;
    mtx_lock(&screen->mutex);
+   struct native_context *copy = screen->draw_copy;
    bool copied = !screen->lost && native_finish_draws_locked(screen) &&
-                 native_color_blit_locked(screen, &copy, dst, src, false) &&
+                 native_color_blit_locked(screen, copy, dst, src, false) &&
                  native_finish_draws_locked(screen);
+   copy->color[0] = NULL;
+   copy->fragment_samplers = (struct native_sampler_bindings){0};
    mtx_unlock(&screen->mutex);
-   native_color_blit_fini(&copy);
    return copied;
 }
 
@@ -14296,6 +14590,309 @@ static struct native_resource native_mip_color_view(struct native_resource *res,
    return view;
 }
 
+struct native_mip_cdm_slot {
+   uint32_t stream[192];
+   _Alignas(16) uint32_t morton_desc[16];
+   _Alignas(16) uint32_t odd_desc[PVR_NATIVE_CDM_MIP_MAX_ODD][8];
+   _Alignas(16) uint32_t tail_desc[8];
+   _Alignas(16) uint32_t tail_params[64];
+   _Alignas(64) uint8_t flush_scratch[128];
+   _Alignas(16) uint32_t flush_shared[8];
+};
+static_assert(sizeof(struct native_mip_cdm_slot) <= page_size, "CDM mip slot must fit in one page");
+static_assert(ARRAY_SIZE(((struct native_screen *)0)->copy_slots) == PVR_NATIVE_CDM_MIP_SLOTS,
+              "CDM mip slots must match copy_slots");
+
+static bool native_prepare_mip_cdm(struct native_screen *screen)
+{
+   if (screen->mip_cdm_ready)
+      return true;
+   if (screen->mip_cdm_failed)
+      return false;
+   if (!native_prepare_copy_program(screen) || !native_compute_init(screen)) {
+      screen->mip_cdm_failed = true;
+      return false;
+   }
+
+   pco_shader *morton = pvr_native_compile_mip_morton(screen->compiler);
+   pco_shader *tail = pvr_native_compile_mip_tail(screen->compiler);
+   pco_shader *morton_init = NULL;
+   pco_shader *tail_init = NULL;
+   if (!morton || !tail)
+      goto fail_shaders;
+
+   const pco_data *m_data = pco_shader_data(morton);
+   const pco_data *t_data = pco_shader_data(tail);
+   if (m_data->cs.zero_shmem) {
+      morton_init = pvr_native_compile_barrier_init(screen->compiler, &m_data->cs, 84);
+      if (!morton_init)
+         goto fail_shaders;
+   }
+   if (t_data->cs.zero_shmem) {
+      tail_init = pvr_native_compile_barrier_init(screen->compiler, &t_data->cs, 512);
+      if (!tail_init)
+         goto fail_shaders;
+   }
+
+   unsigned m_bytes = pco_shader_binary_size(morton);
+   unsigned mi_bytes = morton_init ? pco_shader_binary_size(morton_init) : 0;
+   unsigned t_bytes = pco_shader_binary_size(tail);
+   unsigned ti_bytes = tail_init ? pco_shader_binary_size(tail_init) : 0;
+   unsigned mi_off = ALIGN_POT(m_bytes, 64);
+   unsigned t_off = ALIGN_POT(mi_off + mi_bytes, 64);
+   unsigned ti_off = ALIGN_POT(t_off + t_bytes, 64);
+   unsigned usc_bytes = ALIGN_POT(ti_off + ti_bytes, page_size);
+   if (!m_bytes || !t_bytes || m_data->common.spilled_temps || m_data->common.scratch ||
+       t_data->common.spilled_temps || t_data->common.scratch ||
+       (screen->compute_local_mem_dwords &&
+        (m_data->common.coeffs + m_data->common.shareds > screen->compute_local_mem_dwords ||
+         t_data->common.coeffs + t_data->common.shareds > screen->compute_local_mem_dwords)) ||
+       mip_cdm_usc_offset + usc_bytes > 0x10000) {
+      fprintf(stderr, "PowerVR CDM mipmap shader rejected (m=%u t=%u spill=%u/%u scratch=%u/%u)\n",
+              m_bytes, t_bytes, m_data->common.spilled_temps, t_data->common.spilled_temps,
+              m_data->common.scratch, t_data->common.scratch);
+      goto fail_shaders;
+   }
+
+   const struct drm_pvr_heap *pds_heap = &screen->heaps[DRM_PVR_HEAP_PDS_CODE_DATA];
+   const struct drm_pvr_heap *usc_heap = &screen->heaps[DRM_PVR_HEAP_USC_CODE];
+   const uint64_t cpu_map = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
+   if (pds_heap->size < mip_cdm_pds_offset + page_size ||
+       usc_heap->size < mip_cdm_usc_offset + usc_bytes ||
+       pvr_native_bo_create(screen->fd, screen->vm, pds_heap->base + mip_cdm_pds_offset,
+                            page_size, cpu_map, &screen->mip_cdm_pds) ||
+       pvr_native_bo_create(screen->fd, screen->vm, usc_heap->base + mip_cdm_usc_offset,
+                            usc_bytes, cpu_map, &screen->mip_cdm_usc) ||
+       native_create_resource_bo_locked(screen, &screen->mip_cdm_cmds,
+                                        PVR_NATIVE_CDM_MIP_SLOTS * page_size, cpu_map))
+      goto fail_bos;
+
+   memcpy(screen->mip_cdm_usc.map, pco_shader_binary_data(morton), m_bytes);
+   if (mi_bytes)
+      memcpy((uint8_t *)screen->mip_cdm_usc.map + mi_off, pco_shader_binary_data(morton_init), mi_bytes);
+   memcpy((uint8_t *)screen->mip_cdm_usc.map + t_off, pco_shader_binary_data(tail), t_bytes);
+   if (ti_bytes)
+      memcpy((uint8_t *)screen->mip_cdm_usc.map + ti_off, pco_shader_binary_data(tail_init), ti_bytes);
+
+   struct native_mip_cdm_slot *slot0 = screen->mip_cdm_cmds.map;
+   uint64_t flush_scratch_addr = screen->mip_cdm_cmds.address + offsetof(struct native_mip_cdm_slot, flush_scratch);
+   uint64_t flush_shared_addr = screen->mip_cdm_cmds.address + offsetof(struct native_mip_cdm_slot, flush_shared);
+   if (!pvr_native_cdm_mip_init(&screen->cdm[NATIVE_PRIORITY_NORMAL], &screen->info,
+                                m_data, mip_cdm_usc_offset,
+                                mi_bytes ? mip_cdm_usc_offset + mi_off : 0,
+                                morton_init ? pco_shader_data(morton_init)->common.temps : 0,
+                                t_data, mip_cdm_usc_offset + t_off,
+                                ti_bytes ? mip_cdm_usc_offset + ti_off : 0,
+                                tail_init ? pco_shader_data(tail_init)->common.temps : 0,
+                                screen->mip_cdm_pds.map, mip_cdm_pds_offset,
+                                screen->mip_cdm_cmds.address, page_size,
+                                offsetof(struct native_mip_cdm_slot, morton_desc),
+                                offsetof(struct native_mip_cdm_slot, odd_desc),
+                                offsetof(struct native_mip_cdm_slot, tail_desc),
+                                flush_scratch_addr, flush_shared_addr, slot0->flush_shared,
+                                &screen->mip_cdm))
+      goto fail_bos;
+
+   ralloc_free(morton);
+   ralloc_free(morton_init);
+   ralloc_free(tail);
+   ralloc_free(tail_init);
+   screen->mip_cdm_ready = true;
+   return true;
+
+fail_bos:
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_cdm_pds);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->mip_cdm_usc);
+   native_compute_free_buffer(screen, &screen->mip_cdm_cmds);
+fail_shaders:
+   ralloc_free(morton);
+   ralloc_free(morton_init);
+   ralloc_free(tail);
+   ralloc_free(tail_init);
+   screen->mip_cdm_failed = true;
+   return false;
+}
+
+static bool native_cdm_mips_plan(const struct native_screen *screen,
+                                 const struct native_resource *res,
+                                 unsigned first, unsigned last,
+                                 unsigned *out_even, unsigned *out_side_l1,
+                                 unsigned *out_cur, unsigned *out_cur_w, unsigned *out_cur_h)
+{
+   if (pvr_get_packed_bvnc(&screen->info) != PVR_BVNC_PACK(36, 56, 104, 183) ||
+       first >= last || res->compression_header || !res->twiddled)
+      return false;
+
+   unsigned cur = first;
+   unsigned cur_w = u_minify(res->base.width0, cur);
+   unsigned cur_h = u_minify(res->base.height0, cur);
+   unsigned even_cnt = 0;
+   unsigned side_l1 = 0;
+   if (cur < last && cur_w >= 32 && cur_h >= 32 && !((cur_w | cur_h) & 1)) {
+      unsigned l1_w = cur_w >> 1, l1_h = cur_h >> 1;
+      side_l1 = MIN2(util_next_power_of_two(l1_w), util_next_power_of_two(l1_h));
+      if (side_l1 >= 16) {
+         unsigned tw = cur_w, th = cur_h;
+         while (even_cnt < 5 && cur + even_cnt < last && tw >= 2 && th >= 2 && !((tw | th) & 1)) {
+            tw >>= 1;
+            th >>= 1;
+            even_cnt++;
+         }
+         cur += even_cnt;
+         cur_w = tw;
+         cur_h = th;
+      }
+   }
+
+   unsigned tail_cnt = last - cur;
+   if (tail_cnt > 0 && (tail_cnt > 8 || cur_w > 512 || cur_h > 512))
+      return false;
+   if (!even_cnt && !tail_cnt)
+      return false;
+
+   if (out_even) *out_even = even_cnt;
+   if (out_side_l1) *out_side_l1 = side_l1;
+   if (out_cur) *out_cur = cur;
+   if (out_cur_w) *out_cur_w = cur_w;
+   if (out_cur_h) *out_cur_h = cur_h;
+   return true;
+}
+
+static bool native_cdm_mips_supported(const struct native_screen *screen,
+                                      const struct native_resource *res,
+                                      unsigned first, unsigned last)
+{
+   return native_cdm_mips_plan(screen, res, first, last, NULL, NULL, NULL, NULL, NULL);
+}
+
+static int native_cdm_mips_locked(struct native_screen *screen, struct native_resource *res,
+                                  unsigned first, unsigned last)
+{
+   unsigned even_cnt = 0, side_l1 = 0, cur = 0, cur_w = 0, cur_h = 0;
+   if (!native_cdm_mips_plan(screen, res, first, last,
+                             &even_cnt, &side_l1, &cur, &cur_w, &cur_h))
+      return -ENOTSUP;
+   unsigned tail_cnt = last - cur;
+   if (!native_prepare_mip_cdm(screen))
+      return -ENOTSUP;
+
+   const unsigned slot = screen->copy_next;
+   if (!native_wait_copy_slot(screen, slot))
+      return -EIO;
+   if (!native_submit_draws_locked(screen) || !native_materialize_clear(screen, res))
+      return -EIO;
+
+   struct native_mip_cdm_slot *cmd = (struct native_mip_cdm_slot *)((uint8_t *)screen->mip_cdm_cmds.map + slot * page_size);
+   uint64_t cmd_va = screen->mip_cdm_cmds.address + (uint64_t)slot * page_size;
+   uint64_t base_addr = native_image_address(res);
+   unsigned morton_grid[2] = {1, 1};
+
+   if (even_cnt) {
+      uint64_t src_addr = base_addr + native_image_offset(res, first, 0);
+      cmd->morton_desc[0] = (uint32_t)src_addr;
+      cmd->morton_desc[1] = (uint32_t)(src_addr >> 32);
+      for (unsigned i = 0; i < 5; i++) {
+         uint64_t dst_addr = i < even_cnt ? base_addr + native_image_offset(res, first + 1 + i, 0) : 0;
+         cmd->morton_desc[2 + i * 2] = (uint32_t)dst_addr;
+         cmd->morton_desc[3 + i * 2] = (uint32_t)(dst_addr >> 32);
+      }
+      cmd->morton_desc[12] = even_cnt;
+      cmd->morton_desc[13] = util_logbase2(side_l1 >> 4);
+      unsigned l1_w = u_minify(res->base.width0, first + 1);
+      unsigned l1_h = u_minify(res->base.height0, first + 1);
+      morton_grid[0] = DIV_ROUND_UP(l1_w, 16);
+      morton_grid[1] = DIV_ROUND_UP(l1_h, 16);
+   }
+
+   unsigned odd_cnt = 0;
+   unsigned odd_groups[PVR_NATIVE_CDM_MIP_MAX_ODD] = {1, 1, 1};
+   unsigned rem_tail = 0;
+
+   if (tail_cnt) {
+      unsigned src_side = 1;
+      size_t src_off = native_mip_layout(&res->base, cur, &src_side);
+      uint64_t src_addr = base_addr + src_off;
+      unsigned src_w = cur_w, src_h = cur_h;
+      for (unsigned k = 0; k < tail_cnt; k++) {
+         unsigned lvl = cur + 1 + k;
+         unsigned dst_side = 1;
+         size_t dst_off = native_mip_layout(&res->base, lvl, &dst_side);
+         uint64_t dst_addr = base_addr + dst_off;
+         unsigned dw = u_minify(res->base.width0, lvl);
+         unsigned dh = u_minify(res->base.height0, lvl);
+         uint32_t *e = &cmd->tail_params[k * 8];
+         e[0] = (uint32_t)dst_addr;
+         e[1] = (uint32_t)(dst_addr >> 32);
+         e[2] = dw;
+         e[3] = dh;
+         e[4] = util_logbase2(dst_side);
+         e[5] = dw > 1 ? (uint32_t)((1ULL << 32) / dw + 1) : 0;
+         e[6] = dh > 1 ? (uint32_t)((1ULL << 32) / dh + 1) : 0;
+         e[7] = 0;
+      }
+      uint64_t params_va = cmd_va + offsetof(struct native_mip_cdm_slot, tail_params);
+      /* Peel leading odd levels larger than 256 px into multi-WG parallel dispatches
+       * so single-WG tail only handles small levels (<=256 px, 100% in on-chip shmem). */
+      while (odd_cnt < PVR_NATIVE_CDM_MIP_MAX_ODD && odd_cnt < tail_cnt) {
+         uint32_t *e = &cmd->tail_params[odd_cnt * 8];
+         unsigned dw = e[2], dh = e[3];
+         if ((uint64_t)dw * dh <= 256u)
+            break;
+         uint64_t p_va = params_va + (uint64_t)odd_cnt * 8u * sizeof(uint32_t);
+         cmd->odd_desc[odd_cnt][0] = (uint32_t)src_addr;
+         cmd->odd_desc[odd_cnt][1] = (uint32_t)(src_addr >> 32);
+         cmd->odd_desc[odd_cnt][2] = src_w;
+         cmd->odd_desc[odd_cnt][3] = src_h;
+         cmd->odd_desc[odd_cnt][4] = (uint32_t)p_va;
+         cmd->odd_desc[odd_cnt][5] = (uint32_t)(p_va >> 32);
+         cmd->odd_desc[odd_cnt][6] = 0x80000001u;
+         cmd->odd_desc[odd_cnt][7] = util_logbase2(src_side);
+         odd_groups[odd_cnt] = DIV_ROUND_UP(dw * dh, 32u);
+         src_addr = (uint64_t)e[0] | ((uint64_t)e[1] << 32);
+         src_w = dw;
+         src_h = dh;
+         src_side = 1u << e[4];
+         odd_cnt++;
+      }
+      rem_tail = tail_cnt - odd_cnt;
+      if (rem_tail) {
+         uint64_t p_va = params_va + (uint64_t)odd_cnt * 8u * sizeof(uint32_t);
+         cmd->tail_desc[0] = (uint32_t)src_addr;
+         cmd->tail_desc[1] = (uint32_t)(src_addr >> 32);
+         cmd->tail_desc[2] = src_w;
+         cmd->tail_desc[3] = src_h;
+         cmd->tail_desc[4] = (uint32_t)p_va;
+         cmd->tail_desc[5] = (uint32_t)(p_va >> 32);
+         cmd->tail_desc[6] = rem_tail;
+         cmd->tail_desc[7] = util_logbase2(src_side);
+      }
+   }
+
+   pvr_native_cdm_mip_encode(&screen->mip_cdm, slot, morton_grid, even_cnt > 0,
+                             odd_cnt, odd_groups, rem_tail > 0, cmd->stream);
+
+   uint32_t dependency = native_render_tail_sync(screen);
+   uint32_t completion = screen->copy_slots[slot].sync;
+   atomic_thread_fence(memory_order_release);
+   int ret = pvr_native_cdm_submit(screen->fd, &screen->info, &screen->cdm[NATIVE_PRIORITY_NORMAL],
+                                   cmd_va, screen->render.border.address,
+                                   MAX2(screen->mip_cdm.max_shared_dwords, 8), dependency, completion);
+   if (ret)
+      return ret;
+
+   res->gpu_accessed = true;
+   bool prev_mip = !screen->copy_is_tail ||
+                   screen->copy_slots[native_last_copy_slot(screen)].private_mip_after_render;
+   screen->copy_slots[slot].private_mip_after_render =
+      dependency && prev_mip && !screen->timestamp_tail &&
+      !screen->order_next_render_after_tail;
+   native_clear_timestamp_tail(screen);
+   screen->copy_slots[slot].pending = true;
+   screen->copy_next = (slot + 1) % ARRAY_SIZE(screen->copy_slots);
+   screen->copy_is_tail = true;
+   return 0;
+}
+
 struct native_mip_transfer_data {
    _Alignas(16) struct pvr_native_pixel_program pixel;
    _Alignas(16) uint32_t shared[PVR_NATIVE_TEXTURE_STATE_DWORDS + 4];
@@ -14303,7 +14900,8 @@ struct native_mip_transfer_data {
 };
 
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
-                                       unsigned first, unsigned last, unsigned fixed_from)
+                                       unsigned first, unsigned last, unsigned fixed_from,
+                                       bool force_async)
 {
    static_assert(mip_data_offset + max_mip_transfers * sizeof(struct native_mip_transfer_data) <= page_size,
                  "Mipmap transfer data must fit in the transfer PDS page");
@@ -14311,12 +14909,13 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
        first >= last || last - first > max_mip_transfers)
       return -ENOTSUP;
 
-   bool async = fixed_from < last;
+   bool need_fixed = fixed_from < last;
+   bool async = need_fixed || force_async;
    const unsigned shader_offset[] = {program_offset + mip_shader_offset, mip_program_offset};
    const uint64_t cpu_map = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
-   if (async && screen->fixed_mip_unavailable)
+   if (need_fixed && screen->fixed_mip_unavailable)
       return -ENOTSUP;
-   for (unsigned mode = 0; mode <= (unsigned)async; mode++) {
+   for (unsigned mode = 0; mode <= (unsigned)need_fixed; mode++) {
       if (screen->mip_shader_ready[mode])
          continue;
       pco_shader *shader = pvr_native_compile_color_scale(screen->compiler, mode);
@@ -14503,7 +15102,7 @@ static bool native_blit_mipmap(struct pipe_context *base, struct native_resource
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
-   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level, last_level);
+   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level, last_level, false);
    if (transfer != -ENOTSUP) {
       if (transfer)
          screen->lost = true;
@@ -15036,9 +15635,12 @@ static bool native_draw_unfilled(struct native_context *ctx, const struct pipe_d
    for (unsigned i = 0; i < PVR_NATIVE_UBO_COUNT; i++) {
       const struct native_uniform_buffer *binding = &ctx->vertex_ubos[i];
       const struct native_resource *resource = (const struct native_resource *)binding->buffer;
-      if (resource)
+      if (resource) {
+         const uint8_t *base = (resource->cpu_const_shadow && native_cpu_only_constants(resource))
+                               ? resource->cpu_const_shadow : (const uint8_t *)resource->bo.map;
          draw_set_mapped_constant_buffer(software, MESA_SHADER_VERTEX, i + 1,
-            (const uint8_t *)resource->bo.map + binding->offset, binding->size);
+            base + binding->offset, binding->size);
+      }
    }
    if (!native_unfilled_bind_textures(ctx, software, textures)) {
       ok = false;
@@ -16115,6 +16717,74 @@ static enum pipe_reset_status native_get_reset_status(struct pipe_context *base)
    return lost ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
 }
 
+#ifdef _WIN32
+/*
+ * On Windows, desktop shell processes (explorer.exe, StartMenuExperienceHost,
+ * TextInputHost, SearchHost) destroy their D3D11 device on DEVICE_REMOVED but
+ * frequently keep the old IDXGIAdapter / pipe_screen alive forever. Purge all
+ * screen-internal BO caches and render/compute arenas immediately once the
+ * adapter is lost so their CPU mappings enter pvr_native_wddm's dead-map queue
+ * and are reclaimed by \SunxiGpuOrphanVaultV1 on the next live adapter open.
+ * Idempotent with native_screen_destroy().
+ */
+static void native_purge_lost_screen(struct native_screen *screen)
+{
+   struct pipe_resource *rb[ARRAY_SIZE(screen->readback_cache)] = {0};
+   mtx_lock(&screen->mutex);
+   screen->lost = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->readback_cache); i++) {
+      rb[i] = screen->readback_cache[i];
+      screen->readback_cache[i] = NULL;
+   }
+   mtx_unlock(&screen->mutex);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rb); i++)
+      pipe_resource_reference(&rb[i], NULL);
+
+   mtx_lock(&screen->mutex);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->retired_textures); i++) {
+      struct native_retired_texture *retired = &screen->retired_textures[i];
+      if (!retired->bo.handle)
+         continue;
+      if (retired->clear)
+         util_queue_fence_wait(&retired->clear->done);
+      native_drop_retired_texture_locked(screen, retired);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->idle_upload); i++) {
+      if (screen->idle_upload[i].bo.handle) {
+         if (screen->idle_upload[i].fence_fd >= 0) {
+            close(screen->idle_upload[i].fence_fd);
+            screen->idle_upload[i].fence_fd = -1;
+         }
+         pvr_native_bo_destroy(screen->fd, screen->vm, &screen->idle_upload[i].bo);
+         screen->idle_upload[i].bo = (struct pvr_native_bo){0};
+      }
+   }
+   native_compute_free_buffer(screen, &screen->idle_timestamp_page);
+   native_compute_free_buffer(screen, &screen->box_cache.bo);
+   native_compute_free_buffer(screen, &screen->filter_cache.bo);
+   native_compute_free_buffer(screen, &screen->vertex_spill.bo);
+   native_compute_free_buffer(screen, &screen->fragment_spill.bo);
+   native_compute_free_buffer(screen, &screen->geometry_spill.bo);
+   native_compute_free_buffer(screen, &screen->vertex_scratch.bo);
+   native_compute_free_buffer(screen, &screen->geometry_scratch.bo);
+   native_compute_free_buffer(screen, &screen->fragment_scratch.bo);
+   native_render_fini(screen);
+   native_compute_fini(screen);
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->color_scratch);
+   screen->color_scratch = (struct pvr_native_bo){0};
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->snapshot.bo);
+   screen->snapshot.bo = (struct pvr_native_bo){0};
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->culled_indices); i++) {
+      pvr_native_bo_destroy(screen->fd, screen->vm, &screen->culled_indices[i]);
+      screen->culled_indices[i] = (struct pvr_native_bo){0};
+   }
+   pvr_native_bo_destroy(screen->fd, screen->vm, &screen->vertex_cache.bo);
+   screen->vertex_cache.bo = (struct pvr_native_bo){0};
+   mtx_unlock(&screen->mutex);
+}
+#endif
+
 static void native_context_destroy(struct pipe_context *base)
 {
    struct native_context *ctx = (struct native_context *)base;
@@ -16193,6 +16863,11 @@ static void native_context_destroy(struct pipe_context *base)
    if (ctx->gs_primconvert)
       util_primconvert_destroy(ctx->gs_primconvert);
    u_upload_destroy(base->stream_uploader);
+#endif
+#ifdef _WIN32
+   struct native_screen *lost_screen = (struct native_screen *)base->screen;
+   if (lost_screen && (lost_screen->lost || pvr_native_os_probe_removed(lost_screen->fd)))
+      native_purge_lost_screen(lost_screen);
 #endif
    free(ctx);
 }
@@ -16463,6 +17138,11 @@ static void native_screen_destroy(struct pipe_screen *base)
    native_finish_draws_locked(screen);
    for (unsigned i = 0; i < ARRAY_SIZE(screen->readback_cache); i++)
       pipe_resource_reference(&screen->readback_cache[i], NULL);
+   if (screen->draw_copy) {
+      native_color_blit_fini(screen->draw_copy);
+      free(screen->draw_copy);
+      screen->draw_copy = NULL;
+   }
    native_compute_fini(screen);
    slab_destroy_parent(&screen->transfer_pool);
    free(screen->idle_buffer_transfer);
@@ -16712,6 +17392,13 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->max_shader_buffer_size = INT_MAX;
    caps->occlusion_query = visibility->size != 0;
    caps->conditional_render = caps->occlusion_query;
+   caps->conditional_render_inverted = caps->conditional_render;
+   caps->texture_barrier = true;
+   caps->texture_query_samples = true;
+   caps->polygon_offset_clamp = true;
+   caps->fs_fine_derivative = true;
+   caps->shader_group_vote = true;
+   caps->gl_spirv = true;
    /* Keep polygon boundaries available to the unfilled draw stage. */
    caps->supported_prim_modes = native_hw_prims | native_legacy_prims |
                                 BITFIELD_BIT(MESA_PRIM_PATCHES);
@@ -16719,6 +17406,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->primitive_restart = true;
    caps->primitive_restart_fixed_index = true;
    caps->vs_instanceid = true;
+   caps->start_instance = true;
    caps->vertex_element_instance_divisor = true;
    /* Alpha testing uses the state tracker's shader lowering. */
    caps->alpha_test = false;
@@ -16730,7 +17418,9 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->texture_swizzle = true;
    caps->seamless_cube_map = true;
    caps->texture_half_float_linear = true;
+   caps->texture_mirror_clamp_to_edge = true;
    caps->fragment_shader_texture_lod = true;
+   caps->texture_query_lod = true;
    caps->dest_surface_srgb_control = true;
    caps->mixed_framebuffer_sizes = true;
    caps->npot_textures = true;
@@ -16746,8 +17436,10 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->max_texture_cube_levels = 14;
    caps->max_texture_array_layers = PVR_NATIVE_TEXTURE_ARRAY_LAYERS;
    caps->max_render_targets = PVR_NATIVE_COLOR_ATTACHMENTS;
-   caps->glsl_feature_level = 330;
-   caps->glsl_feature_level_compatibility = 330;
+   caps->glsl_feature_level = 410;
+   caps->glsl_feature_level_compatibility = 410;
+   caps->doubles = true;
+   caps->int64 = true;
    caps->query_timestamp = native_get_timestamp(&screen->base) != 0;
    if (caps->query_timestamp)
       screen->base.get_timestamp = native_get_timestamp;
@@ -16795,6 +17487,10 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    screen->nir_options.io_options |= nir_io_use_frag_result_dual_src_blend;
    screen->nir_options.lower_uniforms_to_ubo = true;
    screen->nir_options.lower_ffract = false;
+   screen->nir_options.lower_doubles_options =
+      nir_lower_fp64_full_software |
+      nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq |
+      nir_lower_dceil | nir_lower_ddiv | nir_lower_dsub | nir_lower_dmod;
    screen->base.nir_options[MESA_SHADER_VERTEX] = &screen->nir_options;
    screen->base.nir_options[MESA_SHADER_FRAGMENT] = &screen->nir_options;
    screen->base.nir_options[MESA_SHADER_COMPUTE] = &screen->nir_options;
@@ -16812,11 +17508,16 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    const unsigned pds_instances = PVR_GET_FEATURE_VALUE(&screen->info, max_instances_per_pds_task, 32);
    const unsigned max_threads =
       rogue_get_compute_max_work_group_size(&screen->info) > 256 && usc_slots * pds_instances >= 256 ? 256 : 128;
+   screen->hw_max_threads = max_threads;
    struct pipe_compute_caps *compute = (struct pipe_compute_caps *)&screen->base.compute_caps;
+   /* Expose 1024-thread workgroups and 32 KiB shared memory so OpenGL
+    * GL_ARB_compute_shader and GL_ARB_ES3_1_compatibility are enabled;
+    * native_create_compute_state lowers >hw_max_threads workgroups via
+    * nir_lower_workgroup_size and pco spills >16 KiB shmem to global memory. */
    *compute = (struct pipe_compute_caps){
       .address_bits = 40, .grid_dimension = 3,
-      .max_grid_size = {65535, 65535, 65535}, .max_block_size = {max_threads, max_threads, 64},
-      .max_threads_per_block = max_threads, .max_local_size = 16 * 1024,
+      .max_grid_size = {65535, 65535, 65535}, .max_block_size = {1024, 1024, 64},
+      .max_threads_per_block = 1024, .max_local_size = 32 * 1024,
    };
    struct pipe_shader_caps *cs = (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
    *cs = (struct pipe_shader_caps){
@@ -16905,14 +17606,21 @@ bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *
        src->nr_samples > 1 || dst->width0 != src->width0 || dst->height0 != src->height0)
       return false;
    struct native_screen *screen = (struct native_screen *)ctx->screen;
-   struct native_context copy;
-   if (!native_color_blit_init(ctx, &copy, false))
+   if (!native_ensure_draw_copy(ctx, screen))
       return false;
    mtx_lock(&screen->mutex);
+   /* Caller exports a fence right after this copy and waits on it before any
+    * external consumer reads dst, so this write need not force the next
+    * END_OF_FRAME flush to drain the GPU synchronously. */
+   const bool was_unpublished = screen->unpublished_writes;
+   struct native_context *copy = screen->draw_copy;
    bool copied = !screen->lost && native_submit_draws_locked(screen) &&
-                 native_color_blit_locked(screen, &copy, dst, src, false) && native_submit_draws_locked(screen);
+                 native_color_blit_locked(screen, copy, dst, src, false) && native_submit_draws_locked(screen);
+   copy->color[0] = NULL;
+   copy->fragment_samplers = (struct native_sampler_bindings){0};
+   if (copied && !was_unpublished)
+      screen->unpublished_writes = false;
    mtx_unlock(&screen->mutex);
-   native_color_blit_fini(&copy);
    return copied;
 }
 

@@ -292,6 +292,7 @@ static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays
             bool fetch_ms = tex->op == nir_texop_txf_ms;
             bool samples = tex->op == nir_texop_texture_samples;
             bool query = size || levels || samples;
+            bool query_lod = tex->op == nir_texop_lod;
             bool lod = tex->op == nir_texop_txl || (fetch && !buffer) ||
                        (size && !multisample && !buffer);
             bool bias = tex->op == nir_texop_txb;
@@ -302,7 +303,7 @@ static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays
             int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
             unsigned coords = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
             if ((tex->op != nir_texop_tex && !lod && !bias && !gradients && !query &&
-                 !gather && !fetch_ms && !fetch) ||
+                 !query_lod && !gather && !fetch_ms && !fetch) ||
                 (buffer && !fetch && !size) ||
                 (multisample && !fetch_ms && !size && !samples) ||
                 (!multisample && (fetch_ms || samples)) ||
@@ -315,11 +316,11 @@ static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays
                 (tex->is_array && (!multisample && tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
                                    tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
                                    tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)) ||
-                tex->is_sparse || (!query && tex->is_shadow != (comparator >= 0)) ||
+                tex->is_sparse || (!query && !query_lod && tex->is_shadow != (comparator >= 0)) ||
                 (fetch && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) ||
-                (query && (offset >= 0 || projector >= 0 || comparator >= 0)) ||
+                ((query || query_lod) && (offset >= 0 || projector >= 0 || comparator >= 0)) ||
                 tex->texture_index >= PVR_NATIVE_SAMPLERS || tex->sampler_index != tex->texture_index ||
-                (!query && tex->coord_components != coords + tex->is_array) ||
+                (!query && tex->coord_components != coords + (query_lod ? 0 : tex->is_array)) ||
                 (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
                  tex->dest_type != nir_type_uint32) ||
                 tex->num_srcs != (unsigned)!query + (lod || bias || fetch_ms) + 2 * gradients +
@@ -856,6 +857,52 @@ struct native_constants {
    const struct pvr_native_constant_stage *specialized;
 };
 
+static nir_mem_access_size_align
+native_ubo_64bit_access_size(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+                             uint32_t align_mul, uint32_t align_offset,
+                             bool offset_is_const, enum gl_access_qualifier access,
+                             const void *data)
+{
+   return (nir_mem_access_size_align){
+      .num_components = bit_size < 32 ? 1 : MIN2(4, bytes / 4),
+      .bit_size = 32,
+      .align = 4,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+static void native_lower_64bit_ubo(nir_shader *nir)
+{
+   if (!nir)
+      return;
+   bool has_non32_ubo = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo && intr->def.bit_size != 32) {
+               has_non32_ubo = true;
+               break;
+            }
+         }
+         if (has_non32_ubo)
+            break;
+      }
+      if (has_non32_ubo)
+         break;
+   }
+   if (!has_non32_ubo)
+      return;
+   const nir_lower_mem_access_bit_sizes_options opts = {
+      .callback = native_ubo_64bit_access_size,
+      .modes = nir_var_mem_ubo,
+   };
+   if (nir_lower_mem_access_bit_sizes(nir, &opts))
+      nir_opt_constant_folding(nir);
+}
+
 static uint32_t native_ubo_mask(nir_shader *shader, bool default_in_memory)
 {
    uint32_t mask = 0;
@@ -1260,6 +1307,7 @@ static void native_finish_graphics_stage(pco_shader *compiled, void *owner)
 
 static pco_shader *encode_internal_fragment(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   native_lower_64bit_ubo(nir);
    pco_preprocess_nir(ctx, nir);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
@@ -2849,6 +2897,8 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          rt->rgb.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA && rt->alpha.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA;
    }
    f.fs.native_pixel_merge_safe = native_pixel_merge_safe(frag);
+   native_lower_64bit_ubo(vert);
+   native_lower_64bit_ubo(frag);
    if (vertex_constant_dwords || vert->info.num_ubos)
       nir_opt_constant_folding(vert);
    if (fragment_constant_dwords || frag->info.num_ubos)
@@ -3036,6 +3086,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          .ubo_base = descriptor_base, .ubos = geometry_ubos,
          .valid = true, .default_in_memory = true,
       };
+      native_lower_64bit_ubo(geom);
       nir_shader_intrinsics_pass(geom, lower_constants, nir_metadata_none, &gs_constants);
       if (!gs_constants.valid) {
          ralloc_free(scratch);
@@ -3406,6 +3457,7 @@ pvr_native_compile_compute(pco_ctx *ctx, const nir_shader *shader,
       ralloc_free(nir);
       return NULL;
    }
+   native_lower_64bit_ubo(nir);
    pco_preprocess_nir(ctx, nir);
    nir_opt_constant_folding(nir);
    native_prepare_indexed_ubos(nir, &state);
@@ -3464,4 +3516,418 @@ pvr_native_compile_compute(pco_ctx *ctx, const nir_shader *shader,
    else
       ralloc_free(nir);
    return compiled;
+}
+
+static nir_def *
+native_nir_spread10(nir_builder *b, nir_def *v)
+{
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ffu);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0fu);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333u);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555u);
+   return v;
+}
+
+static nir_def *
+native_nir_morton_2d(nir_builder *b, nir_def *x, nir_def *y, nir_def *side_log2)
+{
+   nir_def *side = nir_ishl(b, nir_imm_int(b, 1), side_log2);
+   nir_def *mask = nir_iadd_imm(b, side, -1);
+   nir_def *block = nir_ushr(b, nir_ior(b, x, y), side_log2);
+   nir_def *sx = native_nir_spread10(b, nir_iand(b, x, mask));
+   nir_def *sy = native_nir_spread10(b, nir_iand(b, y, mask));
+   return nir_iadd(b, nir_ishl(b, block, nir_ishl_imm(b, side_log2, 1)),
+                      nir_ior(b, nir_ishl_imm(b, sx, 1), sy));
+}
+
+static nir_def *
+native_nir_avg4_rgba8(nir_builder *b, nir_def *p0, nir_def *p1, nir_def *p2, nir_def *p3)
+{
+   nir_def *even = nir_imm_int(b, 0x00ff00ffu);
+   nir_def *rb = nir_iadd(b,
+                          nir_iadd(b, nir_iand(b, p0, even), nir_iand(b, p1, even)),
+                          nir_iadd(b, nir_iand(b, p2, even), nir_iand(b, p3, even)));
+   nir_def *ga = nir_iadd(b,
+                          nir_iadd(b, nir_iand(b, nir_ushr_imm(b, p0, 8), even),
+                                      nir_iand(b, nir_ushr_imm(b, p1, 8), even)),
+                          nir_iadd(b, nir_iand(b, nir_ushr_imm(b, p2, 8), even),
+                                      nir_iand(b, nir_ushr_imm(b, p3, 8), even)));
+   nir_def *lo = nir_iand(b, nir_ushr_imm(b, nir_iadd_imm(b, rb, 0x00020002u), 2), even);
+   nir_def *hi = nir_iand_imm(b, nir_ishl_imm(b, nir_iadd_imm(b, ga, 0x00020002u), 6), 0xff00ff00u);
+   return nir_ior(b, lo, hi);
+}
+
+static pco_shader *
+native_compile_internal_compute(pco_ctx *ctx, nir_shader *nir, unsigned shared_regs)
+{
+   pco_data data = {0};
+   data.common.shareds = shared_regs;
+   native_lower_64bit_ubo(nir);
+   pco_preprocess_nir(ctx, nir);
+   pco_lower_nir(ctx, nir, &data);
+   pco_postprocess_nir(ctx, nir, &data);
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX))
+      reserve(&data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX], &data.common.vtxins, 1);
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID)) {
+      data.common.coeffs = ALIGN_POT(data.common.coeffs, 2);
+      reserve(&data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID], &data.common.coeffs, 3);
+   }
+   reserve(&data.cs.shmem, &data.common.coeffs, DIV_ROUND_UP(nir->info.shared_size, 4));
+   data.cs.zero_shmem = nir->info.zero_initialize_shared_memory;
+   pco_shader *shader = pco_compile_shader(ctx, nir, &data, NULL);
+   if (shader)
+      ralloc_steal(shader, nir);
+   else
+      ralloc_free(nir);
+   return shader;
+}
+
+pco_shader *
+pvr_native_compile_barrier_init(pco_ctx *ctx, const struct _pco_cs_data *shared,
+                                unsigned first_dword)
+{
+   pco_data data = {
+      .cs.shmem = shared->shmem,
+   };
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, pco_nir_options(),
+                                                  "init mip barrier counters");
+   for (unsigned u = first_dword; u < shared->shmem.count; u++)
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_imm_int(&b, u * sizeof(uint32_t)),
+                       .write_mask = 1, .align_mul = 4);
+   nir_jump(&b, nir_jump_return);
+
+   pco_preprocess_nir(ctx, b.shader);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   pco_shader *shader = pco_compile_shader(ctx, b.shader, &data, NULL);
+   if (shader)
+      ralloc_steal(shader, b.shader);
+   else
+      ralloc_free(b.shader);
+   return shader;
+}
+
+/* Reduce up to 5 even-dimension twiddled RGBA8/BGRA8 mip levels in one
+ * compute dispatch using a 32-thread (1 USC slot, lockstep SIMT) workgroup:
+ * zero hardware mutex barriers, zero coeff-init task, 16 WGs/cluster, and
+ * coalesced vec4/vec2 global stores.
+ * Shared registers: [0..1] src, [2..11] dst1..dst5, [12] num_levels (1..5),
+ * [13] tile_side_log2 = log2(side_L1 / 16). */
+pco_shader *
+pvr_native_compile_mip_morton(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, pco_nir_options(),
+                                                  "PowerVR mip morton 5-level 32t");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 84 * 4;
+
+   nir_def *wg = nir_load_workgroup_id(&b);
+   nir_def *t = nir_load_local_invocation_index(&b);
+   nir_def *src_addr = nir_load_preamble(&b, 2, 32, .base = 0);
+   nir_def *dst1 = nir_load_preamble(&b, 2, 32, .base = 2);
+   nir_def *num_levels = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *tile_side_log2 = nir_load_preamble(&b, 1, 32, .base = 13);
+
+   nir_def *tile_idx = native_nir_morton_2d(&b, nir_channel(&b, wg, 0), nir_channel(&b, wg, 1),
+                                            tile_side_log2);
+
+   /* Each of the 32 threads produces 2 groups of 4 L1 pixels (= 8 L1 pixels)
+    * and reduces each group directly in registers into 2 L2 pixels.
+    * Process one vec4 load at a time to keep temp count <= 29 for high USC occupancy. */
+   nir_def *l2_px[2];
+   for (unsigned g = 0; g < 2; g++) {
+      nir_def *l1_base = nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 8),
+                                      nir_iadd_imm(&b, nir_ishl_imm(&b, t, 3), g * 4));
+      nir_def *a[4];
+      for (unsigned q = 0; q < 4; q++) {
+         nir_def *off0 = nir_ishl_imm(&b, nir_iadd_imm(&b, l1_base, q), 4);
+         nir_def *addr0 = nir_uadd64_32(&b, nir_channel(&b, src_addr, 0),
+                                            nir_channel(&b, src_addr, 1), off0);
+         nir_def *v = nir_load_global_2x32(&b, 4, 32, addr0, .align_mul = 16);
+         a[q] = native_nir_avg4_rgba8(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1),
+                                          nir_channel(&b, v, 2), nir_channel(&b, v, 3));
+      }
+      nir_def *addr1 = nir_uadd64_32(&b, nir_channel(&b, dst1, 0), nir_channel(&b, dst1, 1),
+                                         nir_ishl_imm(&b, l1_base, 2));
+      nir_store_global_2x32(&b, nir_vec4(&b, a[0], a[1], a[2], a[3]), addr1,
+                            .write_mask = 0xf, .align_mul = 16);
+      l2_px[g] = native_nir_avg4_rgba8(&b, a[0], a[1], a[2], a[3]);
+   }
+
+   /* Level 2: 64 pixels per tile (2 per thread, coalesced vec2 store). */
+   nir_push_if(&b, nir_uge_imm(&b, num_levels, 2));
+   {
+      nir_def *dst2 = nir_load_preamble(&b, 2, 32, .base = 4);
+      nir_def *l2_idx = nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 6), nir_ishl_imm(&b, t, 1));
+      nir_def *addr2 = nir_uadd64_32(&b, nir_channel(&b, dst2, 0), nir_channel(&b, dst2, 1),
+                                         nir_ishl_imm(&b, l2_idx, 2));
+      nir_store_global_2x32(&b, nir_vec2(&b, l2_px[0], l2_px[1]), addr2,
+                            .write_mask = 0x3, .align_mul = 8);
+
+      /* Levels 3..5 via 84-dword on-chip shmem (lockstep 32-thread slot). */
+      nir_push_if(&b, nir_uge_imm(&b, num_levels, 3));
+      {
+         nir_store_shared(&b, l2_px[0], nir_ishl_imm(&b, nir_ishl_imm(&b, t, 1), 2),
+                          .write_mask = 1, .align_mul = 4);
+         nir_store_shared(&b, l2_px[1], nir_ishl_imm(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, t, 1), 1), 2),
+                          .write_mask = 1, .align_mul = 4);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+         nir_push_if(&b, nir_ult_imm(&b, t, 16));
+         {
+            nir_def *q3 = nir_load_shared(&b, 4, 32, nir_ishl_imm(&b, t, 4), .align_mul = 16);
+            nir_def *p3 = native_nir_avg4_rgba8(&b, nir_channel(&b, q3, 0), nir_channel(&b, q3, 1),
+                                                    nir_channel(&b, q3, 2), nir_channel(&b, q3, 3));
+            nir_def *dst3 = nir_load_preamble(&b, 2, 32, .base = 6);
+            nir_def *idx3 = nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 4), t);
+            nir_def *addr3 = nir_uadd64_32(&b, nir_channel(&b, dst3, 0), nir_channel(&b, dst3, 1),
+                                               nir_ishl_imm(&b, idx3, 2));
+            nir_store_global_2x32(&b, p3, addr3, .write_mask = 1, .align_mul = 4);
+            nir_store_shared(&b, p3, nir_ishl_imm(&b, nir_iadd_imm(&b, t, 64), 2),
+                             .write_mask = 1, .align_mul = 4);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_push_if(&b, nir_uge_imm(&b, num_levels, 4));
+         {
+            nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+            nir_push_if(&b, nir_ult_imm(&b, t, 4));
+            {
+               nir_def *off4 = nir_ishl_imm(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, t, 2), 64), 2);
+               nir_def *q4 = nir_load_shared(&b, 4, 32, off4, .align_mul = 16);
+               nir_def *p4 = native_nir_avg4_rgba8(&b, nir_channel(&b, q4, 0), nir_channel(&b, q4, 1),
+                                                       nir_channel(&b, q4, 2), nir_channel(&b, q4, 3));
+               nir_def *dst4 = nir_load_preamble(&b, 2, 32, .base = 8);
+               nir_def *idx4 = nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 2), t);
+               nir_def *addr4 = nir_uadd64_32(&b, nir_channel(&b, dst4, 0), nir_channel(&b, dst4, 1),
+                                                  nir_ishl_imm(&b, idx4, 2));
+               nir_store_global_2x32(&b, p4, addr4, .write_mask = 1, .align_mul = 4);
+               nir_store_shared(&b, p4, nir_ishl_imm(&b, nir_iadd_imm(&b, t, 80), 2),
+                                .write_mask = 1, .align_mul = 4);
+            }
+            nir_pop_if(&b, NULL);
+
+            nir_push_if(&b, nir_uge_imm(&b, num_levels, 5));
+            {
+               nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+               nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+               {
+                  nir_def *q5 = nir_load_shared(&b, 4, 32, nir_imm_int(&b, 80 * 4), .align_mul = 16);
+                  nir_def *p5 = native_nir_avg4_rgba8(&b, nir_channel(&b, q5, 0), nir_channel(&b, q5, 1),
+                                                          nir_channel(&b, q5, 2), nir_channel(&b, q5, 3));
+                  nir_def *dst5 = nir_load_preamble(&b, 2, 32, .base = 10);
+                  nir_def *addr5 = nir_uadd64_32(&b, nir_channel(&b, dst5, 0), nir_channel(&b, dst5, 1),
+                                                     nir_ishl_imm(&b, tile_idx, 2));
+                  nir_store_global_2x32(&b, p5, addr5, .write_mask = 1, .align_mul = 4);
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   return native_compile_internal_compute(ctx, b.shader, 14);
+}
+
+static nir_def *
+native_nir_udiv_rcp(nir_builder *b, nir_def *num, nir_def *den, nir_def *rcp)
+{
+   /* Exact for 2 <= den <= 512 and num < 262144 when rcp = (1ULL<<32)/den + 1. */
+   return nir_bcsel(b, nir_ieq_imm(b, den, 1), num, nir_umul_high(b, num, rcp));
+}
+
+static nir_def *
+native_nir_mip_coord_1d(nir_builder *b, nir_def *pixel, nir_def *src_dim,
+                        nir_def *dst_dim, nir_def *rcp_dst)
+{
+   nir_def *odd = nir_imul(b, nir_iand_imm(b, src_dim, 1),
+                              nir_iadd_imm(b, nir_ishl_imm(b, pixel, 1), 1));
+   nir_def *num = nir_iadd(b, nir_ishl_imm(b, odd, 7), nir_ushr_imm(b, dst_dim, 1));
+   nir_def *delta = native_nir_udiv_rcp(b, num, dst_dim, rcp_dst);
+   nir_def *fixed = nir_iadd(b, nir_iadd_imm(b, nir_ishl_imm(b, pixel, 9), 128), delta);
+   return nir_bcsel(b, nir_ieq_imm(b, src_dim, 1), nir_imm_int(b, 0), fixed);
+}
+
+static nir_def *
+native_nir_filter_rgba8(nir_builder *b, nir_def *tl, nir_def *tr, nir_def *bl, nir_def *br,
+                        nir_def *fx, nir_def *fy)
+{
+   nir_def *ifx = nir_isub_imm(b, 256, fx);
+   nir_def *ify = nir_isub_imm(b, 256, fy);
+   nir_def *out = nir_imm_int(b, 0);
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *c_tl = nir_iand_imm(b, c ? nir_ushr_imm(b, tl, c * 8) : tl, 255);
+      nir_def *c_tr = nir_iand_imm(b, c ? nir_ushr_imm(b, tr, c * 8) : tr, 255);
+      nir_def *c_bl = nir_iand_imm(b, c ? nir_ushr_imm(b, bl, c * 8) : bl, 255);
+      nir_def *c_br = nir_iand_imm(b, c ? nir_ushr_imm(b, br, c * 8) : br, 255);
+      nir_def *lo = nir_iadd(b, nir_imul(b, c_tl, ifx), nir_imul(b, c_tr, fx));
+      nir_def *hi = nir_iadd(b, nir_imul(b, c_bl, ifx), nir_imul(b, c_br, fx));
+      nir_def *val = nir_ushr_imm(b, nir_iadd_imm(b, nir_iadd(b, nir_imul(b, lo, ify),
+                                                                 nir_imul(b, hi, fy)), 32768), 16);
+      out = nir_ior(b, out, c ? nir_ishl_imm(b, val, c * 8) : val);
+   }
+   return out;
+}
+
+/* Single-workgroup (32-thread lockstep) reducer for all remaining mip levels
+ * (up to 8 levels down to 1x1), matching native_mipmap_mapped_level bit-for-bit.
+ * Levels with dst_w * dst_h <= 256 ping-pong in 512 dwords of on-chip shmem;
+ * larger intermediate odd levels (e.g. 800x600 -> 50x37 -> 25x18) spill cleanly
+ * through SLC-cached global memory so one CDM kick covers all NPOT sizes too.
+ * Shared registers: [0..1] src_addr, [2] cur_w, [3] cur_h,
+ * [4..5] params_addr, [6] num_levels (1..8), [7] src_log2_side. */
+pco_shader *
+pvr_native_compile_mip_tail(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, pco_nir_options(),
+                                                  "PowerVR mip tail multi-level 32t");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512 * 4;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *wg_x = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *src_addr = nir_load_preamble(&b, 2, 32, .base = 0);
+   nir_def *init_w = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *init_h = nir_load_preamble(&b, 1, 32, .base = 3);
+   nir_def *params_addr = nir_load_preamble(&b, 2, 32, .base = 4);
+   nir_def *raw_cnt = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *is_multi = nir_ine_imm(&b, nir_ushr_imm(&b, raw_cnt, 31), 0);
+   nir_def *num_levels = nir_iand_imm(&b, raw_cnt, 0xFF);
+   nir_def *init_log2_side = nir_load_preamble(&b, 1, 32, .base = 7);
+
+   nir_variable *v_k = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+   nir_variable *v_sw = nir_local_variable_create(b.impl, glsl_uint_type(), "sw");
+   nir_variable *v_sh = nir_local_variable_create(b.impl, glsl_uint_type(), "sh");
+   nir_variable *v_src_lo = nir_local_variable_create(b.impl, glsl_uint_type(), "src_lo");
+   nir_variable *v_src_hi = nir_local_variable_create(b.impl, glsl_uint_type(), "src_hi");
+   nir_variable *v_src_log2 = nir_local_variable_create(b.impl, glsl_uint_type(), "src_log2");
+   nir_variable *v_in_shmem = nir_local_variable_create(b.impl, glsl_uint_type(), "in_shmem");
+   nir_variable *v_sbase = nir_local_variable_create(b.impl, glsl_uint_type(), "sbase");
+   nir_variable *v_dbase = nir_local_variable_create(b.impl, glsl_uint_type(), "dbase");
+   nir_store_var(&b, v_k, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, v_sw, init_w, 1);
+   nir_store_var(&b, v_sh, init_h, 1);
+   nir_store_var(&b, v_src_lo, nir_channel(&b, src_addr, 0), 1);
+   nir_store_var(&b, v_src_hi, nir_channel(&b, src_addr, 1), 1);
+   nir_store_var(&b, v_src_log2, init_log2_side, 1);
+   nir_store_var(&b, v_in_shmem, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, v_sbase, nir_imm_int(&b, 256), 1);
+   nir_store_var(&b, v_dbase, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   nir_def *k = nir_load_var(&b, v_k);
+   nir_break_if(&b, nir_uge(&b, k, num_levels));
+
+   nir_def *e_off = nir_ishl_imm(&b, k, 5);
+   nir_def *e_addr = nir_uadd64_32(&b, nir_channel(&b, params_addr, 0),
+                                       nir_channel(&b, params_addr, 1), e_off);
+   nir_def *e0 = nir_load_global_2x32(&b, 4, 32, e_addr, .align_mul = 16);
+   nir_def *e1_addr = nir_uadd64_32(&b, nir_channel(&b, params_addr, 0),
+                                        nir_channel(&b, params_addr, 1), nir_iadd_imm(&b, e_off, 16));
+   nir_def *e1 = nir_load_global_2x32(&b, 4, 32, e1_addr, .align_mul = 16);
+   nir_def *dst_log2_side = nir_channel(&b, e1, 0);
+   nir_def *rcp_dw = nir_channel(&b, e1, 1);
+   nir_def *rcp_dh = nir_channel(&b, e1, 2);
+   nir_def *dst_lo = nir_channel(&b, e0, 0);
+   nir_def *dst_hi = nir_channel(&b, e0, 1);
+   nir_def *dw = nir_channel(&b, e0, 2);
+   nir_def *dh = nir_channel(&b, e0, 3);
+   nir_def *sw = nir_load_var(&b, v_sw);
+   nir_def *sh = nir_load_var(&b, v_sh);
+   nir_def *src_addr_lo = nir_load_var(&b, v_src_lo);
+   nir_def *src_addr_hi = nir_load_var(&b, v_src_hi);
+   nir_def *src_log2_side = nir_load_var(&b, v_src_log2);
+   nir_def *use_global = nir_ieq_imm(&b, nir_load_var(&b, v_in_shmem), 0);
+   nir_def *sbase = nir_load_var(&b, v_sbase);
+   nir_def *dbase = nir_load_var(&b, v_dbase);
+   nir_def *total = nir_imul(&b, dw, dh);
+   nir_def *fit_shmem = nir_ule_imm(&b, total, 256);
+   nir_def *save_shmem = nir_iand(&b, nir_ult(&b, nir_iadd_imm(&b, k, 1), num_levels), fit_shmem);
+
+   nir_variable *v_idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+   nir_def *start_idx = nir_bcsel(&b, is_multi, nir_iadd(&b, nir_ishl_imm(&b, wg_x, 5), tid), tid);
+   nir_def *idx_step = nir_bcsel(&b, is_multi, total, nir_imm_int(&b, 32));
+   nir_store_var(&b, v_idx, start_idx, 1);
+   nir_push_loop(&b);
+   nir_def *idx = nir_load_var(&b, v_idx);
+   nir_break_if(&b, nir_uge(&b, idx, total));
+
+   nir_def *y = native_nir_udiv_rcp(&b, idx, dw, rcp_dw);
+   nir_def *x = nir_isub(&b, idx, nir_imul(&b, y, dw));
+   nir_def *sx = native_nir_mip_coord_1d(&b, x, sw, dw, rcp_dw);
+   nir_def *sy = native_nir_mip_coord_1d(&b, y, sh, dh, rcp_dh);
+   nir_def *left = nir_ushr_imm(&b, sx, 8);
+   nir_def *right = nir_umin(&b, nir_iadd_imm(&b, left, 1), nir_iadd_imm(&b, sw, -1));
+   nir_def *fx = nir_iand_imm(&b, sx, 255);
+   nir_def *top = nir_ushr_imm(&b, sy, 8);
+   nir_def *bottom = nir_umin(&b, nir_iadd_imm(&b, top, 1), nir_iadd_imm(&b, sh, -1));
+   nir_def *fy = nir_iand_imm(&b, sy, 255);
+
+   nir_variable *v_tl = nir_local_variable_create(b.impl, glsl_uint_type(), "tl");
+   nir_variable *v_tr = nir_local_variable_create(b.impl, glsl_uint_type(), "tr");
+   nir_variable *v_bl = nir_local_variable_create(b.impl, glsl_uint_type(), "bl");
+   nir_variable *v_br = nir_local_variable_create(b.impl, glsl_uint_type(), "br");
+   nir_push_if(&b, use_global);
+   {
+      nir_def *m_tl = native_nir_morton_2d(&b, left, top, src_log2_side);
+      nir_def *m_tr = native_nir_morton_2d(&b, right, top, src_log2_side);
+      nir_def *m_bl = native_nir_morton_2d(&b, left, bottom, src_log2_side);
+      nir_def *m_br = native_nir_morton_2d(&b, right, bottom, src_log2_side);
+      nir_store_var(&b, v_tl, nir_load_global_2x32(&b, 1, 32,
+         nir_uadd64_32(&b, src_addr_lo, src_addr_hi, nir_ishl_imm(&b, m_tl, 2)), .align_mul = 4), 1);
+      nir_store_var(&b, v_tr, nir_load_global_2x32(&b, 1, 32,
+         nir_uadd64_32(&b, src_addr_lo, src_addr_hi, nir_ishl_imm(&b, m_tr, 2)), .align_mul = 4), 1);
+      nir_store_var(&b, v_bl, nir_load_global_2x32(&b, 1, 32,
+         nir_uadd64_32(&b, src_addr_lo, src_addr_hi, nir_ishl_imm(&b, m_bl, 2)), .align_mul = 4), 1);
+      nir_store_var(&b, v_br, nir_load_global_2x32(&b, 1, 32,
+         nir_uadd64_32(&b, src_addr_lo, src_addr_hi, nir_ishl_imm(&b, m_br, 2)), .align_mul = 4), 1);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *r0 = nir_iadd(&b, sbase, nir_imul(&b, top, sw));
+      nir_def *r1 = nir_iadd(&b, sbase, nir_imul(&b, bottom, sw));
+      nir_store_var(&b, v_tl, nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, nir_iadd(&b, r0, left), 2), .align_mul = 4), 1);
+      nir_store_var(&b, v_tr, nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, nir_iadd(&b, r0, right), 2), .align_mul = 4), 1);
+      nir_store_var(&b, v_bl, nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, nir_iadd(&b, r1, left), 2), .align_mul = 4), 1);
+      nir_store_var(&b, v_br, nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, nir_iadd(&b, r1, right), 2), .align_mul = 4), 1);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *out = native_nir_filter_rgba8(&b, nir_load_var(&b, v_tl), nir_load_var(&b, v_tr),
+                                              nir_load_var(&b, v_bl), nir_load_var(&b, v_br), fx, fy);
+   nir_def *m_dst = native_nir_morton_2d(&b, x, y, dst_log2_side);
+   nir_def *d_addr = nir_uadd64_32(&b, dst_lo, dst_hi, nir_ishl_imm(&b, m_dst, 2));
+   nir_store_global_2x32(&b, out, d_addr, .write_mask = 1, .align_mul = 4);
+   nir_push_if(&b, save_shmem);
+   nir_store_shared(&b, out, nir_ishl_imm(&b, nir_iadd(&b, dbase, idx), 2), .write_mask = 1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_store_var(&b, v_idx, nir_iadd(&b, idx, idx_step), 1);
+   nir_pop_loop(&b, NULL);
+
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   nir_store_var(&b, v_sw, dw, 1);
+   nir_store_var(&b, v_sh, dh, 1);
+   nir_store_var(&b, v_src_lo, dst_lo, 1);
+   nir_store_var(&b, v_src_hi, dst_hi, 1);
+   nir_store_var(&b, v_src_log2, dst_log2_side, 1);
+   nir_store_var(&b, v_in_shmem, nir_b2i32(&b, fit_shmem), 1);
+   nir_store_var(&b, v_sbase, dbase, 1);
+   nir_store_var(&b, v_dbase, sbase, 1);
+   nir_store_var(&b, v_k, nir_iadd_imm(&b, k, 1), 1);
+   nir_pop_loop(&b, NULL);
+
+   nir_jump(&b, nir_jump_return);
+   return native_compile_internal_compute(ctx, b.shader, 8);
 }

@@ -104,8 +104,8 @@ static void encode_shared_state(uint32_t *data, uint64_t scratch, uint32_t usc_o
 {
    const uint64_t shared_data = scratch + 48;
    const uint32_t state[16] = {
-      (uint32_t)(scratch >> 32), (uint32_t)scratch, 2, 0,
-      (uint32_t)(shared_data >> 32), (uint32_t)shared_data, 0x80004002, 0,
+      (uint32_t)scratch, (uint32_t)(scratch >> 32), 2, 0,
+      (uint32_t)shared_data, (uint32_t)(shared_data >> 32), 0x80004002, 0,
       usc_offset, 0x18, /* Three units of four USC temporaries. */
    };
    memcpy(data, state, sizeof(state));

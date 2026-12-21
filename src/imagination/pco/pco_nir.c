@@ -78,8 +78,6 @@ static const nir_shader_compiler_options nir_options = {
 
    .lower_int64_options = ~0U,
    .lower_pack_64_2x32 = true,
-   .lower_pack_64_2x32_split = true,
-   .lower_unpack_64_2x32_split = true,
 
    .lower_interpolate_at = true,
 
@@ -631,6 +629,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, bool algebraic)
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
 
+      NIR_PASS(progress, nir, nir_lower_64bit_phis);
       NIR_PASS(progress, nir, nir_lower_int64);
 
       NIR_PASS(progress, nir, nir_opt_phi_precision);
@@ -1258,8 +1257,8 @@ pco_mem_access_size(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
                     const void *data)
 {
    return (nir_mem_access_size_align){
-      .num_components = bit_size < 32 ? 1 : MIN2(4, bytes / (bit_size / 8)),
-      .bit_size = MAX2(bit_size, 32),
+      .num_components = bit_size < 32 ? 1 : MIN2(4, bytes / 4),
+      .bit_size = 32,
       .align = 4,
       .shift = nir_mem_access_shift_method_scalar,
    };

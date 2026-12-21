@@ -129,7 +129,8 @@ struct old_generation {
    struct hash_table_u64 *free_lists;
 };
 
-#define OLD_GENERATIONS 8
+#define OLD_GENERATIONS 64
+#define DEAD_GENERATIONS 64
 
 static struct {
    SRWLOCK lock;
@@ -153,6 +154,11 @@ static struct {
     * unmapped, and that the kernel driver has not been told yet: see
     * dead_maps_flush(), pvr_dead_maps.h. */
    struct pvr_dead_maps dead;
+   /* Kernel generations of closed old adapters whose bulk orphan release
+    * could not be sent yet (no live adapter at close time). Drained by
+    * dead_maps_flush() once a live adapter is available. */
+   uint32_t dead_gens[DEAD_GENERATIONS];
+   unsigned dead_gen_count;
 } g = { .lock = SRWLOCK_INIT };
 
 /* Heaps of the 40-bit address space, as sunxi_gpu.sys lays them out. */
@@ -286,6 +292,18 @@ static void wait_step(unsigned *steps)
       Sleep(1);
 }
 
+static void note_completed_seq(uint64_t completed)
+{
+   if (!completed || (completed & SUNXI_VIDSCH_FENCE_TAG))
+      return;
+   for (;;) {
+      const LONG64 known = __atomic_load_n(&known_completed_seq, __ATOMIC_ACQUIRE);
+      if ((uint64_t)known >= completed ||
+          InterlockedCompareExchange64(&known_completed_seq, (LONG64)completed, known) == known)
+         break;
+   }
+}
+
 /* True once the job behind seq has completed. A failed query means the
  * adapter is gone; nothing will complete later, so do not wait for it. */
 static bool fence_query(uint64_t seq)
@@ -293,38 +311,47 @@ static bool fence_query(uint64_t seq)
    uint64_t completed = 0;
    bool signaled = false;
    /* A removed adapter completes nothing more: report done, never wait. */
-   if (!seq || seq <= (uint64_t)InterlockedCompareExchange64(&known_completed_seq, 0, 0))
+   if (!seq)
       return true;
-   if (!g.adapter || InterlockedCompareExchange(&device_removed, 0, 0) ||
+   if (!(seq & SUNXI_VIDSCH_FENCE_TAG) &&
+       seq <= (uint64_t)__atomic_load_n(&known_completed_seq, __ATOMIC_ACQUIRE))
+      return true;
+   if (!g.adapter || __atomic_load_n(&device_removed, __ATOMIC_ACQUIRE) ||
        SunxiWddmFenceQuery(g.adapter, seq, &completed, &signaled) < 0)
       return true;
-   for (;;) {
-      const LONG64 known = InterlockedCompareExchange64(&known_completed_seq, 0, 0);
-      if ((uint64_t)known >= completed ||
-          InterlockedCompareExchange64(&known_completed_seq, (LONG64)completed, known) == known)
-         break;
-   }
+   note_completed_seq(completed);
    return signaled;
 }
 
 /* See win32/pvr_native_win32.h. */
-int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
-                               uint32_t pitch)
+int pvr_native_os_scanout_bind_ex(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
+                                  uint32_t pitch, uint32_t flags)
 {
    lock();
    SUNXI_WDDM_ADAPTER *adapter = g.adapter;
    unlock();
    if (!adapter || InterlockedCompareExchange(&device_removed, 0, 0))
       return -ENODEV;
+   uint32_t kmd_flags = 0u;
+   if (flags & PVR_NATIVE_SCANOUT_FLAG_TFBC_16X4)
+      kmd_flags |= SUNXI_GPU_SCANOUT_FLAG_TFBC_16X4;
+   if (flags & PVR_NATIVE_SCANOUT_FLAG_RGBA)
+      kmd_flags |= SUNXI_GPU_SCANOUT_FLAG_RGBA;
    uint32_t on_screen = 0;
-   const int32_t status = SunxiWddmScanoutBind(adapter, key, handle, width, height, pitch, &on_screen);
+   const int32_t status = SunxiWddmScanoutBindEx(adapter, key, handle, width, height, pitch, kmd_flags, &on_screen);
    static volatile long logged;
    if (status && InterlockedIncrement(&logged) <= 8)
-      trace("scan-out of key 0x%llx from buffer %u: NTSTATUS 0x%08x\n", (unsigned long long)key, handle,
-            (unsigned)status);
+      trace("scan-out of key 0x%llx from buffer %u (flags 0x%x): NTSTATUS 0x%08x\n",
+            (unsigned long long)key, handle, kmd_flags, (unsigned)status);
    if (status)
       return nt_errno(status);
    return !handle && on_screen ? 1 : 0;
+}
+
+int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, uint32_t height,
+                               uint32_t pitch)
+{
+   return pvr_native_os_scanout_bind_ex(key, handle, width, height, pitch, 0u);
 }
 
 /* A switch for every process that loads the driver (DWM and applications get
@@ -395,7 +422,7 @@ int pvr_native_os_shared_token(uint32_t global_share, uint64_t *token, uint32_t 
    return 0;
 }
 
-int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size)
+int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size, uint32_t *out_flags)
 {
    lock();
    SUNXI_WDDM_ADAPTER *adapter = g.adapter;
@@ -423,6 +450,8 @@ int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size)
    unlock();
    *handle = bo->handle;
    *size = bo->size;
+   if (out_flags)
+      *out_flags = flags;
    return 0;
 }
 
@@ -463,21 +492,18 @@ static void wait_fence_step_untimed(uint64_t seq, int64_t deadline_ns, unsigned 
       wait_step(steps);
       return;
    }
-   /* A small job completes sooner than a kernel wait and its wake-up take.
-    * The caller looks at the fence (one escape) around every step: let it
-    * look a few times before this thread goes to the kernel driver to be
-    * woken by the interrupt. */
-   if (*steps < 8) {
-      (*steps)++;
-      SwitchToThread();
-      return;
-   }
+   (*steps)++;
    int64_t ms = SUNXI_GPU_FENCE_WAIT_MAX_MS;
    if (deadline_ns != INT64_MAX)
       ms = CLAMP((deadline_ns - now_ns() + 999999) / 1000000, 1, (int64_t)SUNXI_GPU_FENCE_WAIT_MAX_MS);
    p_atomic_inc(&stat_kernel_waits);
-   if (SunxiWddmFenceWaitOnce(g.adapter, seq, (uint32_t)ms, &completed, &signaled) < 0)
+   if (SunxiWddmFenceWaitOnce(g.adapter, seq, (uint32_t)ms, &completed, &signaled) < 0) {
       wait_step(steps);
+      return;
+   }
+   note_completed_seq(completed);
+   if (signaled && seq > completed)
+      note_completed_seq(seq);
 }
 
 /* ---- File descriptors ---- */
@@ -542,9 +568,186 @@ static bool take_unused_old_generation(unsigned generation, struct old_generatio
  * closes the adapter), so waiting for the whole generation to go is not
  * enough: a desktop session kept 285 MB per device restart.
  */
+/*
+ * Process-persistent dead-orphan queue living on GetProcessHeap(), anchored by
+ * a per-process environment variable ("__SUNXI_PVR_DEAD_Q_V1" = "<pid>:<ptr>").
+ *
+ * On WDDM device restart, dxgi.dll unloads sunxi_gpu_umd.dll (FreeLibrary) as
+ * soon as the last CloseAdapter() returns — before the new adapter is started —
+ * wiping DLL-static g.dead / g.dead_gens before a live adapter exists to call
+ * SunxiGpuEscOrphanRelease. Storing unmapped dead user_vas and closed dead
+ * kernel generations on GetProcessHeap() survives FreeLibrary -> LoadLibrary
+ * (and even driver version upgrades) inside dwm.exe, ShellExperienceHost.exe,
+ * RustDesk.exe, and AppContainer processes without needing kernel object ACLs.
+ */
+#define PVR_PROC_DEAD_ENV      "__SUNXI_PVR_DEAD_Q_V1"
+#define PVR_PROC_DEAD_MAGIC    0x53584451u /* 'SXDQ' */
+#define PVR_PROC_DEAD_VERSION  1u
+#define PVR_PROC_DEAD_MAX_GENS 128u
+#define PVR_PROC_DEAD_MAX_MAPS 16384u
+
+struct pvr_proc_dead_queue {
+   uint32_t magic;
+   uint32_t version;
+   DWORD pid;
+   volatile LONG spin;
+   uint32_t gen_count;
+   uint32_t gens[PVR_PROC_DEAD_MAX_GENS];
+   uint32_t active_count;
+   struct {
+      uint32_t kgen;
+      int32_t refs;
+   } active[PVR_PROC_DEAD_MAX_GENS];
+   uint32_t map_count;
+   uint32_t map_cap;
+   uintptr_t *maps; /* allocated on GetProcessHeap() */
+};
+
+static struct pvr_proc_dead_queue *volatile g_proc_dead;
+
+static void proc_dead_lock(struct pvr_proc_dead_queue *q)
+{
+   while (InterlockedExchange(&q->spin, 1) != 0)
+      SwitchToThread();
+}
+
+static void proc_dead_unlock(struct pvr_proc_dead_queue *q)
+{
+   InterlockedExchange(&q->spin, 0);
+}
+
+static struct pvr_proc_dead_queue *proc_dead_queue_get(bool create)
+{
+   struct pvr_proc_dead_queue *cached = g_proc_dead;
+   if (cached)
+      return cached;
+
+   const DWORD self_pid = GetCurrentProcessId();
+   char buf[64];
+   const DWORD len = GetEnvironmentVariableA(PVR_PROC_DEAD_ENV, buf, sizeof(buf));
+   if (len > 0 && len < sizeof(buf)) {
+      unsigned long parsed_pid = 0;
+      unsigned long long parsed_ptr = 0;
+      if (sscanf(buf, "%lx:%llx", &parsed_pid, &parsed_ptr) == 2 &&
+          (DWORD)parsed_pid == self_pid && parsed_ptr != 0) {
+         struct pvr_proc_dead_queue *q = (struct pvr_proc_dead_queue *)(uintptr_t)parsed_ptr;
+         if (q->magic == PVR_PROC_DEAD_MAGIC && q->version == PVR_PROC_DEAD_VERSION &&
+             q->pid == self_pid) {
+            InterlockedCompareExchangePointer((PVOID volatile *)&g_proc_dead, q, NULL);
+            return g_proc_dead;
+         }
+      }
+   }
+   if (!create)
+      return NULL;
+
+   HANDLE heap = GetProcessHeap();
+   if (!heap)
+      return NULL;
+   struct pvr_proc_dead_queue *q = (struct pvr_proc_dead_queue *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(*q));
+   if (!q)
+      return NULL;
+   q->magic = PVR_PROC_DEAD_MAGIC;
+   q->version = PVR_PROC_DEAD_VERSION;
+   q->pid = self_pid;
+   snprintf(buf, sizeof(buf), "%lx:%llx", (unsigned long)self_pid, (unsigned long long)(uintptr_t)q);
+   SetEnvironmentVariableA(PVR_PROC_DEAD_ENV, buf);
+   if (InterlockedCompareExchangePointer((PVOID volatile *)&g_proc_dead, q, NULL) != NULL) {
+      /* Another thread in this DLL won the race; keep the published pointer. */
+   }
+   return g_proc_dead;
+}
+
+static void proc_dead_gen_add_locked(struct pvr_proc_dead_queue *q, uint32_t kgen)
+{
+   if (!kgen)
+      return;
+   for (uint32_t i = 0; i < q->gen_count; i++) {
+      if (q->gens[i] == kgen)
+         return;
+   }
+   if (q->gen_count < PVR_PROC_DEAD_MAX_GENS)
+      q->gens[q->gen_count++] = kgen;
+}
+
+static void proc_dead_gen_acquire(uint32_t kgen)
+{
+   if (!kgen)
+      return;
+   struct pvr_proc_dead_queue *q = proc_dead_queue_get(true);
+   if (!q)
+      return;
+   proc_dead_lock(q);
+   for (uint32_t i = 0; i < q->active_count; i++) {
+      if (q->active[i].kgen == kgen) {
+         q->active[i].refs++;
+         proc_dead_unlock(q);
+         return;
+      }
+   }
+   if (q->active_count < PVR_PROC_DEAD_MAX_GENS) {
+      q->active[q->active_count].kgen = kgen;
+      q->active[q->active_count].refs = 1;
+      q->active_count++;
+   }
+   proc_dead_unlock(q);
+}
+
+static void proc_dead_gen_release(uint32_t kgen, bool is_removed)
+{
+   if (!kgen)
+      return;
+   struct pvr_proc_dead_queue *q = proc_dead_queue_get(true);
+   if (!q)
+      return;
+   proc_dead_lock(q);
+   bool last = true;
+   for (uint32_t i = 0; i < q->active_count; i++) {
+      if (q->active[i].kgen == kgen) {
+         q->active[i].refs--;
+         if (q->active[i].refs > 0) {
+            last = false;
+         } else {
+            q->active[i] = q->active[--q->active_count];
+         }
+         break;
+      }
+   }
+   if (is_removed && last)
+      proc_dead_gen_add_locked(q, kgen);
+   proc_dead_unlock(q);
+}
+
+static void proc_dead_map_add(uintptr_t addr)
+{
+   if (!addr)
+      return;
+   struct pvr_proc_dead_queue *q = proc_dead_queue_get(true);
+   if (!q)
+      return;
+   proc_dead_lock(q);
+   if (q->map_count < PVR_PROC_DEAD_MAX_MAPS) {
+      if (q->map_count == q->map_cap) {
+         HANDLE heap = GetProcessHeap();
+         const uint32_t new_cap = q->map_cap ? q->map_cap * 2u : 256u;
+         uintptr_t *next = q->maps
+            ? (uintptr_t *)HeapReAlloc(heap, 0, q->maps, (size_t)new_cap * sizeof(*next))
+            : (uintptr_t *)HeapAlloc(heap, 0, (size_t)new_cap * sizeof(*next));
+         if (next) {
+            q->maps = next;
+            q->map_cap = new_cap;
+         }
+      }
+      if (q->map_count < q->map_cap)
+         q->maps[q->map_count++] = addr;
+   }
+   proc_dead_unlock(q);
+}
+
 static void dead_map_add_locked(void *addr)
 {
    pvr_dead_maps_add(&g.dead, (uintptr_t)addr);
+   proc_dead_map_add((uintptr_t)addr);
 }
 
 static int32_t dead_map_release(void *ctx, uintptr_t addr, uint64_t *released)
@@ -558,13 +761,119 @@ static int32_t dead_map_release(void *ctx, uintptr_t addr, uint64_t *released)
  * back into the queue for the next safe open or munmap. Nothing is lost and
  * nothing spins (pvr_dead_maps.h).
  */
+static void dead_gen_add_locked(uint32_t kgen)
+{
+   if (!kgen)
+      return;
+   for (unsigned i = 0; i < g.dead_gen_count; i++) {
+      if (g.dead_gens[i] == kgen)
+         return;
+   }
+   if (g.dead_gen_count < DEAD_GENERATIONS)
+      g.dead_gens[g.dead_gen_count++] = kgen;
+}
+
 static void dead_maps_flush(void)
 {
    lock();
    SUNXI_WDDM_ADAPTER *adapter = InterlockedCompareExchange(&device_removed, 0, 0) ? NULL : g.adapter;
+   const uint32_t cur_kgen = g.kernel_generation;
+   uint32_t gens[PVR_PROC_DEAD_MAX_GENS];
+   unsigned gen_count = 0;
+   if (adapter && g.dead_gen_count) {
+      gen_count = MIN2(g.dead_gen_count, (unsigned)ARRAY_SIZE(gens));
+      memcpy(gens, g.dead_gens, gen_count * sizeof(gens[0]));
+      g.dead_gen_count = 0;
+   }
    unsigned count = 0;
    struct pvr_dead_map *v = adapter ? pvr_dead_maps_begin(&g.dead, &count) : NULL;
    unlock();
+
+   /* Also take any generations/maps persisted across DLL unload/reload. */
+   uintptr_t *proc_maps = NULL;
+   uint32_t proc_map_count = 0;
+   if (adapter) {
+      struct pvr_proc_dead_queue *q = proc_dead_queue_get(false);
+      if (q) {
+         proc_dead_lock(q);
+         for (uint32_t i = 0; i < q->gen_count; i++) {
+            const uint32_t kg = q->gens[i];
+            if (!kg || (cur_kgen && kg >= cur_kgen))
+               continue;
+            bool dup = false;
+            for (unsigned j = 0; j < gen_count; j++) {
+               if (gens[j] == kg) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup && gen_count < ARRAY_SIZE(gens))
+               gens[gen_count++] = kg;
+         }
+         q->gen_count = 0;
+         if (q->map_count) {
+            proc_maps = q->maps;
+            proc_map_count = q->map_count;
+            q->maps = NULL;
+            q->map_count = 0;
+            q->map_cap = 0;
+         }
+         proc_dead_unlock(q);
+      }
+   }
+
+   if (adapter && gen_count) {
+      for (unsigned i = 0; i < gen_count; i++) {
+         if (cur_kgen && gens[i] >= cur_kgen)
+            continue;
+         uint64_t released = 0;
+         const int32_t gst = SunxiWddmOrphanRelease(adapter, gens[i], 0, NULL, &released);
+         if (gst != 0) {
+            lock();
+            for (unsigned j = i; j < gen_count; j++)
+               dead_gen_add_locked(gens[j]);
+            unlock();
+            struct pvr_proc_dead_queue *q = proc_dead_queue_get(true);
+            if (q) {
+               proc_dead_lock(q);
+               for (unsigned j = i; j < gen_count; j++)
+                  proc_dead_gen_add_locked(q, gens[j]);
+               proc_dead_unlock(q);
+            }
+            break;
+         }
+         if (released)
+            trace("pvr-native: deferred generation (kernel %u): %llu KiB released\n",
+                  gens[i], (unsigned long long)(released >> 10));
+      }
+   }
+
+   if (adapter && proc_maps && proc_map_count) {
+      uint64_t total_released = 0;
+      unsigned acked = 0;
+      uint32_t i = 0;
+      for (; i < proc_map_count; i++) {
+         uint64_t released = 0;
+         const int32_t mst = SunxiWddmOrphanRelease(adapter, 0, proc_maps[i], NULL, &released);
+         if (mst != 0)
+            break;
+         if (released) {
+            acked++;
+            total_released += released;
+         }
+      }
+      if (i < proc_map_count) {
+         for (uint32_t j = i; j < proc_map_count; j++)
+            proc_dead_map_add(proc_maps[j]);
+      }
+      if (total_released)
+         trace("pvr-native: persisted dead maps (%u checked): %u released (%llu KiB)\n",
+               proc_map_count, acked, (unsigned long long)(total_released >> 10));
+      HeapFree(GetProcessHeap(), 0, proc_maps);
+   } else if (proc_maps) {
+      HeapFree(GetProcessHeap(), 0, proc_maps);
+   }
+
    if (!v)
       return;
    struct pvr_dead_map_stats d;
@@ -591,32 +900,55 @@ static void release_old_generation(struct old_generation *old)
 {
    /* No escapes on the removed adapter (they can block while the kernel
     * stops it); closing the handle frees what the generation still had. */
-   trace("pvr-native: closing the removed adapter of generation %u\n", old->generation);
-   hash_table_u64_foreach(old->bos, entry)
-      free(entry.data);
-   _mesa_hash_table_u64_destroy(old->bos);
-   _mesa_hash_table_u64_destroy(old->maps);
-   _mesa_hash_table_u64_destroy(old->free_lists);
-   SunxiWddmCloseAdapter(old->adapter);
+   trace("pvr-native: closing the removed adapter of generation %u (kernel %u)\n",
+         old->generation, old->kernel_generation);
+   if (old->maps) {
+      hash_table_u64_foreach(old->maps, entry)
+         proc_dead_map_add((uintptr_t)entry.key);
+      _mesa_hash_table_u64_destroy(old->maps);
+   }
+   if (old->bos) {
+      hash_table_u64_foreach(old->bos, entry)
+         free(entry.data);
+      _mesa_hash_table_u64_destroy(old->bos);
+   }
+   if (old->free_lists)
+      _mesa_hash_table_u64_destroy(old->free_lists);
+   if (old->adapter)
+      SunxiWddmCloseAdapter(old->adapter);
 
-   /* The kernel driver left this generation's buffers mapped, and their
-    * memory allocated, when the device stopped: this process could still
-    * have been writing through the mappings. Nothing of it does any more
-    * (the last descriptor of the generation is closed), so have them
-    * unmapped and freed, through the adapter that is alive now. Without
-    * that the memory stays until the process exits (210 MB per device
-    * restart for a desktop session). */
+   /* Persist generation release (only queued if this was the last DLL instance
+    * in this process holding old->kernel_generation). Also flush immediately if
+    * a live adapter already exists. */
    if (!old->kernel_generation)
       return;
-   lock();
-   SUNXI_WDDM_ADAPTER *adapter = InterlockedCompareExchange(&device_removed, 0, 0) ? NULL : g.adapter;
-   unlock();
-   if (!adapter)
-      return;
-   uint64_t released = 0;
-   const int32_t status = SunxiWddmOrphanRelease(adapter, old->kernel_generation, 0, NULL, &released);
-   trace("pvr-native: generation %u (kernel %u): %llu KiB released, NTSTATUS 0x%08x\n", old->generation,
-         old->kernel_generation, (unsigned long long)(released >> 10), (unsigned)status);
+   proc_dead_gen_release(old->kernel_generation, true);
+   dead_maps_flush();
+}
+
+void pvr_native_os_dll_detach(void)
+{
+   /* Called from DllMain(DLL_PROCESS_DETACH, lpvReserved == NULL).
+    * Never call D3DKMT APIs or take the loader lock here: only record any
+    * still-tracked mappings/generations on GetProcessHeap() so the next loaded
+    * instance of sunxi_gpu_umd/wgl can release them through KMD OrphanVault. */
+   const bool removed = InterlockedCompareExchange(&device_removed, 0, 0) != 0;
+   if (removed && g.maps) {
+      hash_table_u64_foreach(g.maps, entry)
+         proc_dead_map_add((uintptr_t)entry.key);
+   }
+   if (g.kernel_generation)
+      proc_dead_gen_release(g.kernel_generation, removed);
+   for (unsigned i = 0; i < OLD_GENERATIONS; i++) {
+      if (!g.old[i].adapter)
+         continue;
+      if (g.old[i].maps) {
+         hash_table_u64_foreach(g.old[i].maps, entry)
+            proc_dead_map_add((uintptr_t)entry.key);
+      }
+      if (g.old[i].kernel_generation)
+         proc_dead_gen_release(g.old[i].kernel_generation, true);
+   }
 }
 
 bool pvr_native_os_device_removed(int fd)
@@ -628,8 +960,42 @@ bool pvr_native_os_device_removed(int fd)
    return old || InterlockedCompareExchange(&device_removed, 0, 0) != 0;
 }
 
+bool pvr_native_os_probe_removed(int fd)
+{
+   if (pvr_native_os_device_removed(fd))
+      return true;
+   lock();
+   SUNXI_WDDM_ADAPTER *probe_adp = g.adapter;
+   uint32_t probe_gen = g.kernel_generation;
+   unlock();
+   if (!probe_adp)
+      return true;
+   uint32_t cur_gen = 0;
+   const int32_t pst = SunxiWddmOrphanRelease(probe_adp, 0, 0, &cur_gen, NULL);
+   if (pst != 0 || (probe_gen != 0 && cur_gen != 0 && cur_gen != probe_gen)) {
+      if (!InterlockedExchange(&device_removed, 1))
+         trace("pvr-native: probe detected stale adapter (st=0x%08x gen %u->%u)\n",
+               (unsigned)pst, probe_gen, cur_gen);
+      return true;
+   }
+   return false;
+}
+
 int pvr_native_os_open(void)
 {
+   lock();
+   SUNXI_WDDM_ADAPTER *probe_adp = (g.adapter && !InterlockedCompareExchange(&device_removed, 0, 0)) ? g.adapter : NULL;
+   uint32_t probe_gen = g.kernel_generation;
+   unlock();
+   if (probe_adp) {
+      uint32_t cur_gen = 0;
+      const int32_t pst = SunxiWddmOrphanRelease(probe_adp, 0, 0, &cur_gen, NULL);
+      if (pst != 0 || (probe_gen != 0 && cur_gen != 0 && cur_gen != probe_gen)) {
+         if (!InterlockedExchange(&device_removed, 1))
+            trace("pvr-native: open detected stale adapter (st=0x%08x gen %u->%u)\n",
+                  (unsigned)pst, probe_gen, cur_gen);
+      }
+   }
    lock();
    struct old_generation unused = { 0 };
    if (g.adapter && InterlockedCompareExchange(&device_removed, 0, 0)) {
@@ -685,6 +1051,8 @@ int pvr_native_os_open(void)
        * keep them either). See release_old_generation. */
       g.kernel_generation = 0;
       (void)SunxiWddmOrphanRelease(adapter, 0, 0, &g.kernel_generation, NULL);
+      if (g.kernel_generation)
+         proc_dead_gen_acquire(g.kernel_generation);
    }
    int fd = fd_alloc(FD_DEVICE, (struct fence){ 0 });
    unlock();
@@ -708,10 +1076,44 @@ int pvr_native_os_close(int fd)
    const bool device = slot->kind == FD_DEVICE;
    const unsigned generation = slot->generation;
    slot->kind = FD_FREE;
-   struct old_generation old;
-   const bool release = device && generation != g.generation &&
-                        take_unused_old_generation(generation, &old);
+   struct old_generation old = { 0 };
+   bool release = false;
+   SUNXI_WDDM_ADAPTER *idle_adapter = NULL;
+   if (device && generation != g.generation) {
+      release = take_unused_old_generation(generation, &old);
+   } else if (device && generation == g.generation && g.adapter &&
+              InterlockedCompareExchange(&device_removed, 0, 0) &&
+              !generation_fds(g.generation)) {
+      /* Last descriptor on the removed current adapter closed before any new
+       * adapter was opened (e.g. DWM/ShellExperienceHost/RustDesk right before
+       * dxgi.dll unloads sunxi_gpu_umd.dll). Tear it down now and persist its
+       * kernel_generation + mapped BOs on GetProcessHeap() so the next open
+       * (even after FreeLibrary -> LoadLibrary) releases every orphan. */
+      old = (struct old_generation){
+         .generation = g.generation,
+         .kernel_generation = g.kernel_generation,
+         .adapter = g.adapter,
+         .bos = g.bos,
+         .maps = g.maps,
+         .free_lists = g.free_lists,
+      };
+      g.adapter = NULL;
+      g.bos = g.maps = g.free_lists = NULL;
+      g.kernel_generation = 0;
+      g.generation++;
+      InterlockedExchange64(&known_completed_seq, 0);
+      for (unsigned n = 0; n < ARRAY_SIZE(track_seq); n++)
+         InterlockedExchange64(&track_seq[n], 0);
+      InterlockedExchange(&device_removed, 0);
+      release = true;
+   } else if (device && generation == g.generation && g.adapter && !generation_fds(g.generation)) {
+      /* Last device fd closed: release any lazily created VidSch contexts before
+       * dxgi.dll potentially unloads the UMD DLL via FreeLibrary. */
+      idle_adapter = g.adapter;
+   }
    unlock();
+   if (idle_adapter)
+      SunxiWddmReleaseVidSch(idle_adapter);
    if (release)
       release_old_generation(&old);
    if (!open) {
@@ -852,7 +1254,17 @@ static void sync_mark_signaled(uint32_t handle, uint64_t seq)
 uint64_t pvr_native_os_sync_seq(uint32_t handle)
 {
    struct fence f;
-   return sync_read(handle, &f) && f.valid && !f.signaled ? f.seq : 0;
+   if (!sync_read(handle, &f) || !f.valid || f.signaled || !f.seq)
+      return 0;
+   if (f.seq & SUNXI_VIDSCH_FENCE_TAG) {
+      if (g.adapter && !__atomic_load_n(&device_removed, __ATOMIC_ACQUIRE)) {
+         uint64_t completed = 0;
+         (void)SunxiWddmFenceWait(g.adapter, f.seq, 5000u, &completed);
+      }
+      sync_mark_signaled(handle, f.seq);
+      return 0;
+   }
+   return f.seq;
 }
 
 static int syncobj_create(struct drm_syncobj_create *args)
@@ -916,6 +1328,14 @@ static int syncobj_wait(struct drm_syncobj_wait *args)
             continue;
          }
          if (!fence.signaled) {
+            if (args->count_handles == 1 && args->timeout_nsec > 0 && steps == 0 &&
+                fence.seq && !(fence.seq & SUNXI_VIDSCH_FENCE_TAG) &&
+                fence.seq > (uint64_t)__atomic_load_n(&known_completed_seq, __ATOMIC_ACQUIRE)) {
+               /* Skip an extra FENCE_QUERY escape on a freshly submitted single-fence
+                * blocking wait (e.g. glFinish); FENCE_WAIT checks completion first. */
+               pending = fence.seq;
+               continue;
+            }
             if (!fence_query(fence.seq)) {
                if (!pending || fence.seq < pending)
                   pending = fence.seq;
@@ -1131,7 +1551,7 @@ static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
 {
    if (!args->size ||
        (args->flags & ~(DRM_PVR_BO_FLAGS_MASK | PVR_NATIVE_BO_CPU_CACHED | PVR_NATIVE_BO_CONTIGUOUS |
-                        PVR_NATIVE_BO_ENGINE | PVR_NATIVE_BO_VE_INPUT)))
+                        PVR_NATIVE_BO_ENGINE | PVR_NATIVE_BO_VE_INPUT | PVR_NATIVE_BO_TFBC_16X4)))
       return -EINVAL;
    struct bo *bo = calloc(1, sizeof(*bo));
    if (!bo)
@@ -1155,9 +1575,11 @@ static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
       SUNXI_GPU_BO_FLAG_CONTIGUOUS | SUNXI_GPU_BO_FLAG_BELOW_4G |
          ((args->flags & PVR_NATIVE_BO_VE_INPUT) ? 0u :
           engine ? SUNXI_GPU_BO_FLAG_IOMMU_OK : SUNXI_GPU_BO_FLAG_HIGH_OK) : 0;
+   const uint32_t tfbc_flag = (args->flags & PVR_NATIVE_BO_TFBC_16X4) ? SUNXI_GPU_BO_FLAG_TFBC_16X4 : 0u;
    int32_t status = SunxiWddmBoCreate(g.adapter, args->size,
                                       (bypass ? SUNXI_GPU_BO_FLAG_UNCACHED :
-                                       bo->cached ? SUNXI_GPU_BO_FLAG_CPU_CACHED : SUNXI_GPU_BO_FLAG_WC) | contiguous,
+                                       bo->cached ? SUNXI_GPU_BO_FLAG_CPU_CACHED : SUNXI_GPU_BO_FLAG_WC) |
+                                         contiguous | tfbc_flag,
                                       &bo->handle, &phys);
    if (status || !bo->handle) {
       trace("buffer of %llu bytes: NTSTATUS 0x%08x\n", (unsigned long long)args->size, (unsigned)status);
@@ -1309,8 +1731,16 @@ int pvr_native_os_munmap(void *addr, UNUSED size_t length)
       errno = EINVAL;
       return -1;
    }
-   if (unmap)
-      (void)SunxiWddmBoCpuUnmap(adapter, unmap);
+   if (unmap) {
+      const int32_t ust = SunxiWddmBoCpuUnmap(adapter, unmap);
+      if (ust != 0) {
+         (void)nt_errno(ust);
+         lock();
+         dead_map_add_locked(addr);
+         unlock();
+         dead = true;
+      }
+   }
    if (dead)
       dead_maps_flush();
    return 0;
@@ -1435,8 +1865,44 @@ static int context_create(struct drm_pvr_ioctl_create_context_args *args)
    }
    const uint32_t priority = args->priority < 0 ? 0u : args->priority > 0 ? 2u : 1u;
    uint32_t handle = 0;
-   /* sunxi_gpu.sys builds the context's static state itself. */
-   int32_t status = SunxiWddmCtxCreate(g.adapter, args->vm_context_handle, type, priority, &handle);
+   uint64_t fw_state[SUNXI_GPU_CTX_STATIC_STATE_QWORDS];
+   uint32_t fw_state_bytes = 0u;
+   memset(fw_state, 0, sizeof(fw_state));
+   if (type == 1u && args->static_context_state &&
+       args->static_context_state_len >= 24u * sizeof(uint64_t)) {
+      /* DRM static render state stream: [0]=size, [1]=vdm_base, [2]=vdm_resume, [3]=ta_base,
+       * then 2 * 10 qwords (store0..4, resume0..4). Firmware PVR_FWIF_GEOM_REGS_CSWITCH
+       * stores (store0..2, resume0..2, store3..4, resume3..4) per state slot. */
+      const uint64_t *st = (const uint64_t *)(uintptr_t)args->static_context_state;
+      fw_state[0] = st[1];
+      fw_state[1] = st[2];
+      fw_state[2] = st[3];
+      for (unsigned i = 0; i < 2u; ++i) {
+         const uint64_t *t = st + 4u + 10u * i;
+         uint64_t *dst = fw_state + 3u + 10u * i;
+         dst[0] = t[0]; /* store_task0 */
+         dst[1] = t[1]; /* store_task1 */
+         dst[2] = t[2]; /* store_task2 */
+         dst[3] = t[5]; /* resume_task0 */
+         dst[4] = t[6]; /* resume_task1 */
+         dst[5] = t[7]; /* resume_task2 */
+         dst[6] = t[3]; /* store_task3 */
+         dst[7] = t[4]; /* store_task4 */
+         dst[8] = t[8]; /* resume_task3 */
+         dst[9] = t[9]; /* resume_task4 */
+      }
+      fw_state_bytes = 23u * sizeof(uint64_t);
+   } else if (type == 2u && args->static_context_state &&
+              args->static_context_state_len >= 8u * sizeof(uint64_t)) {
+      /* DRM static compute state stream: [0]=size, [1..7] match PVR_FWIF_CDM_REGS_CSWITCH 1:1. */
+      const uint64_t *st = (const uint64_t *)(uintptr_t)args->static_context_state;
+      memcpy(fw_state, st + 1u, 7u * sizeof(uint64_t));
+      fw_state_bytes = 7u * sizeof(uint64_t);
+   }
+   int32_t status = SunxiWddmCtxCreateEx(g.adapter, args->vm_context_handle, type, priority,
+                                         type == 1u ? args->callstack_addr : 0ull,
+                                         fw_state_bytes ? fw_state : NULL, fw_state_bytes,
+                                         &handle);
    if (status || !handle) {
       trace("context of type %u: NTSTATUS 0x%08x\n", args->type, (unsigned)status);
       return status ? nt_errno(status) : -ENOMEM;
@@ -1680,6 +2146,76 @@ static bool wait_list_supported(void)
    return kernel && !off;
 }
 
+/* Whether the kernel driver supports fragment-only waits on combined renders. */
+static bool wait_on_frag_supported(void)
+{
+   static volatile LONG off = -1;
+   if (off < 0)
+      InterlockedExchange(&off, pvr_native_os_switch("nowaitonfrag") ? 1 : 0);
+   lock();
+   const bool kernel = g.adapter && (g.query.hdr.reserved & SUNXI_GPU_DEV_CAP_WAIT_ON_FRAG) != 0;
+   unlock();
+   return kernel && !off;
+}
+
+static bool job_has_pending_wait(const struct drm_pvr_job *job)
+{
+   for (unsigned i = 0; i < job->sync_ops.count; i++) {
+      const struct drm_pvr_sync_op *op = job_sync_op(job, i);
+      if ((op->flags & DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_MASK) ||
+          (op->flags & DRM_PVR_SYNC_OP_FLAG_SIGNAL))
+         continue;
+      struct fence fence;
+      if (!sync_read(op->handle, &fence) || !fence.valid)
+         return true;
+      if (fence.signaled)
+         continue;
+      if (fence_query(fence.seq)) {
+         sync_mark_signaled(op->handle, fence.seq);
+         continue;
+      }
+      return true;
+   }
+   return false;
+}
+
+/* Cross-process GPU wait fences queued by consumers (e.g. DWM sampling a
+ * flip-model surface published asynchronously via SHARE_ESC_QUERY pitch=3/4).
+ * Drained into the next GPU submit's WAIT_LIST so the PowerVR firmware waits
+ * in hardware with zero CPU blocking on either process. */
+static uint64_t ext_wait_seqs[SUNXI_GPU_SUBMIT_MAX_WAITS];
+static unsigned ext_wait_count;
+
+void pvr_native_os_add_wait_seq(uint64_t seq)
+{
+   if (!seq || fence_query(seq))
+      return;
+   uint64_t evict = 0;
+   lock();
+   bool dup = false;
+   for (unsigned i = 0; i < ext_wait_count; i++) {
+      if (ext_wait_seqs[i] == seq) {
+         dup = true;
+         break;
+      }
+   }
+   if (!dup) {
+      if (ext_wait_count < ARRAY_SIZE(ext_wait_seqs)) {
+         ext_wait_seqs[ext_wait_count++] = seq;
+      } else {
+         evict = ext_wait_seqs[0];
+         memmove(&ext_wait_seqs[0], &ext_wait_seqs[1], (ext_wait_count - 1) * sizeof(ext_wait_seqs[0]));
+         ext_wait_seqs[ext_wait_count - 1] = seq;
+      }
+   }
+   unlock();
+   if (evict && !fence_query(evict) && g.adapter && !__atomic_load_n(&device_removed, __ATOMIC_ACQUIRE)) {
+      uint64_t completed = 0;
+      SunxiWddmFenceWait(g.adapter, evict, 5000u, &completed);
+      note_completed_seq(completed);
+   }
+}
+
 static int jobs_wait_fence(const struct drm_pvr_job *const *jobs, unsigned count, uint64_t extra,
                            uint64_t *wait_fence, SUNXI_GPU_ESC_WAIT_LIST *list)
 {
@@ -1694,10 +2230,58 @@ static int jobs_wait_fence(const struct drm_pvr_job *const *jobs, unsigned count
 
    if (list)
       memset(list, 0, sizeof(*list));
+
+   /* Drain any pending cross-process external wait fences first. */
+   uint64_t ext_local[SUNXI_GPU_SUBMIT_MAX_WAITS];
+   unsigned ext_n = 0;
+   if (__atomic_load_n(&ext_wait_count, __ATOMIC_ACQUIRE) > 0) {
+      lock();
+      ext_n = ext_wait_count;
+      if (ext_n) {
+         memcpy(ext_local, ext_wait_seqs, ext_n * sizeof(ext_local[0]));
+         ext_wait_count = 0;
+      }
+      unlock();
+   }
+   for (unsigned i = 0; i < ext_n; i++) {
+      const uint64_t s = ext_local[i];
+      if (!s || fence_query(s))
+         continue;
+      if (!pending) {
+         first = s;
+         pending = 1;
+      } else if (s != first) {
+         pending = 2;
+      }
+      latest = MAX2(latest, s);
+      bool known = false;
+      for (unsigned k = 0; k < distinct_count; k++)
+         known |= distinct[k] == s;
+      if (!known) {
+         if (distinct_count < ARRAY_SIZE(distinct))
+            distinct[distinct_count++] = s;
+         else
+            overflow = true;
+      }
+   }
+
    if (extra && !fence_query(extra)) {
-      first = latest = extra;
-      pending = 1;
-      distinct[distinct_count++] = extra;
+      if (!pending) {
+         first = extra;
+         pending = 1;
+      } else if (extra != first) {
+         pending = 2;
+      }
+      latest = MAX2(latest, extra);
+      bool known = false;
+      for (unsigned k = 0; k < distinct_count; k++)
+         known |= distinct[k] == extra;
+      if (!known) {
+         if (distinct_count < ARRAY_SIZE(distinct))
+            distinct[distinct_count++] = extra;
+         else
+            overflow = true;
+      }
    }
    for (unsigned j = 0; j < count; j++) {
       const struct drm_pvr_job *job = jobs[j];
@@ -1765,12 +2349,27 @@ static int jobs_wait_fence(const struct drm_pvr_job *const *jobs, unsigned count
       return 0;
    }
    p_atomic_inc(&stat_cpu_waits);
-   uint64_t completed = 0;
-   int32_t status = SunxiWddmFenceWait(g.adapter, latest, 5000u, &completed);
-   if (status) {
-      trace("wait for fence %llu (completed %llu): NTSTATUS 0x%08x\n", (unsigned long long)latest,
-            (unsigned long long)completed, (unsigned)status);
-      return -EIO;
+   for (unsigned k = 0; k < distinct_count; k++) {
+      if (fence_query(distinct[k]))
+         continue;
+      uint64_t completed = 0;
+      int32_t status = SunxiWddmFenceWait(g.adapter, distinct[k], 5000u, &completed);
+      if (status) {
+         trace("wait for fence %llu (completed %llu): NTSTATUS 0x%08x\n", (unsigned long long)distinct[k],
+               (unsigned long long)completed, (unsigned)status);
+         return -EIO;
+      }
+      note_completed_seq(completed);
+   }
+   if (overflow && !fence_query(latest)) {
+      uint64_t completed = 0;
+      int32_t status = SunxiWddmFenceWait(g.adapter, latest, 5000u, &completed);
+      if (status) {
+         trace("wait for fence %llu (completed %llu): NTSTATUS 0x%08x\n", (unsigned long long)latest,
+               (unsigned long long)completed, (unsigned)status);
+         return -EIO;
+      }
+      note_completed_seq(completed);
    }
    *wait_fence = 0;
    return 0;
@@ -1801,7 +2400,9 @@ static const uint8_t *job_stream(const struct drm_pvr_job *job)
  */
 static void track_note(uint32_t dm, uint64_t seq)
 {
-   const unsigned node = dm == SunxiGpuDmCdm ? 1 : dm == SunxiGpuDmTdm ? 2 : 0;
+   if (!seq || (seq & SUNXI_VIDSCH_FENCE_TAG))
+      return;
+   const unsigned node = dm == SunxiGpuDmCdm ? 1 : (dm == SunxiGpuDmTdm || dm == SunxiGpuDmTq3d) ? 2 : 0;
    for (;;) {
       const LONG64 cur = InterlockedCompareExchange64(&track_seq[node], 0, 0);
       if ((uint64_t)cur >= seq ||
@@ -1822,17 +2423,122 @@ bool pvr_native_os_track_supported(void)
    return kernel && !off && !InterlockedCompareExchange(&device_removed, 0, 0);
 }
 
+bool pvr_native_os_video_nodes_supported(void)
+{
+   if (!pvr_native_os_track_supported())
+      return false;
+   lock();
+   const bool kernel = g.adapter && (g.query.hdr.reserved & SUNXI_GPU_DEV_CAP_VIDEO_NODES) != 0;
+   unlock();
+   return kernel;
+}
+
 uint64_t pvr_native_os_track_seq(unsigned node)
 {
    return node < ARRAY_SIZE(track_seq) ? (uint64_t)InterlockedCompareExchange64(&track_seq[node], 0, 0) : 0;
 }
 
+bool pvr_native_os_mpo_supported(void)
+{
+   static volatile LONG off = -1;
+   if (off < 0)
+      InterlockedExchange(&off, pvr_native_os_switch("nompo") ? 1 : 0);
+   lock();
+   const bool kernel = g.adapter && (g.query.hdr.reserved & SUNXI_GPU_DEV_CAP_MPO) != 0;
+   unlock();
+   return kernel && !off && !InterlockedCompareExchange(&device_removed, 0, 0);
+}
+
+bool pvr_native_os_tfbd_supported(void)
+{
+   static volatile LONG off = -1;
+   if (off < 0)
+      InterlockedExchange(&off, pvr_native_os_switch("notfbd") ? 1 : 0);
+   lock();
+   const bool kernel = g.adapter && (g.query.hdr.reserved & SUNXI_GPU_DEV_CAP_SCANOUT_TFBD) != 0;
+   unlock();
+   return kernel && !off && !InterlockedCompareExchange(&device_removed, 0, 0);
+}
+
+bool pvr_native_os_share_fence_supported(void)
+{
+   static volatile LONG off = -1;
+   if (off < 0)
+      InterlockedExchange(&off, pvr_native_os_switch("nosharefence") ? 1 : 0);
+   lock();
+   const bool kernel = g.adapter &&
+                       (g.query.hdr.reserved & (SUNXI_GPU_DEV_CAP_SHARE_FENCE | SUNXI_GPU_DEV_CAP_WAIT_LIST)) ==
+                          (SUNXI_GPU_DEV_CAP_SHARE_FENCE | SUNXI_GPU_DEV_CAP_WAIT_LIST);
+   unlock();
+   return kernel && !off && !InterlockedCompareExchange(&device_removed, 0, 0);
+}
+
+int pvr_native_os_process_gpu_priority(void)
+{
+   if (pvr_native_os_switch("noctxprio"))
+      return 0;
+   char env[32];
+   DWORD envLen = GetEnvironmentVariableA("SUNXI_GPU_PRIORITY", env, (DWORD)sizeof(env));
+   if (envLen > 0 && envLen < sizeof(env)) {
+      if (_stricmp(env, "high") == 0 || strcmp(env, "2") == 0)
+         return 1;
+      if (_stricmp(env, "low") == 0 || strcmp(env, "0") == 0)
+         return -1;
+      if (_stricmp(env, "normal") == 0 || strcmp(env, "1") == 0)
+         return 0;
+   }
+   /* Desktop Window Manager always gets high GPU priority so long app shaders
+    * cannot stall desktop composition when hardware context switching is on. */
+   char modPath[MAX_PATH];
+   DWORD modLen = GetModuleFileNameA(NULL, modPath, (DWORD)sizeof(modPath));
+   if (modLen > 0 && modLen < sizeof(modPath)) {
+      const char *base = strrchr(modPath, '\\');
+      base = base ? base + 1 : modPath;
+      if (_stricmp(base, "dwm.exe") == 0)
+         return 1;
+   }
+   /* Query Windows WDDM process GPU scheduling priority class (0=Idle, 1=BelowNormal,
+    * 2=Normal, 3=AboveNormal, 4=High, 5=Realtime). */
+   typedef LONG (APIENTRY *PFN_GetProcSchedPrio)(HANDLE, UINT *);
+   static volatile LONG s_resolved = 0;
+   static PFN_GetProcSchedPrio s_fn = NULL;
+   if (!InterlockedCompareExchange(&s_resolved, 0, 0)) {
+      HMODULE hm = GetModuleHandleA("gdi32.dll");
+      PFN_GetProcSchedPrio fn = hm ? (PFN_GetProcSchedPrio)GetProcAddress(hm, "D3DKMTGetProcessSchedulingPriorityClass") : NULL;
+      if (!fn) {
+         hm = GetModuleHandleA("win32u.dll");
+         fn = hm ? (PFN_GetProcSchedPrio)GetProcAddress(hm, "D3DKMTGetProcessSchedulingPriorityClass") : NULL;
+      }
+      s_fn = fn;
+      InterlockedExchange(&s_resolved, 1);
+   }
+   if (s_fn) {
+      UINT prioClass = 2u;
+      if (s_fn(GetCurrentProcess(), &prioClass) == 0) {
+         if (prioClass >= 4u)
+            return 1;
+         if (prioClass <= 1u)
+            return -1;
+      }
+   }
+   const DWORD winPrio = GetPriorityClass(GetCurrentProcess());
+   if (winPrio == REALTIME_PRIORITY_CLASS || winPrio == HIGH_PRIORITY_CLASS)
+      return 1;
+   if (winPrio == IDLE_PRIORITY_CLASS || winPrio == BELOW_NORMAL_PRIORITY_CLASS)
+      return -1;
+   return 0;
+}
+
 static int submit(const SUNXI_GPU_ESC_SUBMIT *request, const SUNXI_GPU_ESC_WAIT_LIST *waits,
                   const void *command, const void *fragment, uint64_t *signal_fence)
 {
+   const bool has_completed = (g.query.hdr.reserved & SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED) != 0u;
+   uint64_t completed = 0;
    int32_t status = waits && waits->count ?
-      SunxiWddmSubmitWaitList(g.adapter, request, waits, command, fragment, signal_fence) :
-      SunxiWddmSubmit(g.adapter, request, command, fragment, signal_fence);
+      SunxiWddmSubmitWaitListEx(g.adapter, request, waits, command, fragment, signal_fence,
+                                has_completed ? &completed : NULL) :
+      SunxiWddmSubmitEx(g.adapter, request, command, fragment, signal_fence,
+                        has_completed ? &completed : NULL);
    const int64_t jobs = p_atomic_inc_return(&stat_jobs);
    if ((jobs & 4095) == 0 && (p_atomic_read(&stat_wait_lists) || p_atomic_read(&stat_cpu_waits)))
       trace("%lld jobs: %lld waited for several fences on the GPU, %lld on the CPU\n", (long long)jobs,
@@ -1842,6 +2548,8 @@ static int submit(const SUNXI_GPU_ESC_SUBMIT *request, const SUNXI_GPU_ESC_WAIT_
             (unsigned)status);
       return -EIO;
    }
+   if (has_completed && completed)
+      note_completed_seq(completed);
    track_note(request->dm, *signal_fence);
    return 0;
 }
@@ -1913,9 +2621,12 @@ static int submit_render(const struct drm_pvr_job *geometry, const struct drm_pv
    request.cmd_bytes = sizeof(geometry_cmd);
    request.frag_bytes = sizeof(fragment_cmd);
    SUNXI_GPU_ESC_WAIT_LIST waits;
+   const bool frag_only_wait = wait_on_frag_supported() && !job_has_pending_wait(geometry);
    int ret = jobs_wait_fence(jobs, count, 0, &request.wait_fence, &waits);
    if (ret)
       return ret;
+   if (frag_only_wait && request.wait_fence)
+      request.flags |= SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG;
 
    uint64_t seq = 0;
    ret = submit(&request, &waits, &geometry_cmd, &fragment_cmd, &seq);
@@ -2228,15 +2939,25 @@ int pvr_native_os_ioctl(int fd, unsigned long request, void *arg)
    if (stale && kind == FD_DEVICE)
       ret = -ENODEV; /* a screen of a removed adapter */
    else if (kind == FD_DEVICE) {
-      LARGE_INTEGER t0, t1;
-      QueryPerformanceCounter(&t0);
-      ret = device_ioctl(request, arg);
-      QueryPerformanceCounter(&t1);
-      const unsigned nr = (unsigned)(request & 0xff);
-      InterlockedIncrement64(&ioctl_count[nr]);
-      InterlockedAdd64(&ioctl_ticks[nr], t1.QuadPart - t0.QuadPart);
-      if (InterlockedIncrement(&ioctl_total) % 8192 == 0)
-         ioctl_report();
+      static volatile LONG stats_on = -1;
+      LONG st = stats_on;
+      if (st < 0) {
+         st = pvr_native_os_switch("nativestats") ? 1 : 0;
+         InterlockedExchange(&stats_on, st);
+      }
+      if (st) {
+         LARGE_INTEGER t0, t1;
+         QueryPerformanceCounter(&t0);
+         ret = device_ioctl(request, arg);
+         QueryPerformanceCounter(&t1);
+         const unsigned nr = (unsigned)(request & 0xff);
+         InterlockedIncrement64(&ioctl_count[nr]);
+         InterlockedAdd64(&ioctl_ticks[nr], t1.QuadPart - t0.QuadPart);
+         if (InterlockedIncrement(&ioctl_total) % 8192 == 0)
+            ioctl_report();
+      } else {
+         ret = device_ioctl(request, arg);
+      }
    } else if (kind == FD_SYNC_FILE)
       ret = request == SYNC_IOC_FILE_INFO ? 0 : -EINVAL;
    else

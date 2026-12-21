@@ -2589,16 +2589,11 @@ static inline pco_ref pco_ref_hwreg_idx_from(unsigned num, pco_ref ref)
 {
    assert(pco_ref_is_reg(ref));
 
-   pco_ref idx_ref = {
-      .idx_reg = {
-         .num = num,
-         .offset = ref.val,
-      },
-      .chans = ref.chans,
-      .bits = ref.bits,
-      .type = PCO_REF_TYPE_IDX_REG,
-      .reg_class = ref.reg_class,
-   };
+   pco_ref idx_ref = ref;
+   idx_ref.val = 0;
+   idx_ref.idx_reg.num = num;
+   idx_ref.idx_reg.offset = ref.val;
+   idx_ref.type = PCO_REF_TYPE_IDX_REG;
 
    assert(idx_reg_pointee_is_valid(idx_ref));
    return idx_ref;

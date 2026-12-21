@@ -410,24 +410,38 @@ notify_before_flush_cb(void* _args)
                     args->stwfb->back_texture);
    }
 
-   if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
-      pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
-
    /* sunxi_gpu: as dri_flush with __DRI2_FLUSH_INVALIDATE_ANCILLARY (what
     * EGL passes on a swap): depth/stencil are undefined after a swap, so a
     * tiler need not store them at the end of the frame (800x600 D24S8: about
-    * 2 MB written per frame otherwise). Only double-buffered swaps through a
-    * winsys framebuffer (the PowerVR flip path). */
+    * 2 MB written per frame otherwise). Must run BEFORE pipe->flush_resource()
+    * submits the render batch, and must also check WinSysDrawBuffer because
+    * non-Zink WGL allocates depth/stencil via the Mesa state tracker rather
+    * than stwfb->textures[]. */
    static int zs_invalidate = -1;   /* C:\ProgramData\sunxi\nozsinval turns it off (A/B) */
    if (zs_invalidate < 0)
       zs_invalidate = GetFileAttributesA("C:\\ProgramData\\sunxi\\nozsinval") == INVALID_FILE_ATTRIBUTES;
    if (zs_invalidate && (args->flags & ST_FLUSH_END_OF_FRAME) && !(args->flags & ST_FLUSH_FRONT) &&
        args->stwfb->fb->winsys_framebuffer && pipe->invalidate_resource) {
-      if (args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL])
-         pipe->invalidate_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+      struct pipe_resource *zs_d = args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL];
+      struct pipe_resource *zs_s = NULL;
+      if (!zs_d && st->ctx && st->ctx->WinSysDrawBuffer) {
+         struct gl_renderbuffer *rb_d = st->ctx->WinSysDrawBuffer->Attachment[BUFFER_DEPTH].Renderbuffer;
+         struct gl_renderbuffer *rb_s = st->ctx->WinSysDrawBuffer->Attachment[BUFFER_STENCIL].Renderbuffer;
+         if (rb_d)
+            zs_d = rb_d->texture;
+         if (rb_s && rb_s->texture != zs_d)
+            zs_s = rb_s->texture;
+      }
+      if (zs_d)
+         pipe->invalidate_resource(pipe, zs_d);
+      if (zs_s)
+         pipe->invalidate_resource(pipe, zs_s);
       if (args->stwfb->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
          pipe->invalidate_resource(pipe, args->stwfb->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
    }
+
+   if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
+      pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
 }
 
 void
@@ -604,10 +618,28 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
    if (!ret)
       return false;
 
-   /* swap the textures */
-   ptex = stwfb->textures[front];
-   stwfb->textures[front] = stwfb->textures[back];
-   stwfb->textures[back] = ptex;
+   if (stwfb->fb->winsys_framebuffer) {
+      /* Winsys framebuffer (e.g. pvr_wgl_framebuffer with kImages > 2) rotated
+       * its current backbuffer inside present(); keep the just-presented buffer
+       * as front and fetch the next backbuffer from the winsys ring. */
+      pipe_resource_reference(&stwfb->textures[front], stwfb->textures[back]);
+      struct pipe_resource *next_back =
+         stwfb->fb->winsys_framebuffer->get_resource(stwfb->fb->winsys_framebuffer,
+                                                     ST_ATTACHMENT_BACK_LEFT);
+      pipe_resource_reference(&stwfb->textures[back], NULL);
+      stwfb->textures[back] = next_back;
+      if (stwfb->textures[front])
+         stwfb->texture_mask |= (1u << front);
+      if (stwfb->textures[back])
+         stwfb->texture_mask |= (1u << back);
+      else
+         stwfb->texture_mask &= ~(1u << back);
+   } else {
+      /* swap the textures */
+      ptex = stwfb->textures[front];
+      stwfb->textures[front] = stwfb->textures[back];
+      stwfb->textures[back] = ptex;
+   }
 
    /* swap msaa_textures */
    ptex = stwfb->msaa_textures[front];
@@ -631,17 +663,19 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
    if (stwfb->needs_fake_front)
       p_atomic_inc(&stwfb->base.stamp);
 
-   /* convert to mask */
-   front = 1 << front;
-   back = 1 << back;
+   if (!stwfb->fb->winsys_framebuffer) {
+      /* convert to mask */
+      front = 1 << front;
+      back = 1 << back;
 
-   /* swap the bits in mask */
-   mask = stwfb->texture_mask & ~(front | back);
-   if (stwfb->texture_mask & front)
-      mask |= back;
-   if (stwfb->texture_mask & back)
-      mask |= front;
-   stwfb->texture_mask = mask;
+      /* swap the bits in mask */
+      mask = stwfb->texture_mask & ~(front | back);
+      if (stwfb->texture_mask & front)
+         mask |= back;
+      if (stwfb->texture_mask & back)
+         mask |= front;
+      stwfb->texture_mask = mask;
+   }
 
    return true;
 }

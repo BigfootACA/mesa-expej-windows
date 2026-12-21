@@ -50,4 +50,34 @@ int pvr_native_cdm_submit(int fd, const struct pvr_device_info *info,
                           const struct pvr_native_cdm *cdm, uint64_t stream, uint64_t border,
                           unsigned shared_dwords, uint32_t wait_sync, uint32_t signal_sync);
 
+enum { PVR_NATIVE_CDM_MIP_SLOTS = 8, PVR_NATIVE_CDM_MIP_MAX_ODD = 3 };
+
+struct pvr_native_cdm_mip_state {
+   struct pvr_native_cdm_kernel morton_kernel, tail_kernel, fence, flush;
+   struct pvr_native_cdm_kernel morton_shared[PVR_NATIVE_CDM_MIP_SLOTS];
+   struct pvr_native_cdm_kernel odd_shared[PVR_NATIVE_CDM_MIP_SLOTS][PVR_NATIVE_CDM_MIP_MAX_ODD];
+   struct pvr_native_cdm_kernel tail_shared[PVR_NATIVE_CDM_MIP_SLOTS];
+   unsigned max_shared_dwords;
+};
+
+bool pvr_native_cdm_mip_init(const struct pvr_native_cdm *cdm,
+                             const struct pvr_device_info *info,
+                             const struct _pco_data *morton_data, uint32_t morton_usc,
+                             uint32_t morton_init_usc, unsigned morton_init_temps,
+                             const struct _pco_data *tail_data, uint32_t tail_usc,
+                             uint32_t tail_init_usc, unsigned tail_init_temps,
+                             void *pds_map, uint32_t pds_offset,
+                             uint64_t cmds_base_addr, unsigned cmds_slot_stride,
+                             unsigned morton_desc_off, unsigned odd_desc_off,
+                             unsigned tail_desc_off,
+                             uint64_t flush_scratch_addr, uint64_t flush_shared_addr,
+                             uint32_t *flush_shared_cpu,
+                             struct pvr_native_cdm_mip_state *out);
+
+void pvr_native_cdm_mip_encode(const struct pvr_native_cdm_mip_state *state,
+                               unsigned slot, const unsigned morton_grid[2],
+                               bool run_morton, unsigned odd_cnt,
+                               const unsigned odd_groups[PVR_NATIVE_CDM_MIP_MAX_ODD],
+                               bool run_tail, uint32_t *commands);
+
 #endif

@@ -214,9 +214,8 @@ load_store_sr(uint block_size_dw,
       uint offset = 0;
 
       while (size_remaining_dw) {
-         uint burst_len = size_remaining_dw;
-         if (size_remaining_dw > block_size_dw)
-            burst_len = block_size_dw == 1024 ? 0 : block_size_dw;
+         uint chunk_dw = size_remaining_dw > block_size_dw ? block_size_dw : size_remaining_dw;
+         uint burst_len = chunk_dw == 1024 ? 0 : chunk_dw;
 
          if (store) {
             nir_dma_st_shregs_pco(store_addr, burst_len, offset, true);
@@ -228,9 +227,9 @@ load_store_sr(uint block_size_dw,
             nir_dma_ld_shregs_pco(store_addr, burst_len, offset);
          }
 
-         offset += block_size_dw;
-         size_remaining_dw -= block_size_dw;
-         store_addr = nir_uadd64_32(store_addr.x, store_addr.y, block_size_dw * sizeof(uint32_t));
+         offset += chunk_dw;
+         size_remaining_dw -= chunk_dw;
+         store_addr = nir_uadd64_32(store_addr.x, store_addr.y, chunk_dw * sizeof(uint32_t));
       }
    }
 }

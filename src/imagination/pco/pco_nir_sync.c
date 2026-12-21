@@ -25,6 +25,7 @@
 #include "util/macros.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -230,6 +231,59 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
 }
 
 static nir_def *
+scalar_exclusive_scan_identity(nir_builder *b, nir_op op, unsigned bit_size, unsigned num_components)
+{
+   nir_def *c = NULL;
+   switch (op) {
+   case nir_op_iadd:
+   case nir_op_ior:
+   case nir_op_ixor:
+      c = nir_imm_intN_t(b, 0, bit_size);
+      break;
+   case nir_op_fadd:
+      c = nir_imm_floatN_t(b, 0.0, bit_size);
+      break;
+   case nir_op_imul:
+      c = nir_imm_intN_t(b, 1, bit_size);
+      break;
+   case nir_op_fmul:
+      c = nir_imm_floatN_t(b, 1.0, bit_size);
+      break;
+   case nir_op_iand:
+      c = nir_imm_intN_t(b, ~0ULL, bit_size);
+      break;
+   case nir_op_umin:
+      c = nir_imm_intN_t(b, ~0ULL, bit_size);
+      break;
+   case nir_op_umax:
+      c = nir_imm_intN_t(b, 0, bit_size);
+      break;
+   case nir_op_imin:
+      c = nir_imm_intN_t(b, (1ULL << (bit_size - 1)) - 1ULL, bit_size);
+      break;
+   case nir_op_imax:
+      c = nir_imm_intN_t(b, 1ULL << (bit_size - 1), bit_size);
+      break;
+   case nir_op_fmin:
+      c = nir_imm_floatN_t(b, INFINITY, bit_size);
+      break;
+   case nir_op_fmax:
+      c = nir_imm_floatN_t(b, -INFINITY, bit_size);
+      break;
+   default:
+      c = nir_imm_intN_t(b, 0, bit_size);
+      break;
+   }
+   if (num_components > 1) {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < num_components; i++)
+         comps[i] = c;
+      return nir_vec(b, comps, num_components);
+   }
+   return c;
+}
+
+static nir_def *
 lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -237,10 +291,31 @@ lower_subgroup_intrinsic(nir_builder *b, nir_instr *instr, void *cb_data)
    switch (intr->intrinsic) {
    case nir_intrinsic_rotate:
    case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
       /* In a scalar subgroup the only participating lane is the input lane. */
       return intr->src[0].ssa;
+
+   case nir_intrinsic_vote_feq:
+   case nir_intrinsic_vote_ieq:
+      return nir_imm_true(b);
+
+   case nir_intrinsic_exclusive_scan:
+      return scalar_exclusive_scan_identity(b,
+                                            nir_intrinsic_reduction_op(intr),
+                                            intr->def.bit_size,
+                                            intr->def.num_components);
 
    case nir_intrinsic_ballot: {
       nir_def *components[NIR_MAX_VEC_COMPONENTS];
@@ -319,8 +394,22 @@ static bool is_subgroup_intrinsic(const nir_instr *instr,
    case nir_intrinsic_load_subgroup_invocation:
    case nir_intrinsic_rotate:
    case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_vote_feq:
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
    case nir_intrinsic_ballot:
    case nir_intrinsic_inverse_ballot:
    case nir_intrinsic_ballot_bitfield_extract:
