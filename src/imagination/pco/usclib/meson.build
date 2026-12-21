@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 pco_usclib_shader_files = files(
+  'bc_decode.cl',
   'common.cl',
   'sync.cl',
   'tex.cl',
