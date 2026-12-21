@@ -38,14 +38,25 @@ pvr_native_pack_linear_filter(const struct pvr_native_filter_tap *input,
           !isfinite(input[i].weight))
          return 0;
 
-      int texel = (int)floor(position);
-      double fraction = position - texel;
-      weights[texel + radius_limit] += (1.0 - fraction) * input[i].weight;
-      weights[texel + 1 + radius_limit] += fraction * input[i].weight;
-      if (texel < first)
-         first = texel;
-      if (texel + 1 > last)
-         last = texel + 1;
+      double nearest = round(position);
+      if (fabs(position - nearest) <= 1e-4 &&
+          nearest >= -radius_limit && nearest < radius_limit) {
+         int texel = (int)nearest;
+         weights[texel + radius_limit] += input[i].weight;
+         if (texel < first)
+            first = texel;
+         if (texel > last)
+            last = texel;
+      } else {
+         int texel = (int)floor(position);
+         double fraction = position - texel;
+         weights[texel + radius_limit] += (1.0 - fraction) * input[i].weight;
+         weights[texel + 1 + radius_limit] += fraction * input[i].weight;
+         if (texel < first)
+            first = texel;
+         if (texel + 1 > last)
+            last = texel + 1;
+      }
    }
 
    unsigned packed = 0;

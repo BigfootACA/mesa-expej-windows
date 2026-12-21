@@ -36,6 +36,7 @@ enum {
    PVR_NATIVE_TILE_BUFFERS = PVR_NATIVE_COLOR_ATTACHMENTS - 1,
    PVR_NATIVE_TILE_ADDRESS_DWORDS = 2 * PVR_NATIVE_TILE_BUFFERS,
    PVR_NATIVE_SAMPLERS = 16,
+   PVR_NATIVE_COMPUTE_SAMPLERS = 32,
    PVR_NATIVE_TEXTURE_ARRAY_LAYERS = 256,
    PVR_NATIVE_VERTEX_CONSTANT_DWORDS = 512 + 4 * MAX_CLIP_PLANES + 4,
    PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS = 256,
@@ -47,11 +48,12 @@ enum {
    PVR_NATIVE_IMAGES = 8,
    PVR_NATIVE_IMAGE_DWORDS = 8,
    PVR_NATIVE_IMAGE_STATE_DWORDS = PVR_NATIVE_IMAGES * PVR_NATIVE_IMAGE_DWORDS + 4 + 3,
-   PVR_NATIVE_UBO_MAX_BYTES = 16384,
+   PVR_NATIVE_UBO_MAX_BYTES = 65536,
    PVR_NATIVE_UBO_DESCRIPTOR_DWORDS = 3,
    PVR_NATIVE_UBO_DWORDS = (1 + PVR_NATIVE_UBO_COUNT) * PVR_NATIVE_UBO_DESCRIPTOR_DWORDS,
    PVR_NATIVE_BLEND_CONSTANT_DWORDS = 4,
    PVR_NATIVE_FRAGMENT_LITERAL_DWORDS = 32,
+   PVR_NATIVE_FRAGMENT_FAST_SHARED_DWORDS = 128,
    PVR_NATIVE_SPILL_DWORDS = 3,
    PVR_NATIVE_FRAGMENT_STATE_DWORDS = PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS + PVR_NATIVE_UBO_DWORDS +
       PVR_NATIVE_SAMPLERS * (1 + PVR_NATIVE_SAMPLER_STATE_DWORDS) +
@@ -60,6 +62,7 @@ enum {
                                    PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
                                    PVR_NATIVE_FRAGMENT_STATE_DWORDS +
                                    PVR_NATIVE_BLEND_CONSTANT_DWORDS + PVR_NATIVE_FRAGMENT_LITERAL_DWORDS + 1 +
+                                   PVR_NATIVE_TEXTURE_STATE_DWORDS + 4 +
                                    PVR_NATIVE_TILE_ADDRESS_DWORDS + 1 + 2 * PVR_NATIVE_SPILL_DWORDS,
 };
 
@@ -84,25 +87,41 @@ enum pvr_native_fbc_layout {
 };
 
 static inline bool pvr_native_fbc_layout_supported(enum pvr_native_fbc_layout fbc,
-                                                   unsigned width, unsigned height, unsigned pitch)
+                                                   unsigned width, unsigned height, unsigned pitch,
+                                                   unsigned cpp)
 {
    if (fbc == PVR_NATIVE_FBC_16X4)
-      return width && height && !(width & 15) && !(height & 3) && pitch == width * 4;
+      return width && height && !(width & 15) && !(height & 3) && cpp && pitch == width * cpp;
    return fbc == PVR_NATIVE_FBC_NONE || (!pitch && pvr_native_fbc_extent_supported(width, height));
 }
+
+struct pvr_device_info;
 
 struct pvr_native_color_surface {
    uint64_t address;
    enum pipe_format format;
    unsigned width, height, pitch, depth, slice, samples;
    enum pvr_native_fbc_layout fbc;
+   bool f16_unorm8;
+   bool downscale;
 };
 
 struct pvr_native_color_layout {
    enum pipe_format formats[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned offsets[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned dwords, tile_mask, tile_count, samples, sample_mask;
+   uint8_t physical_ms_mask;
    bool ignore_sample_mask_out;
+   bool sample_shading;
+   bool f16_unorm8;
+   bool dst_alpha_opaque;
+   bool bg_blend_opaque;
+};
+
+enum pvr_native_sample_rate {
+   PVR_NATIVE_SAMPLE_RATE_INSTANCE = 0,
+   PVR_NATIVE_SAMPLE_RATE_SELECTIVE = 1,
+   PVR_NATIVE_SAMPLE_RATE_FULL = 2,
 };
 
 struct pvr_native_eot_template {
@@ -119,10 +138,14 @@ static inline uint32_t pvr_native_eot_marker(unsigned attachment, unsigned word)
 /* A zero pitch selects a twiddled surface with power-of-two physical extents. */
 void pvr_native_pbe_layout(uint32_t words[4], const struct pvr_native_color_surface *color,
                            unsigned clip_x, unsigned clip_y, unsigned clip_width, unsigned clip_height);
-uint32_t pvr_native_pbe_state_word1(uint64_t address, enum pipe_format format);
+uint32_t pvr_native_pbe_state_word1(uint64_t address, enum pipe_format format, bool f16_unorm8);
 bool pvr_native_render_format_supported(enum pipe_format format);
-bool pvr_native_color_uses_half(enum pipe_format format);
-unsigned pvr_native_color_dwords(enum pipe_format format);
+bool pvr_native_format_pbe_downscalable(const struct pvr_device_info *dev_info,
+                                        enum pipe_format format);
+bool pvr_native_f16_unorm8_enabled(void);
+bool pvr_native_format_supports_f16_unorm8(enum pipe_format format);
+bool pvr_native_color_uses_half(enum pipe_format format, bool f16_unorm8);
+unsigned pvr_native_color_dwords(enum pipe_format format, bool f16_unorm8);
 
 struct pvr_native_texture_info {
    uint64_t address;
@@ -146,7 +169,12 @@ bool pvr_native_encode_texture(uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS],
 /* Emit a color tile, or release the tile without writeback for target zero. */
 bool pvr_native_encode_render_eot(uint8_t usc[PVR_NATIVE_RENDER_EOT_BYTES],
                                    uint32_t task[PVR_NATIVE_RENDER_EOT_DATA_WORDS],
-                                   uint64_t target, enum pipe_format format, uint32_t usc_offset);
+                                   uint64_t target, enum pipe_format format, bool f16_unorm8,
+                                   uint32_t usc_offset);
+
+/* Patch only the target PBE state immediates of an already-encoded single-RT EOT USC program. */
+bool pvr_native_patch_render_eot(uint8_t usc[PVR_NATIVE_RENDER_EOT_BYTES],
+                                  uint64_t target, enum pipe_format format, bool f16_unorm8);
 
 struct pvr_native_ppp {
    uint32_t draw[PVR_NATIVE_PPP_WORDS + 4]; /* Optional stencil and stream-out words. */
@@ -289,7 +317,7 @@ bool pvr_native_encode_shared_upload(struct pvr_native_shared_upload *upload,
 struct pvr_native_pixel_program {
    uint32_t shader[12];
    uint32_t uniform_code[4];
-   uint32_t uniform_data[4];
+   uint32_t uniform_data[8];
 };
 
 /* Set up a pixel USC task and its shared-register DMA. */
@@ -309,7 +337,7 @@ struct pvr_native_fragment_info {
    unsigned color_dwords;
    uint64_t depth_clear;
    enum pipe_format depth_format;
-   bool load_depth, compressed_depth, preserve_empty_tiles, depth_only;
+   bool load_depth, load_stencil, compressed_depth, preserve_empty_tiles, depth_only;
    unsigned eot_data_offset;
    /* Packed CR_PDS_BGRND{0,1,3} register values for the two load programs. */
    uint32_t background[6];
@@ -393,7 +421,7 @@ struct pvr_native_draw_info {
    const uint32_t *tile_addresses;
    const struct pvr_native_eot_template *mrt_eot;
    enum pvr_native_topology topology;
-   struct pvr_native_vertex_stream streams[PVR_NATIVE_VERTEX_STREAMS];
+   const struct pvr_native_vertex_stream *streams;
    unsigned stream_count;
    bool robust_vertex_fetch;
    unsigned vertex_inputs, vertex_outputs, vertex_temps, fragment_temps;
@@ -407,13 +435,18 @@ struct pvr_native_draw_info {
    uint32_t fragment_spill[PVR_NATIVE_SPILL_DWORDS];
    uint32_t pds_offset, vertex_usc, fragment_usc, background_usc, eot_usc;
    uint32_t vertex_preamble, vertex_preamble_temps, vertex_uniform_results;
+   uint32_t fragment_preamble, fragment_preamble_temps, fragment_uniform_results;
+   bool dual_phase;
+   uint32_t fragment_phase1_usc;
+   const uint32_t *bg_blend_tex;
    uint32_t clear_color[PVR_NATIVE_COLOR_OUTPUT_DWORDS];
    uint64_t clear_depth;
    enum pipe_format depth_format;
-   bool triangle_merge, load_depth, compressed_depth, packed_zs, reads_color;
+   bool triangle_merge, load_depth, load_stencil, compressed_depth, packed_zs, reads_color;
    const float *depth_range;
    uint8_t isp_user_pass;
-   bool punch_through, depth_feedback, skip_fragment, depth_only, z_only_render, sample_rate_full;
+   uint8_t sample_rate;
+   bool punch_through, depth_feedback, skip_fragment, depth_only, z_only_render;
    bool reads_front_face;
    unsigned front_face_op;
    bool reuse_vertex_constants;
@@ -428,6 +461,8 @@ struct pvr_native_draw_info {
    unsigned texture_slots;
    const uint32_t *background_texture;
    unsigned background_temps, background_dwords;
+   const void *clear_background_usc;
+   unsigned clear_background_size, clear_background_dwords;
    const void *fragment_constants;
    const float *blend_constants;
    const uint32_t *fragment_literals;
@@ -444,6 +479,15 @@ struct pvr_native_draw_streams {
     * program. Zero words when the draw needs more state. */
    uint32_t vertex_state[5];
    unsigned vertex_state_words;
+   /* Minimal PPP PDS state packet (header + ptr0 [+ ptr1] + placeholder ptr3)
+    * for a later fast-path draw that updates only fragment default uniforms. */
+   uint32_t frag_ppp_pds[7];
+   unsigned frag_ppp_words;
+   unsigned frag_shared_dwords;
+   unsigned frag_constant_base;
+   uint32_t frag_preamble_task[2];
+   bool has_frag_preamble;
+   uint32_t *frag_shared_out;
 };
 
 /* One fresh color attachment with a clear, followed by a triangle list. */
@@ -476,7 +520,8 @@ static inline bool pvr_native_zs_float(enum pipe_format format)
 uint32_t pvr_native_depth_size(enum pipe_format format, unsigned width, unsigned height);
 bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
                                    uint64_t address, unsigned width, unsigned height, unsigned samples,
-                                   enum pipe_format format, uint64_t clear, bool load, bool compressed);
+                                   enum pipe_format format, uint64_t clear,
+                                   bool load_depth, bool load_stencil, bool compressed);
 
 /* BXM-4-64 geometry firmware header for a single completed render. */
 bool pvr_native_encode_geometry(uint32_t stream[PVR_NATIVE_GEOMETRY_WORDS],
@@ -485,6 +530,7 @@ bool pvr_native_encode_geometry(uint32_t stream[PVR_NATIVE_GEOMETRY_WORDS],
 
 /* BXM-4-64, single-sampled linear RGBA8 with no depth/stencil attachment. */
 void pvr_native_discard_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS]);
+bool pvr_native_fragment_stores_zs(const uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS]);
 bool pvr_native_encode_fragment(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
                                 const struct pvr_native_fragment_info *info);
 

@@ -190,8 +190,10 @@ pvr_native_nir_uniform_linear_filter(nir_builder *b, nir_def *root,
    }
    if (!(total > 0 && total <= 1.0 && lo >= -63 && hi < 63))
       return false;
-   /* The footprint includes both endpoints of each linear sample. */
-   unsigned taps = ((unsigned)ceil(hi - lo) + 3) / 2;
+   /* The footprint includes both endpoints of each linear sample; ignore
+    * sub-1e-4 FP32 rounding that pvr_native_pack_linear_filter() snaps. */
+   double span = hi - lo;
+   unsigned taps = ((unsigned)ceil(span > 1e-4 ? span - 1e-4 : 0.0) + 3) / 2;
    if (taps >= match.count)
       return false;
 

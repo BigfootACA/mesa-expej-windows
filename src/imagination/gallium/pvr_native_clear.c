@@ -36,7 +36,7 @@ bool pvr_native_encode_clear(uint32_t stream[PVR_NATIVE_TRANSFER_WORDS],
        y >= height || !rect_height || rect_height > height - y ||
        !address || address >= (UINT64_C(1) << 40) || (address & 3) ||
        (surface->depth && (surface->depth > 2048 || surface->slice >= surface->depth || pitch_bytes || surface->fbc)) ||
-       !pvr_native_fbc_layout_supported(surface->fbc, width, height, pitch_bytes) ||
+       !pvr_native_fbc_layout_supported(surface->fbc, width, height, pitch_bytes, cpp) ||
        (surface->fbc == PVR_NATIVE_FBC_16X4 && (((x | rect_width) & 15) || ((y | rect_height) & 3))) ||
        (pitch_bytes && (pitch_bytes < width * cpp || (pitch_bytes & 63) || pitch_bytes > 8192 * cpp)) ||
        ((pds_data_offset | pds_code_offset | usc_offset) & 15))
@@ -45,7 +45,7 @@ bool pvr_native_encode_clear(uint32_t stream[PVR_NATIVE_TRANSFER_WORDS],
    memset(stream, 0, PVR_NATIVE_TRANSFER_WORDS * sizeof(*stream));
    stream[0] = PVR_NATIVE_TRANSFER_WORDS * sizeof(*stream); /* KMD_STREAM_HDR */
    pvr_native_pbe_layout(&stream[10], surface, x, y, rect_width, rect_height);
-   unsigned color_dwords = pvr_native_color_dwords(surface->format);
+   unsigned color_dwords = pvr_native_color_dwords(surface->format, surface->f16_unorm8);
    if (color_dwords > PVR_NATIVE_COLOR_OUTPUT_DWORDS)
       return false;
    stream[29] = 0x7ff8 | (color_dwords > 2); /* CR_USC_PIXEL_OUTPUT_CTRL: two or four registers. */
@@ -71,7 +71,7 @@ bool pvr_native_encode_clear(uint32_t stream[PVR_NATIVE_TRANSFER_WORDS],
    eot_data[0] = usc_offset;
    /* PBE STATE_WORD0/1: target address in four-byte units, U8 packing. */
    eot_data[2] = (uint32_t)(address >> 2);
-   eot_data[3] = pvr_native_pbe_state_word1(address, surface->format);
+   eot_data[3] = pvr_native_pbe_state_word1(address, surface->format, surface->f16_unorm8);
    eot_data[4] = 0x90000002; /* DMA two state dwords before running end-of-tile USC. */
    return true;
 }
