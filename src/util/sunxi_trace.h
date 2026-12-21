@@ -2,6 +2,8 @@
 #ifndef SUNXI_TRACE_H
 #define SUNXI_TRACE_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +16,7 @@ extern "C" {
  * goes over KDNET and slowed the whole board to a crawl. Nothing is written
  * unless a trace session enables the provider.
  */
+bool sunxi_trace_enabled(void);
 void sunxi_trace_write(const char *msg);
 void sunxi_trace_printf(const char *format, ...)
 #if defined(__GNUC__) || defined(__clang__)

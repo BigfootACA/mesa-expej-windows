@@ -67,6 +67,12 @@ typedef enum {
     SunxiGpuEscAccelDiClose      = 50,
     SunxiGpuEscAccelDi           = 51,
     SunxiGpuEscAccelVeEncode      = 52, /* linear NV12 from a caller-owned BO */
+    SunxiGpuEscDisplayWriteback   = 53, /* DE352 hardware write-back (RTWB) capture of active display */
+    SunxiGpuEscDisplayQuery       = 54,
+    SunxiGpuEscDisplayExtQuery    = 55,
+    SunxiGpuEscDisplayAwonder     = 56,
+    SunxiGpuEscVidSchStats        = 57,
+    SunxiGpuEscNodeStats          = 58,
 } SUNXI_GPU_ESC_OP;
 
 /*
@@ -140,6 +146,13 @@ typedef enum {
 #define SUNXI_GPU_SUBMIT_FLAG_BATCH              (1u << 3)
 #define SUNXI_GPU_SUBMIT_BATCH_MAX_BYTES         8192u
 #define SUNXI_GPU_SUBMIT_BATCH_MAX_CMDS          16u
+/*
+ * WAIT_ON_FRAG (kernel drivers with SUNXI_GPU_DEV_CAP_WAIT_ON_FRAG, 1.0.0.387+):
+ * for COMBINED_GEOM_FRAG, attach wait_fence and WAIT_LIST to the fragment
+ * queue (alongside the geometry->fragment fence) instead of the geometry queue,
+ * so geometry can overlap with prior work whose writes only fragment reads.
+ */
+#define SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG       (1u << 4)
 
 typedef struct {
     uint32_t magic;
@@ -222,6 +235,14 @@ typedef struct {
  * (1.0.0.203). The video engine does not set it (32-bit address registers).
  */
 #define SUNXI_GPU_BO_FLAG_HIGH_OK     (1u << 6)
+/* VidMm-backed BO (TODO #43): phys_addr carries the caller's SUNXI_WDDM_ALLOC_MESA_BO token. */
+#define SUNXI_GPU_BO_FLAG_VIDMM_TOKEN (1u << 7)
+/* Metadata: BO holds a PowerVR FBCDC v13 16x4 lossless compressed image (header + body). */
+#define SUNXI_GPU_BO_FLAG_TFBC_16X4   (1u << 8)
+/* Physical CONTIGUOUS | BELOW_4G run whose last byte fits a 31-bit
+ * address field (MPEG-4 auxiliary state when VE uses physical addresses).
+ * Incompatible with HIGH_OK, IOMMU_OK and VIDMM_TOKEN. */
+#define SUNXI_GPU_BO_FLAG_BELOW_2G    (1u << 9)
 
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
@@ -296,10 +317,20 @@ typedef struct {
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
     uint32_t vm_handle;    /* in */
-    uint32_t ctx_type;     /* in: 1=Render(GEOM+FRAG), 2=Compute(CDM), 3=Transfer(TDM) */
-    uint32_t priority;     /* in */
+    uint32_t ctx_type;     /* in: 1=Render(GEOM+FRAG), 2=Compute(CDM), 3=Transfer(TDM), 4=TransferFrag */
+    uint32_t priority;     /* in: 0=Low, 1=Normal, 2=High */
     uint32_t ctx_handle;   /* out */
 } SUNXI_GPU_ESC_CTX_CREATE;
+
+/* Extended CTX_CREATE carrying PowerVR hardware context-switch static state (same op). */
+#define SUNXI_GPU_CTX_STATIC_STATE_QWORDS 23u /* 184 B = sizeof(PVR_FWIF_GEOM_REGS_CSWITCH) */
+typedef struct {
+    SUNXI_GPU_ESC_CTX_CREATE base;
+    uint64_t callstack_addr;       /* in: VDM callstack GPU VA (Render only, 0 otherwise) */
+    uint32_t static_state_bytes;   /* in: 0, 184 (Render GEOM cswitch), or 56 (Compute CDM cswitch) */
+    uint32_t reserved;
+    uint64_t static_state[SUNXI_GPU_CTX_STATIC_STATE_QWORDS];
+} SUNXI_GPU_ESC_CTX_CREATE_EX;
 
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
@@ -386,7 +417,7 @@ typedef struct {
     uint32_t flags;            /* in: SUNXI_GPU_SUBMIT_FLAG_* */
     uint32_t cmd_bytes;        /* in: bytes of primary command stream following struct */
     uint32_t frag_bytes;       /* in: bytes of paired FRAG command stream (when COMBINED) */
-    uint64_t wait_fence;       /* in */
+    uint64_t wait_fence;       /* in: wait fence; out: completed_seq (when SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED) */
     uint64_t signal_fence;     /* out */
 } SUNXI_GPU_ESC_SUBMIT;
 
@@ -935,6 +966,9 @@ typedef struct {
  * later flip moved the screen elsewhere (BO_DESTROY answers
  * STATUS_DEVICE_BUSY), so ask again, with the same key, before freeing it.
  */
+#define SUNXI_GPU_SCANOUT_FLAG_TFBC_16X4 (1u << 0) /* PowerVR FBCDC v13 lossless 16x4 (DE352 TFBD) */
+#define SUNXI_GPU_SCANOUT_FLAG_RGBA      (1u << 1) /* RGBA/RGBX byte order (default: BGRA/BGRX) */
+
 typedef struct {
     SUNXI_GPU_ESC_HEADER hdr;
     uint64_t key;               /* in: scan-out key of the primary's allocation */
@@ -943,7 +977,7 @@ typedef struct {
     uint32_t height;
     uint32_t pitch;             /* in: bytes per row */
     uint32_t on_screen;         /* out, bo_handle 0: 1 = pages of this key are still shown and kept */
-    uint32_t reserved;
+    uint32_t flags;             /* in: SUNXI_GPU_SCANOUT_FLAG_* (0 = linear BGRA/BGRX) */
 } SUNXI_GPU_ESC_SCANOUT_BIND;
 
 /*
@@ -966,6 +1000,7 @@ typedef struct {
  * held after ~1.5 s is completed anyway (below the OS timeout detection).
  */
 #define SUNXI_GPU_TRACK_MAGIC 0x4B435254u   /* 'TRCK' */
+#define SUNXI_GPU_TRACK_FLAG_DURATION_US (1u << 0) /* gpu_seq holds duration in microseconds (non-PVR engines) */
 
 /*
  * Kernel driver capabilities, answered in the DEV_QUERY header's reserved
@@ -975,6 +1010,75 @@ typedef struct {
 #define SUNXI_GPU_DEV_CAP_TRACK (1u << 0)   /* holds SUNXI_GPU_TRACK_CMD packets */
 #define SUNXI_GPU_DEV_CAP_WAIT_LIST (1u << 1)   /* SUBMIT takes SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST */
 #define SUNXI_GPU_DEV_CAP_BATCH     (1u << 2)   /* SUBMIT takes SUNXI_GPU_SUBMIT_FLAG_BATCH */
+#define SUNXI_GPU_DEV_CAP_WAIT_ON_FRAG (1u << 3) /* SUBMIT takes SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG */
+#define SUNXI_GPU_DEV_CAP_MPO       (1u << 4)   /* WDDM 2.1 Multi-Plane Overlay (MPO3 on DE352) */
+#define SUNXI_GPU_DEV_CAP_CTXSWITCH (1u << 5)   /* PowerVR FW hardware context switching + finer preemption */
+#define SUNXI_GPU_DEV_CAP_RUNTIME_PM (1u << 6)  /* WDDM PoFx runtime power management (idle F1 power-gating + D3) */
+#define SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED (1u << 7) /* SUBMIT returns completed_seq in wait_fence */
+#define SUNXI_GPU_DEV_CAP_SCANOUT_TFBD (1u << 8) /* DE352 direct compressed scanout (SUNXI_GPU_SCANOUT_FLAG_TFBC_16X4) */
+#define SUNXI_GPU_DEV_CAP_SHARE_FENCE  (1u << 9) /* SHARE_ESC_QUERY pitch=3/4 cross-process GPU fence pipelining */
+#define SUNXI_GPU_DEV_CAP_VIDMM_BO     (1u << 10) /* BO_CREATE accepts SUNXI_GPU_BO_FLAG_VIDMM_TOKEN (D3DKMT VidMm BOs) */
+#define SUNXI_GPU_DEV_CAP_DISPLAY_WB   (1u << 11) /* DE352 hardware write-back (SunxiGpuEscDisplayWriteback = 53) */
+#define SUNXI_GPU_DEV_CAP_VIDEO_NODES  (1u << 12) /* WDDM nodes 3 (Video Decode) & 4 (Video Processing) + DURATION_US track */
+#define SUNXI_GPU_DEV_CAP_HW_GAMMA     (1u << 13)
+#define SUNXI_GPU_DEV_CAP_DISPLAY_EXT  (1u << 14)
+#define SUNXI_GPU_DEV_CAP_DISPLAY_AWONDER (1u << 15)
+#define SUNXI_GPU_DEV_CAP_VIDSCH       (1u << 16) /* WDDM native VidSch D3DKMTSubmitCommand -> SubmitCommandVirtual (#70) */
+#define SUNXI_GPU_DEV_CAP_MULTINODE_6  (1u << 17) /* 6 WDDM engine nodes (incl. Copy/TQ3D & Video Encode) + op 58 (#77) */
+
+#define SUNXI_GPU_SUBMIT_FLAG_RAW_KMD_FENCE (1u << 31) /* UMD hint: bypass VidSch and return global KMD fence_seq */
+#define SUNXI_VIDSCH_FENCE_TAG              (1ULL << 62) /* Process-local WDDM monitored fence handle: bit62 | (node<<56) | val */
+
+#define SUNXI_WDDM_VIDSCH_CTX_MAGIC   0x53585643u /* 'SXVC' */
+#define SUNXI_WDDM_VIDSCH_PRIV_MAGIC  0x53585653u /* 'SXVS' */
+#define SUNXI_WDDM_VIDSCH_PRIV_MAX    3840u       /* fits safely inside 4096 B DmaBufferPrivateData */
+
+typedef struct {
+    uint32_t magic;            /* SUNXI_WDDM_VIDSCH_CTX_MAGIC */
+    uint32_t version;          /* 1 */
+    uint32_t flags;            /* reserved */
+    uint32_t reserved;
+} SUNXI_WDDM_VIDSCH_CTX_PRIV;
+
+typedef struct {
+    uint32_t magic;            /* SUNXI_WDDM_VIDSCH_PRIV_MAGIC */
+    uint32_t total_bytes;      /* sizeof(SUNXI_WDDM_VIDSCH_PRIV) + optional wait_list + cmd_bytes + frag_bytes */
+    SUNXI_GPU_ESC_SUBMIT req;  /* identical submit header to SunxiGpuEscSubmit */
+} SUNXI_WDDM_VIDSCH_PRIV;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t worker_running;
+    uint32_t active_contexts;
+    uint64_t submitted[5];
+    uint64_t completed[5];
+    uint64_t failed[5];
+    uint64_t queue_full_drops;
+    uint64_t total_wait_us;
+} SUNXI_GPU_ESC_VIDSCH_STATS;
+
+#define SUNXI_WDDM_MAX_NODES 6u
+#define SUNXI_NODE_SCHED_FLAG_MULTI_ENGINE     (1u << 0)
+#define SUNXI_NODE_SCHED_FLAG_PREEMPT          (1u << 1)
+#define SUNXI_NODE_SCHED_FLAG_CANCEL           (1u << 2)
+#define SUNXI_NODE_SCHED_FLAG_VIDSCH           (1u << 3)
+#define SUNXI_NODE_SCHED_FLAG_HW_QUEUE_DEPTH8  (1u << 4)
+#define SUNXI_NODE_SCHED_FLAG_VSYNC_POWERSAVE  (1u << 5)
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint32_t node_count;
+    uint32_t wddm_version;
+    uint32_t ddi_version;
+    uint32_t sched_flags;
+    uint32_t hw_queue_packet_cap;
+    uint32_t reserved;
+    uint64_t wddm_submits[SUNXI_WDDM_MAX_NODES];
+    uint64_t wddm_preempts[SUNXI_WDDM_MAX_NODES];
+    uint64_t vidsch_sub[SUNXI_WDDM_MAX_NODES];
+    uint64_t vidsch_cmp[SUNXI_WDDM_MAX_NODES];
+    uint64_t vidsch_fail[SUNXI_WDDM_MAX_NODES];
+} SUNXI_GPU_ESC_NODE_STATS;
 
 typedef struct {
     uint32_t magic;             /* SUNXI_GPU_TRACK_MAGIC */

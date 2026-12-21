@@ -47,6 +47,11 @@ static void pvr_wddm_bo_unref(struct pvr_wddm_winsys_bo *wbo)
       wbo->handle = 0u;
    }
 
+   if (wbo->wddm_kmt_res) {
+      (void)SunxiWddmSharedDestroy(wddm_ws->adapter, wbo->wddm_kmt_res);
+      wbo->wddm_kmt_res = 0u;
+   }
+
    vk_free(wddm_ws->base.alloc, wbo);
 }
 
@@ -140,6 +145,138 @@ VkResult pvr_wddm_winsys_buffer_get_fd(UNUSED struct pvr_winsys_bo *bo,
                                        UNUSED int *const fd_out)
 {
    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VkResult pvr_wddm_winsys_buffer_get_win32_handle(struct pvr_winsys_bo *bo,
+                                                 uint32_t handle_type,
+                                                 const void *sec_attr,
+                                                 uint32_t access,
+                                                 const wchar_t *name,
+                                                 void **const handle_out)
+{
+   struct pvr_wddm_winsys *wddm_ws = to_pvr_wddm_winsys(bo->ws);
+   struct pvr_wddm_winsys_bo *wbo = to_pvr_wddm_winsys_bo(bo);
+   const bool want_nt =
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+   const bool want_kmt =
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT ||
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+   if (!want_nt && !want_kmt)
+      return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   if (!wbo->wddm_kmt_res) {
+      static volatile LONG g_vk_share_seq = 0;
+      const uint64_t tok = (UINT64_C(0x56) << 56) |
+                           ((uint64_t)GetCurrentProcessId() << 24) |
+                           (uint64_t)(uint32_t)InterlockedIncrement(&g_vk_share_seq);
+      uint32_t kmt_res = 0u, kmt_global = 0u;
+      int32_t st = SunxiWddmSharedCreate(wddm_ws->adapter, bo->size, tok,
+                                         want_nt ? 1 : 0, &kmt_res, &kmt_global);
+      if (st < 0 || !kmt_res) {
+         return vk_errorf(NULL, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "SunxiWddmSharedCreate(nt=%d) failed (0x%08x)",
+                          want_nt ? 1 : 0, (uint32_t)st);
+      }
+      st = SunxiWddmBoExport(wddm_ws->adapter, wbo->handle, tok);
+      if (st < 0) {
+         (void)SunxiWddmSharedDestroy(wddm_ws->adapter, kmt_res);
+         return vk_errorf(NULL, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "SunxiWddmBoExport(bo=%u) failed (0x%08x)",
+                          wbo->handle, (uint32_t)st);
+      }
+      wbo->share_token = tok;
+      wbo->wddm_kmt_res = kmt_res;
+      wbo->wddm_kmt_global = kmt_global;
+      wbo->wddm_is_nt = want_nt;
+   }
+
+   if (want_kmt) {
+      if (!wbo->wddm_kmt_global)
+         return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      *handle_out = (void *)(uintptr_t)wbo->wddm_kmt_global;
+      return VK_SUCCESS;
+   }
+
+   void *nt_handle = NULL;
+   int32_t st = SunxiWddmSharedToNtHandle(wddm_ws->adapter, wbo->wddm_kmt_res,
+                                          sec_attr, access, name, &nt_handle);
+   if (st < 0 || !nt_handle) {
+      return vk_errorf(NULL, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "SunxiWddmSharedToNtHandle failed (0x%08x)", (uint32_t)st);
+   }
+   *handle_out = nt_handle;
+   return VK_SUCCESS;
+}
+
+VkResult pvr_wddm_winsys_buffer_create_from_win32_handle(struct pvr_winsys *ws,
+                                                         uint32_t handle_type,
+                                                         void *handle,
+                                                         UNUSED const wchar_t *name,
+                                                         struct pvr_winsys_bo **const bo_out)
+{
+   struct pvr_wddm_winsys *wddm_ws = to_pvr_wddm_winsys(ws);
+   const bool is_nt =
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+   const bool is_kmt =
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT ||
+      handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+   if ((!is_nt && !is_kmt) || !handle)
+      return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   SUNXI_WDDM_SHARED_INFO info;
+   uint32_t kmt_res = 0u;
+   int32_t st = 0;
+   if (is_kmt) {
+      st = SunxiWddmSharedToken(wddm_ws->adapter, (uint32_t)(uintptr_t)handle, &info);
+   } else {
+      st = SunxiWddmSharedTokenFromNtHandle(wddm_ws->adapter, handle, &info, &kmt_res);
+   }
+   if (st < 0) {
+      return vk_errorf(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "SharedToken open (nt=%d) failed (0x%08x)",
+                       is_nt ? 1 : 0, (uint32_t)st);
+   }
+
+   uint64_t share_token = 0ULL;
+   memcpy(&share_token, info.priv + 56, sizeof(share_token));
+   if (!share_token) {
+      if (kmt_res) (void)SunxiWddmSharedDestroy(wddm_ws->adapter, kmt_res);
+      return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   uint32_t bo_handle = 0u, bo_flags = 0u;
+   uint64_t bo_size = 0ULL;
+   st = SunxiWddmBoImport(wddm_ws->adapter, share_token, &bo_handle, &bo_size, &bo_flags);
+   if (st < 0 || !bo_handle) {
+      if (kmt_res) (void)SunxiWddmSharedDestroy(wddm_ws->adapter, kmt_res);
+      return vk_errorf(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "SunxiWddmBoImport(token=0x%" PRIx64 ") failed (0x%08x)",
+                       share_token, (uint32_t)st);
+   }
+
+   struct pvr_wddm_winsys_bo *wbo = vk_zalloc(
+      ws->alloc, sizeof(*wbo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!wbo) {
+      (void)SunxiWddmBoDestroy(wddm_ws->adapter, bo_handle);
+      if (kmt_res) (void)SunxiWddmSharedDestroy(wddm_ws->adapter, kmt_res);
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   wbo->base.ws = ws;
+   wbo->base.size = bo_size;
+   wbo->base.map = NULL;
+   wbo->base.is_imported = true;
+   wbo->handle = bo_handle;
+   /* Cross-device/API shared memory: bypass GPU SLC so CPU/other-device writes are visible. */
+   wbo->mmu_flags = PVR_MMU_FLAG_SLC_BYPASS;
+   wbo->share_token = share_token;
+   wbo->wddm_kmt_res = kmt_res;
+   wbo->wddm_is_nt = is_nt;
+   p_atomic_set(&wbo->ref_count, 1);
+
+   *bo_out = &wbo->base;
+   return VK_SUCCESS;
 }
 
 VkResult pvr_wddm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)

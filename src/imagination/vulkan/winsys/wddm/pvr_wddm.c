@@ -345,6 +345,10 @@ static const struct pvr_winsys_ops wddm_winsys_ops = {
    .buffer_create_from_fd = pvr_wddm_winsys_buffer_create_from_fd,
    .buffer_destroy = pvr_wddm_winsys_buffer_destroy,
    .buffer_get_fd = pvr_wddm_winsys_buffer_get_fd,
+#ifdef _WIN32
+   .buffer_create_from_win32_handle = pvr_wddm_winsys_buffer_create_from_win32_handle,
+   .buffer_get_win32_handle = pvr_wddm_winsys_buffer_get_win32_handle,
+#endif
    .buffer_map = pvr_wddm_winsys_buffer_map,
    .buffer_unmap = pvr_wddm_winsys_buffer_unmap,
    .heap_alloc = pvr_wddm_winsys_heap_alloc,
@@ -381,6 +385,7 @@ VkResult pvr_wddm_winsys_create(const VkAllocationCallbacks *alloc,
    wddm_ws->base.alloc = alloc;
    wddm_ws->base.page_size = 4096u;
    wddm_ws->base.log2_page_size = 12u;
+   wddm_ws->base.features.timestamp_buffer = true;
 
    wddm_ws->base.syncobj_type = pvr_wddm_sync_type;
    wddm_ws->base.timeline_syncobj_type =
@@ -407,6 +412,59 @@ VkResult pvr_wddm_winsys_create(const VkAllocationCallbacks *alloc,
    }
 
    wddm_ws->bvnc = wddm_ws->dev_query.bvnc;
+
+   {
+      SUNXI_GPU_ESC_ACCEL_QUERY aq;
+      memset(&aq, 0, sizeof(aq));
+      if (SunxiWddmEscape(wddm_ws->adapter, SunxiGpuEscAccelQuery, &aq, sizeof(aq)) == 0 &&
+          aq.hdr.status == 0 && aq.ve_bound && (aq.ve_codecs & 0x3u)) {
+         wddm_ws->base.features.video_decode_codecs = aq.ve_codecs & 0x3u;
+         wddm_ws->base.features.video_decode_max_width = aq.ve_max_width ? aq.ve_max_width : 4096u;
+         wddm_ws->base.features.video_decode_max_height = aq.ve_max_height ? aq.ve_max_height : 2304u;
+         wddm_ws->base.features.video_decode_flags = aq.ve_flags;
+      }
+   }
+
+   /* Probe Allwinner A733 VE2 hardware video encoder (ACPI\RADXA901). */
+   {
+      typedef DWORD (WINAPI *PFN_CM_Get_Device_Interface_List_SizeW)(PULONG, LPGUID, LPCWSTR, ULONG);
+      typedef DWORD (WINAPI *PFN_CM_Get_Device_Interface_ListW)(LPGUID, LPCWSTR, LPWSTR, ULONG, ULONG);
+      static const GUID kVeEncGuid = {
+         0x06e9eb3f, 0x7263, 0x46bf, { 0x87, 0x5e, 0x5b, 0x35, 0x33, 0x52, 0xb0, 0xb9 }
+      };
+      HMODULE cfg = LoadLibraryW(L"cfgmgr32.dll");
+      if (cfg) {
+         PFN_CM_Get_Device_Interface_List_SizeW pSize =
+            (PFN_CM_Get_Device_Interface_List_SizeW)GetProcAddress(cfg, "CM_Get_Device_Interface_List_SizeW");
+         PFN_CM_Get_Device_Interface_ListW pList =
+            (PFN_CM_Get_Device_Interface_ListW)GetProcAddress(cfg, "CM_Get_Device_Interface_ListW");
+         if (pSize && pList) {
+            GUID g = kVeEncGuid;
+            ULONG chars = 0;
+            if (pSize(&chars, &g, NULL, 0) == 0 && chars > 1u) {
+               wchar_t *buf = (wchar_t *)calloc(chars, sizeof(wchar_t));
+               if (buf) {
+                  if (pList(&g, NULL, buf, chars, 0) == 0 && buf[0] != L'\0') {
+                     HANDLE h = CreateFileW(buf, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            NULL, OPEN_EXISTING, 0, NULL);
+                     if (h == INVALID_HANDLE_VALUE) {
+                        h = CreateFileW(buf, GENERIC_WRITE, FILE_SHARE_WRITE,
+                                        NULL, OPEN_EXISTING, 0, NULL);
+                     }
+                     if (h != INVALID_HANDLE_VALUE) {
+                        CloseHandle(h);
+                        wddm_ws->base.features.video_encode_codecs = 0x3u;
+                        wddm_ws->base.features.video_encode_max_width = 3840u;
+                        wddm_ws->base.features.video_encode_max_height = 2160u;
+                     }
+                  }
+                  free(buf);
+               }
+            }
+         }
+         FreeLibrary(cfg);
+      }
+   }
 
    uint64_t pc_phys = 0ULL;
    int32_t st = SunxiWddmVmCreate(wddm_ws->adapter, &wddm_ws->vm_handle, &pc_phys);

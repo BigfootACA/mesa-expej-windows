@@ -53,6 +53,10 @@ struct pvr_wddm_winsys_bo {
    uint32_t handle;
    uint32_t mmu_flags;
    int ref_count;
+   uint64_t share_token;
+   uint32_t wddm_kmt_res;
+   uint32_t wddm_kmt_global;
+   bool wddm_is_nt;
 };
 
 #define to_pvr_wddm_winsys_bo(bo) \
@@ -109,12 +113,20 @@ struct pvr_wddm_winsys_transfer_ctx {
 
 #define PVR_WDDM_SYNC_MAX_FENCES SUNXI_GPU_SUBMIT_MAX_WAITS
 
+struct pvr_wddm_shared_sync {
+   uint32_t magic;
+   uint32_t state;      /* 0 = unsignaled, 1 = signaled, 2 = fence pending */
+   uint64_t fence_seq;
+};
+
 struct pvr_wddm_sync {
    struct vk_sync base;
    struct pvr_wddm_winsys *ws;
    bool signaled;
    uint32_t fence_count;
    uint64_t fences[PVR_WDDM_SYNC_MAX_FENCES];
+   void *shmem_handle;
+   struct pvr_wddm_shared_sync *shared;
 };
 
 extern const struct vk_sync_type pvr_wddm_sync_type;
@@ -162,6 +174,17 @@ VkResult pvr_wddm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                                struct pvr_winsys_bo **const bo_out);
 void pvr_wddm_winsys_buffer_destroy(struct pvr_winsys_bo *bo);
 VkResult pvr_wddm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo, int *const fd_out);
+VkResult pvr_wddm_winsys_buffer_create_from_win32_handle(struct pvr_winsys *ws,
+                                                         uint32_t handle_type,
+                                                         void *handle,
+                                                         const wchar_t *name,
+                                                         struct pvr_winsys_bo **const bo_out);
+VkResult pvr_wddm_winsys_buffer_get_win32_handle(struct pvr_winsys_bo *bo,
+                                                 uint32_t handle_type,
+                                                 const void *sec_attr,
+                                                 uint32_t access,
+                                                 const wchar_t *name,
+                                                 void **const handle_out);
 VkResult pvr_wddm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_wddm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 

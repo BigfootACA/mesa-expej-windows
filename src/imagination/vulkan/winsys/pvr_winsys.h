@@ -385,6 +385,19 @@ struct pvr_winsys_ops {
    void (*buffer_destroy)(struct pvr_winsys_bo *bo);
 
    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
+#ifdef _WIN32
+   VkResult (*buffer_create_from_win32_handle)(struct pvr_winsys *ws,
+                                               uint32_t handle_type,
+                                               void *handle,
+                                               const wchar_t *name,
+                                               struct pvr_winsys_bo **const bo_out);
+   VkResult (*buffer_get_win32_handle)(struct pvr_winsys_bo *bo,
+                                       uint32_t handle_type,
+                                       const void *sec_attr,
+                                       uint32_t access,
+                                       const wchar_t *name,
+                                       void **const handle_out);
+#endif
 
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
@@ -482,6 +495,13 @@ struct pvr_winsys {
       /* A combined render submission completes geometry before fragment. */
       bool fragment_fence_covers_geometry : 1;
       bool reuse_private_render_syncobjs : 1;
+      uint32_t video_decode_codecs;     /* bit 0 = H.264, bit 1 = HEVC */
+      uint32_t video_decode_max_width;
+      uint32_t video_decode_max_height;
+      uint32_t video_decode_flags;      /* SUNXI_GPU_ACCEL_VE_FLAG_* */
+      uint32_t video_encode_codecs;     /* bit 0 = H.264, bit 1 = HEVC */
+      uint32_t video_encode_max_width;
+      uint32_t video_encode_max_height;
    } features;
 
    const struct pvr_winsys_ops *ops;

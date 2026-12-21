@@ -32,6 +32,12 @@ sunxi_trace_ready(void)
    return state == 2 && EventProviderEnabled(sunxi_trace_handle, 4, 0);
 }
 
+bool
+sunxi_trace_enabled(void)
+{
+   return sunxi_trace_ready();
+}
+
 void
 sunxi_trace_write(const char *msg)
 {
@@ -64,6 +70,12 @@ sunxi_trace_printf(const char *format, ...)
 }
 
 #else
+
+bool
+sunxi_trace_enabled(void)
+{
+   return false;
+}
 
 void
 sunxi_trace_write(const char *msg)

@@ -21,6 +21,7 @@ typedef struct SUNXI_WDDM_ADAPTER SUNXI_WDDM_ADAPTER;
 /* Discover and open the first WDDM adapter answering SunxiGpuEscDevQuery. */
 SUNXI_WDDM_ADAPTER *SunxiWddmOpenAdapter(SUNXI_GPU_ESC_DEV_QUERY *outQuery);
 void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter);
+void SunxiWddmReleaseVidSch(SUNXI_WDDM_ADAPTER *adapter);
 
 /* Raw Escape call (populates hdr.magic/version/op/payload_bytes automatically). */
 int32_t SunxiWddmEscape(
@@ -41,6 +42,14 @@ int32_t SunxiWddmBoExport(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t share
  * pitch at byte 16, size_bytes at 48, share_token at 56), from its KMT share handle. */
 typedef struct { uint8_t priv[64]; } SUNXI_WDDM_SHARED_INFO;
 int32_t SunxiWddmSharedToken(SUNXI_WDDM_ADAPTER *a, uint32_t globalShare, SUNXI_WDDM_SHARED_INFO *out);
+int32_t SunxiWddmSharedCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint64_t shareToken,
+                              int ntHandle, uint32_t *outResource, uint32_t *outGlobalShare);
+int32_t SunxiWddmSharedToNtHandle(SUNXI_WDDM_ADAPTER *a, uint32_t hResource,
+                                  const void *secAttr, uint32_t access,
+                                  const wchar_t *name, void **outNtHandle);
+int32_t SunxiWddmSharedDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t hResource);
+int32_t SunxiWddmSharedTokenFromNtHandle(SUNXI_WDDM_ADAPTER *a, void *ntHandle,
+                                         SUNXI_WDDM_SHARED_INFO *out, uint32_t *outResource);
 int32_t SunxiWddmBoImport(SUNXI_WDDM_ADAPTER *a, uint64_t shareToken, uint32_t *outHandle,
                           uint64_t *outSize, uint32_t *outFlags);
 int32_t SunxiWddmBoDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
@@ -57,6 +66,9 @@ int32_t SunxiWddmOrphanRelease(SUNXI_WDDM_ADAPTER *a, uint32_t generation, uint6
  * BO; handle 0 takes the binding away and says whether its pages are still on screen. */
 int32_t SunxiWddmScanoutBind(SUNXI_WDDM_ADAPTER *a, uint64_t key, uint32_t handle,
                              uint32_t width, uint32_t height, uint32_t pitch, uint32_t *outOnScreen);
+int32_t SunxiWddmScanoutBindEx(SUNXI_WDDM_ADAPTER *a, uint64_t key, uint32_t handle,
+                               uint32_t width, uint32_t height, uint32_t pitch, uint32_t flags,
+                               uint32_t *outOnScreen);
 
 int32_t SunxiWddmVmCreate(SUNXI_WDDM_ADAPTER *a, uint32_t *outHandle, uint64_t *outPcPhys);
 int32_t SunxiWddmVmDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t handle);
@@ -86,6 +98,15 @@ int32_t SunxiWddmCtxCreate(
     uint32_t ctxType,
     uint32_t priority,
     uint32_t *outHandle);
+int32_t SunxiWddmCtxCreateEx(
+    SUNXI_WDDM_ADAPTER *a,
+    uint32_t vmHandle,
+    uint32_t ctxType,
+    uint32_t priority,
+    uint64_t callstackAddr,
+    const void *staticState,
+    uint32_t staticStateBytes,
+    uint32_t *outHandle);
 int32_t SunxiWddmCtxDestroy(SUNXI_WDDM_ADAPTER *a, uint32_t ctxHandle);
 
 int32_t SunxiWddmMmuFlush(SUNXI_WDDM_ADAPTER *a, uint32_t cacheFlags);
@@ -96,6 +117,13 @@ int32_t SunxiWddmSubmit(
     const void *cmdPayload,
     const void *fragPayload,
     uint64_t *outSignalFence);
+int32_t SunxiWddmSubmitEx(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence,
+    uint64_t *outCompleted);
 /* SUBMIT with SUNXI_GPU_SUBMIT_FLAG_WAIT_LIST: only for a kernel driver with SUNXI_GPU_DEV_CAP_WAIT_LIST. */
 int32_t SunxiWddmSubmitWaitList(
     SUNXI_WDDM_ADAPTER *a,
@@ -104,6 +132,14 @@ int32_t SunxiWddmSubmitWaitList(
     const void *cmdPayload,
     const void *fragPayload,
     uint64_t *outSignalFence);
+int32_t SunxiWddmSubmitWaitListEx(
+    SUNXI_WDDM_ADAPTER *a,
+    const SUNXI_GPU_ESC_SUBMIT *req,
+    const SUNXI_GPU_ESC_WAIT_LIST *waits,
+    const void *cmdPayload,
+    const void *fragPayload,
+    uint64_t *outSignalFence,
+    uint64_t *outCompleted);
 
 int32_t SunxiWddmFenceQuery(
     SUNXI_WDDM_ADAPTER *a,
