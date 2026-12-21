@@ -38,7 +38,7 @@
 #include "wsi_common_private.h"
 
 #define D3D12_IGNORE_SDK_LAYERS
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <d3d11.h>
 #include <directx/d3d12.h>
 #include <dxguids/dxguids.h>
@@ -128,6 +128,12 @@ struct wsi_win32_swapchain {
       ID3D11Device *dev;
       ID3D11DeviceContext *ctx;
       IDXGISwapChain1 *swap;
+      IDXGISwapChain3 *swap3;
+      IDXGISwapChain4 *swap4;
+      DXGI_FORMAT dxgi_format;
+      bool allow_tearing;
+      bool hdr_dirty;
+      DXGI_HDR_METADATA_HDR10 hdr_meta;
       /* A worker does wait-copy-present (the only user of ctx/swap), so the
        * application thread goes on to its next frame while the GPU finishes
        * this one. queue: image indices in present order. */
@@ -138,6 +144,8 @@ struct wsi_win32_swapchain {
       uint32_t queue[16];
       uint32_t head, count;
       bool presenting;   /* the worker holds a frame (present + DwmFlush) */
+      VkSubresourceLayout plane_layout;
+      VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_mod;
    } d3d11;
    struct wsi_win32_image     images[0];
 };
@@ -231,9 +239,10 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
       caps->minImageCount = caps->maxImageCount = 2;
    } else if (wsi_win32_d3d11_capable(wsi_device)) {
       /* D3D11 presenter: images go through their own shared textures, any order.
-       * Default to 3 images (1 presenting + 2 rotating round-robin on GPU);
-       * overrideable via SUNXI_WSI_IMAGES (2..8) for board power/perf tuning. */
-      uint32_t min_imgs = 3;
+       * Default to 4 images (1 presenting + 3 rotating round-robin on GPU) so
+       * TA/3D pipelining never stalls on an image held by the presenter worker;
+       * overrideable via SUNXI_WSI_IMAGES (2..8). */
+      uint32_t min_imgs = 4;
       const char *env_imgs = getenv("SUNXI_WSI_IMAGES");
       if (env_imgs) {
          int v = atoi(env_imgs);
@@ -358,6 +367,93 @@ static const struct {
    { VK_FORMAT_B8G8R8A8_UNORM },
 };
 
+static DXGI_FORMAT
+wsi_win32_vk_to_dxgi_format(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return DXGI_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return DXGI_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return DXGI_FORMAT_R10G10B10A2_UNORM;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return DXGI_FORMAT_R16G16B16A16_FLOAT;
+   default:
+      return DXGI_FORMAT_UNKNOWN;
+   }
+}
+
+static DXGI_COLOR_SPACE_TYPE
+wsi_win32_vk_to_dxgi_colorspace(VkColorSpaceKHR cs)
+{
+   switch (cs) {
+   case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+      return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+   case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+      return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+   default:
+      return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   }
+}
+
+static uint16_t
+wsi_win32_hdr_u16_scaled(float v, float scale, uint16_t max_val)
+{
+   if (!(v > 0.0f))
+      return 0;
+   float s = v * scale + 0.5f;
+   if (s >= (float)max_val)
+      return max_val;
+   return (uint16_t)s;
+}
+
+static uint32_t
+wsi_win32_hdr_u32_scaled(float v, float scale, uint32_t max_val)
+{
+   if (!(v > 0.0f))
+      return 0;
+   double s = (double)v * (double)scale + 0.5;
+   if (s >= (double)max_val)
+      return max_val;
+   return (uint32_t)s;
+}
+
+static void
+wsi_win32_d3d11_set_hdr_metadata(struct wsi_swapchain *drv_chain,
+                                 const VkHdrMetadataEXT *metadata)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+   if (!chain->d3d11.swap4 || !metadata)
+      return;
+
+   DXGI_HDR_METADATA_HDR10 hdr10 = {};
+   hdr10.RedPrimary[0] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryRed.x, 50000.0f, 50000u);
+   hdr10.RedPrimary[1] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryRed.y, 50000.0f, 50000u);
+   hdr10.GreenPrimary[0] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryGreen.x, 50000.0f, 50000u);
+   hdr10.GreenPrimary[1] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryGreen.y, 50000.0f, 50000u);
+   hdr10.BluePrimary[0] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryBlue.x, 50000.0f, 50000u);
+   hdr10.BluePrimary[1] = wsi_win32_hdr_u16_scaled(metadata->displayPrimaryBlue.y, 50000.0f, 50000u);
+   hdr10.WhitePoint[0] = wsi_win32_hdr_u16_scaled(metadata->whitePoint.x, 50000.0f, 50000u);
+   hdr10.WhitePoint[1] = wsi_win32_hdr_u16_scaled(metadata->whitePoint.y, 50000.0f, 50000u);
+   hdr10.MaxMasteringLuminance = wsi_win32_hdr_u32_scaled(metadata->maxLuminance, 1.0f, 65535u);
+   hdr10.MinMasteringLuminance = wsi_win32_hdr_u32_scaled(metadata->minLuminance, 10000.0f, 0xffffffffu);
+   hdr10.MaxContentLightLevel = wsi_win32_hdr_u16_scaled(metadata->maxContentLightLevel, 1.0f, 65535u);
+   hdr10.MaxFrameAverageLightLevel = wsi_win32_hdr_u16_scaled(metadata->maxFrameAverageLightLevel, 1.0f, 65535u);
+
+   mtx_lock(&chain->d3d11.lock);
+   chain->d3d11.hdr_meta = hdr10;
+   if (!chain->d3d11.started) {
+      chain->d3d11.swap4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr10), &hdr10);
+      chain->d3d11.hdr_dirty = false;
+   } else {
+      chain->d3d11.hdr_dirty = true;
+   }
+   mtx_unlock(&chain->d3d11.lock);
+}
+
 
 static void
 get_sorted_vk_formats(struct wsi_device *wsi_device, VkFormat *sorted_formats)
@@ -376,6 +472,44 @@ get_sorted_vk_formats(struct wsi_device *wsi_device, VkFormat *sorted_formats)
    }
 }
 
+static uint32_t
+wsi_win32_collect_surface_formats(struct wsi_device *wsi_device,
+                                  VkSurfaceFormatKHR *dst,
+                                  uint32_t max_count)
+{
+   uint32_t n = 0;
+   VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
+   get_sorted_vk_formats(wsi_device, sorted_formats);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats) && n < max_count; i++) {
+      dst[n].format = sorted_formats[i];
+      dst[n].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      n++;
+   }
+
+   if (wsi_win32_d3d11_capable(wsi_device)) {
+      static const VkSurfaceFormatKHR extra_sdr[] = {
+         { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+         { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+         { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(extra_sdr) && n < max_count; i++)
+         dst[n++] = extra_sdr[i];
+
+      VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
+      if (pdevice && pdevice->instance &&
+          pdevice->instance->enabled_extensions.EXT_swapchain_colorspace) {
+         static const VkSurfaceFormatKHR extra_hdr[] = {
+            { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+            { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(extra_hdr) && n < max_count; i++)
+            dst[n++] = extra_hdr[i];
+      }
+   }
+   return n;
+}
+
 static VkResult
 wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                               struct wsi_device *wsi_device,
@@ -384,13 +518,12 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
 
-   VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
-   get_sorted_vk_formats(wsi_device, sorted_formats);
+   VkSurfaceFormatKHR fmts[12];
+   uint32_t count = wsi_win32_collect_surface_formats(wsi_device, fmts, ARRAY_SIZE(fmts));
 
-   for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+   for (unsigned i = 0; i < count; i++) {
       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
-         f->format = sorted_formats[i];
-         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+         *f = fmts[i];
       }
    }
 
@@ -406,14 +539,13 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
 
-   VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
-   get_sorted_vk_formats(wsi_device, sorted_formats);
+   VkSurfaceFormatKHR fmts[12];
+   uint32_t count = wsi_win32_collect_surface_formats(wsi_device, fmts, ARRAY_SIZE(fmts));
 
-   for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+   for (unsigned i = 0; i < count; i++) {
       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
-         f->surfaceFormat.format = sorted_formats[i];
-         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+         f->surfaceFormat = fmts[i];
       }
    }
 
@@ -601,7 +733,7 @@ wsi_win32_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    desc.Height = info->create.extent.height;
    desc.MipLevels = 1;
    desc.ArraySize = 1;
-   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   desc.Format = chain->d3d11.dxgi_format ? chain->d3d11.dxgi_format : DXGI_FORMAT_B8G8R8A8_UNORM;
    desc.SampleDesc.Count = 1;
    desc.Usage = D3D11_USAGE_DEFAULT;
    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -612,10 +744,20 @@ wsi_win32_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    if (FAILED(chain->d3d11.dev->CreateQuery(&qdesc, &win32_image->d3d11.copied)))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+   const bool no_blit = chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT;
    result = wsi->win32.create_image_memory(chain->base.device, win32_image->d3d11.tex,
-                                           &chain->base.alloc, &image->blit.memory);
+                                           &chain->base.alloc,
+                                           no_blit ? &image->memory : &image->blit.memory);
    if (result != VK_SUCCESS)
       return result;
+
+   image->num_planes = 1;
+   image->sizes[0] = info->linear_size;
+   image->row_pitches[0] = info->linear_stride;
+   image->offsets[0] = 0;
+
+   if (no_blit)
+      return VK_SUCCESS;
 
    const VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -646,15 +788,7 @@ wsi_win32_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
       .allocationSize = reqs.size,
       .memoryTypeIndex = info->select_image_memory_type(wsi, reqs.memoryTypeBits),
    };
-   result = wsi->AllocateMemory(chain->base.device, &memory_info, &chain->base.alloc, &image->memory);
-   if (result != VK_SUCCESS)
-      return result;
-
-   image->num_planes = 1;
-   image->sizes[0] = info->linear_size;
-   image->row_pitches[0] = info->linear_stride;
-   image->offsets[0] = 0;
-   return VK_SUCCESS;
+   return wsi->AllocateMemory(chain->base.device, &memory_info, &chain->base.alloc, &image->memory);
 }
 
 static VkResult
@@ -753,6 +887,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
       chain->dxgi->Release();
    if (chain->d3d11.ctx)
       chain->d3d11.ctx->Release();
+   if (chain->d3d11.swap4)
+      chain->d3d11.swap4->Release();
+   if (chain->d3d11.swap3)
+      chain->d3d11.swap3->Release();
    if (chain->d3d11.swap)
       chain->d3d11.swap->Release();
    if (chain->d3d11.dev)
@@ -967,15 +1105,37 @@ wsi_win32_d3d11_present_image(struct wsi_win32_swapchain *chain, uint32_t image_
       chain->d3d11.ctx->CopyResource(back, image->d3d11.tex);
       chain->d3d11.ctx->End(image->d3d11.copied);
       back->Release();
+      if (chain->d3d11.swap4) {
+         bool apply_hdr = false;
+         DXGI_HDR_METADATA_HDR10 hdr10 = {};
+         mtx_lock(&chain->d3d11.lock);
+         if (chain->d3d11.hdr_dirty) {
+            hdr10 = chain->d3d11.hdr_meta;
+            chain->d3d11.hdr_dirty = false;
+            apply_hdr = true;
+         }
+         mtx_unlock(&chain->d3d11.lock);
+         if (apply_hdr)
+            chain->d3d11.swap4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr10), &hdr10);
+      }
       const UINT sync = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1u : 0u;
-      HRESULT hr = chain->d3d11.swap->Present(sync, 0);
+      const UINT present_flags = (chain->d3d11.allow_tearing && sync == 0u) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+      DXGI_PRESENT_PARAMETERS params = {};
+      HRESULT hr = chain->d3d11.swap->Present1(sync, present_flags, &params);
+      if (hr == DXGI_ERROR_INVALID_CALL && present_flags != 0u)
+         hr = chain->d3d11.swap->Present(sync, 0u);
       if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
          chain->status = VK_ERROR_DEVICE_LOST;
       else if (FAILED(hr))
          chain->status = VK_ERROR_OUT_OF_DATE_KHR;
       BOOL done = FALSE;
-      while (chain->d3d11.ctx->GetData(image->d3d11.copied, &done, sizeof(done), 0) == S_FALSE)
-         SwitchToThread();
+      unsigned spins = 0;
+      while (chain->d3d11.ctx->GetData(image->d3d11.copied, &done, sizeof(done), 0) == S_FALSE) {
+         if (++spins < 16)
+            SwitchToThread();
+         else
+            Sleep(1);
+      }
    } else if (chain->status == VK_SUCCESS) {
       chain->status = VK_ERROR_OUT_OF_DATE_KHR;
    }
@@ -1017,10 +1177,12 @@ wsi_win32_d3d11_worker(void *data)
       cnd_broadcast(&chain->d3d11.cond);
       mtx_unlock(&chain->d3d11.lock);
       wsi_win32_d3d11_present_image(chain, index);
-      /* Mailbox / immediate: present at the compositor's pace (newer frames
-       * replace the queued one in wsi_win32_queue_present meanwhile), so the
-       * application renders at GPU speed and only shown frames are copied. */
-      if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR && chain->status == VK_SUCCESS)
+      /* Mailbox (and non-tearing immediate): present at the compositor's pace
+       * so only shown frames are copied. Tearing immediate presents right away
+       * without waiting on DwmFlush for lowest latency / VRR. */
+      if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR &&
+          !chain->d3d11.allow_tearing &&
+          chain->status == VK_SUCCESS)
          wsi_win32_dwm_flush();
       mtx_lock(&chain->d3d11.lock);
       chain->d3d11.presenting = false;
@@ -1081,6 +1243,15 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       }
       mtx_lock(&chain->d3d11.lock);
       if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR) {
+         if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+             (chain->d3d11.presenting || chain->d3d11.count)) {
+            /* Mailbox with a busy presenter: NO_BLIT does not call skip_blit,
+             * so drop this frame here (matching wsi_win32_skip_blit for all
+             * image counts) instead of thrashing queue[]. */
+            mtx_unlock(&chain->d3d11.lock);
+            wsi_win32_set_image_idle(chain, image);
+            return chain->status;
+         }
          /* Mailbox: the new frame replaces any not yet presented (those
           * images go back to the application; their fences are waited on
           * before reuse by the common WSI code). */
@@ -1201,8 +1372,10 @@ static bool
 wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_win32 *wsi,
                                  const VkSwapchainCreateInfoKHR *create_info)
 {
+   const DXGI_FORMAT dxgi_fmt = wsi_win32_vk_to_dxgi_format(create_info->imageFormat);
+   const uint32_t bpp = vk_format_get_blocksize(create_info->imageFormat);
    if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT ||
-       vk_format_get_blocksize(create_info->imageFormat) != 4)
+       dxgi_fmt == DXGI_FORMAT_UNKNOWN || (bpp != 4u && bpp != 8u))
       return false;
    HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
    PFN_D3D11_CREATE_DEVICE create_device =
@@ -1221,7 +1394,7 @@ wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_w
    if (!found)
       return false;
    static const D3D_FEATURE_LEVEL levels[] = {
-      D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+      D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
    };
    HRESULT hr = create_device(found, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, ARRAY_SIZE(levels),
                               D3D11_SDK_VERSION, &chain->d3d11.dev, NULL, &chain->d3d11.ctx);
@@ -1229,27 +1402,64 @@ wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_w
    if (FAILED(hr))
       return false;
 
+   BOOL tearing_supported = FALSE;
+   if (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+      IDXGIFactory5 *factory5 = NULL;
+      if (SUCCEEDED(wsi->dxgi.factory->QueryInterface(IID_PPV_ARGS(&factory5)))) {
+         if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                  &tearing_supported, sizeof(tearing_supported))))
+            tearing_supported = FALSE;
+         factory5->Release();
+      }
+   }
+
    DXGI_SWAP_CHAIN_DESC1 desc = {};
    desc.Width = create_info->imageExtent.width;
    desc.Height = create_info->imageExtent.height;
-   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   desc.Format = dxgi_fmt;
    desc.SampleDesc.Count = 1;
    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
    desc.BufferCount = 2;
    desc.Scaling = DXGI_SCALING_STRETCH;
    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-   if (FAILED(wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
-                                                         &desc, NULL, NULL, &chain->d3d11.swap))) {
+   if (tearing_supported)
+      desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+   hr = wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
+                                                  &desc, NULL, NULL, &chain->d3d11.swap);
+   if (FAILED(hr) && tearing_supported) {
+      tearing_supported = FALSE;
+      desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+      hr = wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
+                                                     &desc, NULL, NULL, &chain->d3d11.swap);
+   }
+   if (FAILED(hr)) {
       chain->d3d11.ctx->Release();
       chain->d3d11.dev->Release();
       chain->d3d11.ctx = NULL;
       chain->d3d11.dev = NULL;
       return false;
    }
+   chain->d3d11.dxgi_format = dxgi_fmt;
+   chain->d3d11.allow_tearing = tearing_supported != FALSE;
+
+   chain->d3d11.swap->QueryInterface(IID_PPV_ARGS(&chain->d3d11.swap3));
+   chain->d3d11.swap->QueryInterface(IID_PPV_ARGS(&chain->d3d11.swap4));
+   if (chain->d3d11.swap3 &&
+       create_info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+      DXGI_COLOR_SPACE_TYPE dxgi_cs = wsi_win32_vk_to_dxgi_colorspace(create_info->imageColorSpace);
+      UINT cs_sup = 0;
+      if (SUCCEEDED(chain->d3d11.swap3->CheckColorSpaceSupport(dxgi_cs, &cs_sup)) &&
+          (cs_sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+         chain->d3d11.swap3->SetColorSpace1(dxgi_cs);
+      }
+   }
 
    if (mtx_init(&chain->d3d11.lock, mtx_plain) != thrd_success ||
        cnd_init(&chain->d3d11.cond) != thrd_success) {
+      if (chain->d3d11.swap4) { chain->d3d11.swap4->Release(); chain->d3d11.swap4 = NULL; }
+      if (chain->d3d11.swap3) { chain->d3d11.swap3->Release(); chain->d3d11.swap3 = NULL; }
       chain->d3d11.swap->Release();
       chain->d3d11.ctx->Release();
       chain->d3d11.dev->Release();
@@ -1259,11 +1469,44 @@ wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_w
       return false;
    }
 
-   /* The blit destination is the shared texture: its pitch, its pages. */
+   chain->base.set_hdr_metadata = wsi_win32_d3d11_set_hdr_metadata;
+
+   /* The shared texture's pitch and size. Render directly into it (no-blit
+    * linear image with explicit 64-byte-aligned rowPitch) unless disabled by
+    * SUNXI_WSI_NO_BLIT=0 or WSI_DEBUG=buffer. */
    struct wsi_image_info *info = &chain->base.image_info;
-   info->linear_stride = align(create_info->imageExtent.width * 4u, 64u);
+   info->linear_stride = align(create_info->imageExtent.width * bpp, 64u);
    info->linear_size = (uint64_t)info->linear_stride * create_info->imageExtent.height;
    info->create_mem = wsi_win32_create_d3d11_image_mem;
+
+   /* Default to OPTIMAL (twiddled + FBC) swapchain images with skip_blit in
+    * mailbox/immediate modes so only displayed frames (~60 Hz) pay a blit to
+    * linear D3D11. Set SUNXI_WSI_NO_BLIT=1 to force direct linear rendering. */
+   const char *no_blit_env = getenv("SUNXI_WSI_NO_BLIT");
+   const bool no_blit = (no_blit_env && no_blit_env[0] == '1') &&
+                        !(WSI_DEBUG & WSI_DEBUG_BUFFER) &&
+                        create_info->imageArrayLayers == 1;
+   if (no_blit) {
+      chain->base.blit.type = WSI_SWAPCHAIN_NO_BLIT;
+      info->wsi.blit_src = false;
+      info->finish_create = NULL;
+      info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+      chain->d3d11.plane_layout = (VkSubresourceLayout) {
+         .offset = 0,
+         .size = info->linear_size,
+         .rowPitch = info->linear_stride,
+         .arrayPitch = 0,
+         .depthPitch = 0,
+      };
+      chain->d3d11.explicit_mod = (VkImageDrmFormatModifierExplicitCreateInfoEXT) {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+         .pNext = NULL,
+         .drmFormatModifier = 0ULL /* DRM_FORMAT_MOD_LINEAR */,
+         .drmFormatModifierPlaneCount = 1,
+         .pPlaneLayouts = &chain->d3d11.plane_layout,
+      };
+      __vk_append_struct(&info->create, &chain->d3d11.explicit_mod);
+   }
    return true;
 }
 
@@ -1350,7 +1593,11 @@ wsi_win32_surface_create_swapchain(
          goto fail;
    } else if (wsi_win32_d3d11_capable(wsi_device) && wsi->dxgi.factory) {
       const bool d3d11 = wsi_win32_create_d3d11_presenter(chain, wsi, create_info);
-      mesa_logi("wsi/win32: %s", d3d11 ? "D3D11 flip-model presenter" : "GDI presenter (no D3D11 presenter)");
+      mesa_logi("wsi/win32: %s",
+                d3d11 ? (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT
+                            ? "D3D11 flip-model presenter (zero-copy no-blit)"
+                            : "D3D11 flip-model presenter (buffer blit)")
+                      : "GDI presenter (no D3D11 presenter)");
    }
 
    for (uint32_t image = 0; image < num_images; image++) {
@@ -1457,13 +1704,10 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
          result = VK_ERROR_INITIALIZATION_FAILED;
          goto fail;
       }
+      /* DirectComposition is unavailable in Session 0 (e.g. OpenSSH/services);
+       * keep dcomp NULL so offscreen compute, Vulkan Video, and the D3D11
+       * presenter continue to work while DXGI composition checks wsi->dxgi.dcomp. */
       wsi->dxgi.dcomp = dcomp_get_device();
-      if (!wsi->dxgi.dcomp) {
-         wsi->dxgi.factory->Release();
-         vk_free(alloc, wsi);
-         result = VK_ERROR_INITIALIZATION_FAILED;
-         goto fail;
-      }
    }
 
    wsi->base.get_support = wsi_win32_surface_get_support;

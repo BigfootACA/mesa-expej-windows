@@ -254,12 +254,54 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    return NULL;
 }
 
+VkFormat pvr_bc_emul_backing_format(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC2_UNORM_BLOCK:
+   case VK_FORMAT_BC3_UNORM_BLOCK:
+   case VK_FORMAT_BC7_UNORM_BLOCK:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+   case VK_FORMAT_BC2_SRGB_BLOCK:
+   case VK_FORMAT_BC3_SRGB_BLOCK:
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return VK_FORMAT_R8_SNORM;
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return VK_FORMAT_R8G8_SNORM;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
 static VkFormatFeatureFlags2
 pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
                                VkImageTiling vk_tiling)
 {
    VkFormatFeatureFlags2 flags = 0;
+
+   if (pvr_bc_emul_backing_format(vk_format) != VK_FORMAT_UNDEFINED) {
+      if (vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
+         return VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+      }
+      return 0;
+   }
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
@@ -340,6 +382,18 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (flags & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) {
       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+   }
+
+   if (vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+       (pdevice->ws->features.video_decode_codecs & 0x3u)) {
+      flags |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR |
+               VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
+   }
+
+   if (vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+       (pdevice->ws->features.video_encode_codecs & 0x3u)) {
+      flags |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR |
+               VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
    }
 
    return flags;
@@ -600,6 +654,14 @@ vk_image_usage_to_format_features(VkImageUsageFlagBits usage_flag)
    case VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT:
       return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
              VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
    default:
       return 0;
    }
@@ -910,6 +972,25 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
          break;
+#ifdef _WIN32
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT:
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT:
+         if (!external_props)
+            break;
+
+         external_props->externalMemoryProperties.externalMemoryFeatures =
+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+         external_props->externalMemoryProperties.compatibleHandleTypes =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+         external_props->externalMemoryProperties.exportFromImportedHandleTypes = 0;
+         break;
+#endif
       default:
          return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       }
@@ -974,6 +1055,22 @@ void pvr_GetPhysicalDeviceExternalBufferProperties(
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
       /* clang-format on */
       return;
+#ifdef _WIN32
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT:
+      pExternalBufferProperties->externalMemoryProperties.externalMemoryFeatures =
+         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+      pExternalBufferProperties->externalMemoryProperties.exportFromImportedHandleTypes = 0;
+      pExternalBufferProperties->externalMemoryProperties.compatibleHandleTypes =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+      return;
+#endif
    default:
       break;
    }

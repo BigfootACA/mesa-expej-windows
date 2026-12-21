@@ -197,7 +197,9 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
               mip_level,
            1U);
    enum pipe_format image_pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
+      image->is_bc_emul
+         ? image->bc_backing_format
+         : vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
    enum pipe_format pformat = vk_format_to_pipe_format(format);
    const VkImageSubresource sub_resource = {
       .aspectMask = aspect_mask,
@@ -947,9 +949,11 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
             buffer_dev_addr,
             buffer_offset,
             src_format,
-            vk_format_get_plane_aspect_format(
-               image->vk.format,
-               region->imageSubresource.aspectMask),
+            image->is_bc_emul
+               ? image->bc_backing_format
+               : vk_format_get_plane_aspect_format(
+                    image->vk.format,
+                    region->imageSubresource.aspectMask),
             region->imageExtent.width,
             region->imageExtent.height,
             row_length_in_texels);
@@ -1038,6 +1042,86 @@ void pvr_rogue_CmdCopyBufferToImage2(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+#ifdef _WIN32
+   if (dst->is_bc_emul && pCopyBufferToImageInfo->regionCount > 0u) {
+      const uint32_t n = pCopyBufferToImageInfo->regionCount;
+      const uint32_t dst_cpp = vk_format_get_blocksize(dst->bc_backing_format);
+      uint64_t *offsets = vk_alloc(&cmd_buffer->vk.pool->alloc,
+                                   n * sizeof(uint64_t), 8,
+                                   VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      VkBufferImageCopy2 *regs = vk_alloc(&cmd_buffer->vk.pool->alloc,
+                                          n * sizeof(VkBufferImageCopy2), 8,
+                                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!offsets || !regs) {
+         if (offsets) vk_free(&cmd_buffer->vk.pool->alloc, offsets);
+         if (regs) vk_free(&cmd_buffer->vk.pool->alloc, regs);
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+
+      uint64_t total_bytes = 0;
+      for (uint32_t i = 0; i < n; i++) {
+         regs[i] = pCopyBufferToImageInfo->pRegions[i];
+         offsets[i] = align64(total_bytes, 64);
+         const uint32_t layers =
+            vk_image_subresource_layer_count(&dst->vk, &regs[i].imageSubresource);
+         const uint64_t rbytes = (uint64_t)regs[i].imageExtent.width *
+                                 regs[i].imageExtent.height *
+                                 regs[i].imageExtent.depth *
+                                 layers * dst_cpp;
+         total_bytes = offsets[i] + MAX2(rbytes, 64ULL);
+      }
+
+      struct pvr_bo *staging_bo = NULL;
+      VkResult result = pvr_bo_alloc(cmd_buffer->device,
+                                     cmd_buffer->device->heaps.general_heap,
+                                     align64(total_bytes, 4096),
+                                     64,
+                                     PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                                     &staging_bo);
+      if (result != VK_SUCCESS) {
+         vk_free(&cmd_buffer->vk.pool->alloc, offsets);
+         vk_free(&cmd_buffer->vk.pool->alloc, regs);
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+
+      struct pvr_sub_cmd_bc_decode *bc_sub = NULL;
+      result = pvr_cmd_buffer_add_bc_decode_sub_cmd(cmd_buffer, &bc_sub);
+      if (result != VK_SUCCESS || !bc_sub) {
+         pvr_bo_free(cmd_buffer->device, staging_bo);
+         vk_free(&cmd_buffer->vk.pool->alloc, offsets);
+         vk_free(&cmd_buffer->vk.pool->alloc, regs);
+         return;
+      }
+      bc_sub->src_bo = src->vma->bo;
+      bc_sub->src_bo_offset = src->vma->bo_offset;
+      bc_sub->dst_image = dst;
+      bc_sub->staging_bo = staging_bo;
+      bc_sub->region_count = n;
+      bc_sub->regions = regs;
+      bc_sub->staging_offsets = offsets;
+
+      const VkFormat raw_fmt = pvr_get_raw_copy_format(dst->bc_backing_format);
+      for (uint32_t i = 0; i < n; i++) {
+         VkBufferImageCopy2 uncomp = regs[i];
+         uncomp.bufferOffset = offsets[i];
+         uncomp.bufferRowLength = 0;
+         uncomp.bufferImageHeight = 0;
+         result = pvr_copy_buffer_to_image_region_format(cmd_buffer,
+                                                         staging_bo->vma->dev_addr,
+                                                         dst,
+                                                         &uncomp,
+                                                         raw_fmt,
+                                                         raw_fmt,
+                                                         0);
+         if (result != VK_SUCCESS)
+            return;
+      }
+      return;
+   }
+#endif
 
    for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; i++) {
       const VkResult result =

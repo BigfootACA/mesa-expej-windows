@@ -125,7 +125,11 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
-   info.format = pCreateInfo->format;
+   info.format = image->is_bc_emul
+                    ? (pvr_bc_emul_backing_format(pCreateInfo->format) != VK_FORMAT_UNDEFINED
+                          ? pvr_bc_emul_backing_format(pCreateInfo->format)
+                          : image->bc_backing_format)
+                    : pCreateInfo->format;
    info.layer_size = plane->layer_size;
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
@@ -133,14 +137,17 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.z_slice = iview->vk.base_array_layer;
    }
 
-   pvr_adjust_non_compressed_view(image, plane, &info);
+   if (!image->is_bc_emul)
+      pvr_adjust_non_compressed_view(image, plane, &info);
 
    if (ycbcr_iview) {
       const VkSamplerYcbcrConversionInfo *pConversion =
          vk_find_struct_const(pCreateInfo->pNext,
                               SAMPLER_YCBCR_CONVERSION_INFO);
-      VK_FROM_HANDLE(vk_ycbcr_conversion, conversion, pConversion->conversion);
-      assert(conversion);
+      struct vk_ycbcr_conversion *conversion =
+         (pConversion && pConversion->conversion != VK_NULL_HANDLE)
+            ? vk_ycbcr_conversion_from_handle(pConversion->conversion)
+            : NULL;
 
       /* UV swizzle is handled by chroma swap instead */
       input_swizzle[0] = PIPE_SWIZZLE_X;
@@ -148,13 +155,19 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       input_swizzle[2] = PIPE_SWIZZLE_Z;
       input_swizzle[3] = PIPE_SWIZZLE_1;
 
-      if (conversion->state.mapping[3] == VK_COMPONENT_SWIZZLE_ZERO) {
-         input_swizzle[3] = PIPE_SWIZZLE_0;
+      if (conversion) {
+         if (conversion->state.mapping[3] == VK_COMPONENT_SWIZZLE_ZERO) {
+            input_swizzle[3] = PIPE_SWIZZLE_0;
+         }
+
+         info.swap_chroma = conversion->state.mapping[0] == VK_COMPONENT_SWIZZLE_B;
+
+         info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
+      } else {
+         /* Video decode DST/DPB views are valid without a YCbCr sampler conversion. */
+         info.swap_chroma = false;
+         info.csc_coeff_index = 0;
       }
-
-      info.swap_chroma = conversion->state.mapping[0] == VK_COMPONENT_SWIZZLE_B;
-
-      info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
 
       pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
          cfg.texaddr_plane2_lo =
@@ -171,7 +184,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    enum pipe_format pipe_format =
-      vk_format_to_pipe_format(iview->vk.view_format);
+      vk_format_to_pipe_format(image->is_bc_emul ? info.format : iview->vk.view_format);
    if (util_format_is_depth_or_stencil(pipe_format)) {
       switch (pipe_format) {
       case PIPE_FORMAT_S8_UINT:

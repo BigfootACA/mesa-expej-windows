@@ -58,8 +58,8 @@
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 
-static PFN_vkVoidFunction pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice,
-                                            const char *pName)
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 {
    VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
 
@@ -400,3 +400,50 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
 
    return VK_SUCCESS;
 }
+
+#ifdef _WIN32
+VKAPI_ATTR VkResult VKAPI_CALL
+pvr_GetPhysicalDeviceSurfacePresentModes2EXT(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo,
+   uint32_t *pPresentModeCount,
+   VkPresentModeKHR *pPresentModes)
+{
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+   return wsi_GetPhysicalDeviceSurfacePresentModesKHR(
+      pvr_physical_device_to_handle(pdevice),
+      pSurfaceInfo->surface,
+      pPresentModeCount,
+      pPresentModes);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+pvr_GetDeviceGroupSurfacePresentModes2EXT(
+   VkDevice device,
+   const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo,
+   VkDeviceGroupPresentModeFlagsKHR *pModes)
+{
+   (void)device;
+   (void)pSurfaceInfo;
+   *pModes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+pvr_AcquireFullScreenExclusiveModeEXT(VkDevice device,
+                                      VkSwapchainKHR swapchain)
+{
+   (void)device;
+   (void)swapchain;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+pvr_ReleaseFullScreenExclusiveModeEXT(VkDevice device,
+                                      VkSwapchainKHR swapchain)
+{
+   (void)device;
+   (void)swapchain;
+   return VK_SUCCESS;
+}
+#endif

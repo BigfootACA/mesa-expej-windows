@@ -341,4 +341,6 @@ bool PVR_PER_ARCH(format_is_pbe_downscalable)(
 
 #endif /* PVR_PER_ARCH */
 
+VkFormat pvr_bc_emul_backing_format(VkFormat vk_format);
+
 #endif /* PVR_FORMATS_H */

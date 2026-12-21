@@ -71,6 +71,9 @@
 
 static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
                                         struct vk_queue_submit *submit);
+#ifdef _WIN32
+static VkResult pvr_wait_last_submits(struct pvr_queue *queue);
+#endif
 
 static VkResult pvr_queue_init(struct pvr_device *device,
                                struct pvr_queue *queue,
@@ -958,6 +961,24 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       case PVR_SUB_CMD_TYPE_EVENT:
          result = pvr_process_event_cmd(device, queue, &sub_cmd->event);
          break;
+
+#ifdef _WIN32
+      case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+         result = pvr_wait_last_submits(queue);
+         if (result == VK_SUCCESS)
+            result = pvr_video_process_decode_cmd(device, queue, &sub_cmd->video_decode);
+         break;
+      case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+         result = pvr_wait_last_submits(queue);
+         if (result == VK_SUCCESS)
+            result = pvr_video_process_encode_cmd(device, queue, &sub_cmd->video_encode);
+         break;
+      case PVR_SUB_CMD_TYPE_BC_DECODE:
+         result = pvr_wait_last_submits(queue);
+         if (result == VK_SUCCESS)
+            result = pvr_bc_process_decode_cmd(device, &sub_cmd->bc_decode);
+         break;
+#endif
 
       default:
          mesa_loge("Unsupported sub-command type %d", sub_cmd->type);

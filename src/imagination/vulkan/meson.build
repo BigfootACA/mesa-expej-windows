@@ -67,7 +67,12 @@ if host_machine.system() == 'windows'
     'winsys/wddm/pvr_wddm.c',
     'winsys/wddm/pvr_wddm_bo.c',
     'winsys/wddm/pvr_wddm_sync.c',
+    'winsys/wddm/ve/ve_hw.c',
+    'winsys/wddm/ve/ve_hw_hevc.c',
   )
+  pvr_includes += [
+    include_directories('winsys/wddm/ve'),
+  ]
 else
   pvr_files += files(
     'winsys/powervr/pvr_drm.c',
@@ -120,6 +125,7 @@ common_per_arch_files += files(
 if host_machine.system() == 'windows'
   common_per_arch_files += files(
     'winsys/wddm/pvr_arch_wddm_jobs.c',
+    'pvr_video.c',
   )
 endif
 

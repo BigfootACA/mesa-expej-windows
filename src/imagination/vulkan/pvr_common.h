@@ -110,6 +110,11 @@ enum pvr_sub_cmd_type {
    PVR_SUB_CMD_TYPE_TRANSFER,
    PVR_SUB_CMD_TYPE_QUERY,
    PVR_SUB_CMD_TYPE_EVENT,
+#ifdef _WIN32
+   PVR_SUB_CMD_TYPE_VIDEO_DECODE,
+   PVR_SUB_CMD_TYPE_VIDEO_ENCODE,
+   PVR_SUB_CMD_TYPE_BC_DECODE,
+#endif
 };
 
 enum pvr_event_type {

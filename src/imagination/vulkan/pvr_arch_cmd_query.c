@@ -33,6 +33,18 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    if (queryCount == 0)
       return;
 
+#ifdef _WIN32
+   {
+      VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+      if (pool->query_type == VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR) {
+         uint32_t *availability =
+            pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
+         return;
+      }
+   }
+#endif
+
    query_info.type = PVR_QUERY_TYPE_RESET_QUERY_POOL;
 
    query_info.reset_query_pool.query_pool = queryPool;
@@ -249,6 +261,13 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       PVR_PER_ARCH(xfb_query_pool_begin)(cmd_buffer, pool, query);
       break;
 
+#ifdef _WIN32
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      cmd_buffer->state.video.feedback_pool = pool;
+      cmd_buffer->state.video.feedback_query = query;
+      break;
+#endif
+
    default:
       UNREACHABLE("unsupported query type");
    }
@@ -273,6 +292,13 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       assert(index < PVR_XFB_MAX_STREAMS);
       PVR_PER_ARCH(xfb_query_pool_end)(cmd_buffer, pool, query);
       break;
+
+#ifdef _WIN32
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      if (cmd_buffer->state.video.feedback_pool == pool)
+         cmd_buffer->state.video.feedback_pool = NULL;
+      break;
+#endif
 
    default:
       UNREACHABLE("unsupported query type");

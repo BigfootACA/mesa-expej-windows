@@ -3354,6 +3354,6 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
    for (uint32_t i = 0; i < swapchainCount; i++) {
       VK_FROM_HANDLE(wsi_swapchain, swapchain, pSwapchains[i]);
       if (swapchain->set_hdr_metadata)
-         swapchain->set_hdr_metadata(swapchain, pMetadata);
+         swapchain->set_hdr_metadata(swapchain, &pMetadata[i]);
    }
 }

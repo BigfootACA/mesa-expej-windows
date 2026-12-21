@@ -82,6 +82,9 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   bool is_bc_emul;
+   VkFormat bc_backing_format;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas

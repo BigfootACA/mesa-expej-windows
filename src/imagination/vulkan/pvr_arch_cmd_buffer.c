@@ -186,6 +186,17 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
             vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->event.wait.events);
          break;
 
+#ifdef _WIN32
+      case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+         pvr_video_free_decode_sub_cmd(cmd_buffer, &sub_cmd->video_decode);
+         break;
+      case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+         break;
+      case PVR_SUB_CMD_TYPE_BC_DECODE:
+         pvr_bc_free_decode_sub_cmd(cmd_buffer, &sub_cmd->bc_decode);
+         break;
+#endif
+
       default:
          UNREACHABLE("Unsupported sub-command type");
       }
@@ -370,6 +381,14 @@ static void pvr_cmd_buffer_update_barriers(struct pvr_cmd_buffer *cmd_buffer,
    case PVR_SUB_CMD_TYPE_EVENT:
       barriers = 0;
       break;
+
+#ifdef _WIN32
+   case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+   case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+   case PVR_SUB_CMD_TYPE_BC_DECODE:
+      barriers = PVR_PIPELINE_STAGE_TRANSFER_BIT;
+      break;
+#endif
 
    default:
       UNREACHABLE("Unsupported sub-command type");
@@ -2829,6 +2848,13 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
    case PVR_SUB_CMD_TYPE_EVENT:
       break;
 
+#ifdef _WIN32
+   case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+   case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+   case PVR_SUB_CMD_TYPE_BC_DECODE:
+      break;
+#endif
+
    default:
       UNREACHABLE("Unsupported sub-command type");
    }
@@ -3119,6 +3145,13 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
    case PVR_SUB_CMD_TYPE_EVENT:
       break;
+
+#ifdef _WIN32
+   case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+   case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+   case PVR_SUB_CMD_TYPE_BC_DECODE:
+      break;
+#endif
 
    default:
       UNREACHABLE("Unsupported sub-command type");
@@ -10264,6 +10297,18 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       primary_sub_cmd->event = sec_sub_cmd->event;
       break;
 
+#ifdef _WIN32
+   case PVR_SUB_CMD_TYPE_VIDEO_DECODE:
+      primary_sub_cmd->video_decode = sec_sub_cmd->video_decode;
+      break;
+   case PVR_SUB_CMD_TYPE_VIDEO_ENCODE:
+      primary_sub_cmd->video_encode = sec_sub_cmd->video_encode;
+      break;
+   case PVR_SUB_CMD_TYPE_BC_DECODE:
+      primary_sub_cmd->bc_decode = sec_sub_cmd->bc_decode;
+      break;
+#endif
+
    default:
       UNREACHABLE("Unsupported sub-command type");
    }
@@ -11238,3 +11283,68 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
    return vk_command_buffer_end(&cmd_buffer->vk);
 }
+
+#ifdef _WIN32
+VkResult pvr_cmd_buffer_add_video_decode_sub_cmd(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_sub_cmd_video_decode **out)
+{
+   VkResult result =
+      pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                              PVR_SUB_CMD_TYPE_VIDEO_DECODE);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pvr_sub_cmd *sub_cmd = cmd_buffer->state.current_sub_cmd;
+   memset(&sub_cmd->video_decode, 0, sizeof(sub_cmd->video_decode));
+   *out = &sub_cmd->video_decode;
+
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
+VkResult pvr_cmd_buffer_add_video_encode_sub_cmd(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_sub_cmd_video_encode **out)
+{
+   VkResult result =
+      pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                              PVR_SUB_CMD_TYPE_VIDEO_ENCODE);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pvr_sub_cmd *sub_cmd = cmd_buffer->state.current_sub_cmd;
+   memset(&sub_cmd->video_encode, 0, sizeof(sub_cmd->video_encode));
+   *out = &sub_cmd->video_encode;
+
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
+VkResult pvr_cmd_buffer_add_bc_decode_sub_cmd(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_sub_cmd_bc_decode **out)
+{
+   VkResult result =
+      pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                              PVR_SUB_CMD_TYPE_BC_DECODE);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pvr_sub_cmd *sub_cmd = cmd_buffer->state.current_sub_cmd;
+   memset(&sub_cmd->bc_decode, 0, sizeof(sub_cmd->bc_decode));
+   *out = &sub_cmd->bc_decode;
+
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+#endif

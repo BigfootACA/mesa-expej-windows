@@ -101,6 +101,15 @@ static void pvr_image_plane_init_physical_extent(
       /* Align the image for being rendered to (written by the PBE). */
       if (image->fbc == PVR_FBC_16X4)
          pbe_stride_align = MAX2(pbe_stride_align, pvr_fbc_block_width(image->fbc));
+      if (image->vk.usage & (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                             VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR |
+                             VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                             VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR)) {
+         /* Allwinner Cedar VE/VE2 requires >= 32-byte row pitch alignment and
+          * 16-row macroblock height alignment for H.264/HEVC NV12 video. */
+         pbe_stride_align = MAX2(pbe_stride_align, 32u);
+         plane->physical_extent.height = align(plane->physical_extent.height, 16u);
+      }
       plane->physical_extent.width =
          align(plane->physical_extent.width, pbe_stride_align);
 
@@ -147,13 +156,17 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
 static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
-   VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
+   VkFormat plane_format = image->is_bc_emul
+                              ? image->bc_backing_format
+                              : vk_format_get_plane_format(image->vk.format, i);
 
    const uint32_t extent_alignment =
       image->vk.image_type == VK_IMAGE_TYPE_3D ? 4 : 1;
    const unsigned int cpp = vk_format_get_blocksize(plane_format);
    VkExtent3D extent =
-      vk_image_extent_to_elements(&image->vk, plane->physical_extent);
+      image->is_bc_emul
+         ? plane->physical_extent
+         : vk_image_extent_to_elements(&image->vk, plane->physical_extent);
 
    assert(image->vk.mip_levels <= ARRAY_SIZE(plane->mip_levels));
 
@@ -354,16 +367,7 @@ bool pvr_device_has_fbc(const struct pvr_device_info *dev_info)
 
 bool pvr_device_supports_fbc(const struct pvr_device_info *dev_info)
 {
-#ifdef _WIN32
-   /* sunxi WDDM: the first fragment job writing an FBC 8x8 colour target
-    * hit a firmware GUILTY_LOCKUP (context reset, FRAG DM) on the A733
-    * BXM-4-64; the KMD does not set up FBCDC. Uncompressed until it does.
-    */
-   (void)dev_info;
-   return false;
-#else
    return !PVR_IS_DEBUG_SET(NO_FBC) && pvr_device_has_fbc(dev_info);
-#endif
 }
 
 bool pvr_fbc_modifier_supported(const struct pvr_device_info *dev_info,
@@ -382,15 +386,19 @@ VkResult pvr_image_init(struct pvr_device *device,
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
+   image->bc_backing_format = pvr_bc_emul_backing_format(image->vk.format);
+   image->is_bc_emul = (image->bc_backing_format != VK_FORMAT_UNDEFINED);
 
-#ifndef _WIN32
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      uint64_t mod = DRM_FORMAT_MOD_INVALID;
       VkResult result = pvr_pick_modifier(dev_info, pCreateInfo, pbe_stride_align,
-                                          &image->vk.drm_format_mod);
+                                          &mod);
       if (result != VK_SUCCESS)
          return result;
-   }
+#ifndef _WIN32
+      image->vk.drm_format_mod = mod;
 #endif
+   }
 
    pvr_image_init_memlayout(image);
 
@@ -403,11 +411,14 @@ VkResult pvr_image_init(struct pvr_device *device,
    const struct wsi_image_create_info *wsi =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
 
-   /* Swapchain aliases inherit the same create info and backing memory. */
-   if (wsi && wsi->headless_private)
+   /* Swapchain aliases inherit the same create info and backing memory; private
+    * blit-source swapchain images (e.g. Win32 D3D11 presenter) are GPU-only and
+    * can use TFBC 8x8 just like headless private images. */
+   if (wsi && (wsi->headless_private || wsi->blit_src))
       fbc_flags |= VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 
    const bool can_compress = pvr_device_supports_fbc(dev_info) &&
+                !image->is_bc_emul &&
                 image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
                 image->vk.extent.width >= 8 &&
                 image->vk.extent.height >= 8 &&

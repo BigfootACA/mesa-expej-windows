@@ -63,6 +63,7 @@ static const struct vk_instance_extension_table pvr_instance_extensions = {
 #endif
    .EXT_debug_report = true,
    .EXT_debug_utils = true,
+   .EXT_swapchain_colorspace = PVR_USE_WSI_PLATFORM,
 #ifndef VK_USE_PLATFORM_WIN32_KHR
    .EXT_headless_surface = PVR_USE_WSI_PLATFORM,
 #endif

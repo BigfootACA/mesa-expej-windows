@@ -22,6 +22,7 @@
 
 #include "vk_log.h"
 #include "vk_drm_syncobj.h"
+#include "util/os_time.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -728,6 +729,14 @@ static void pvr_device_dummy_rt_finish(struct pvr_device *device)
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }
 
+static VkResult pvr_get_device_timestamp(struct vk_device *vk_dev,
+                                         uint64_t *timestamp)
+{
+   (void)vk_dev;
+   *timestamp = (uint64_t)os_time_get_nano();
+   return VK_SUCCESS;
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -781,6 +790,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;
+   device->vk.get_timestamp = pvr_get_device_timestamp;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 #ifndef _WIN32

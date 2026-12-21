@@ -3667,8 +3667,8 @@ uint32_t *pvr_pds_generate_doutw(struct pvr_pds_doutw_control *restrict control,
            const_pair++) {
          pvr_pds_write_constant64(constants,
                                   constant[const_pair],
-                                  H32(control->doutw_data[const_pair]),
-                                  L32(control->doutw_data[const_pair]));
+                                  L32(control->doutw_data[const_pair]),
+                                  H32(control->doutw_data[const_pair]));
 
          /* Start loading at offset 0. */
          if (control->dest_store == PDS_COMMON_STORE) {

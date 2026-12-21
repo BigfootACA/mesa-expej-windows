@@ -66,6 +66,10 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
       /* {prims written, prims needed} */
       return 2u;
 
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      /* {offset, bytes_written, has_overrides, status} */
+      return 4u;
+
    default:
       break;
    }
@@ -149,6 +153,14 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
 
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      pool->result_elem_stride = 4u * sizeof(uint64_t);
+      if (pool->query_count > UINT32_MAX / pool->result_elem_stride)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return pvr_bo_suballoc(&device->suballoc_general,
+                             pool->query_count * pool->result_elem_stride,
+                             sizeof(uint64_t), false, &pool->result_buffer);
+
    default:
       UNREACHABLE("Unsupported query type");
    }
@@ -178,6 +190,7 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
       pvr_xfb_query_pool_cleanup(pool);
       break;
 
@@ -205,6 +218,15 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
 
    pool->query_count = pCreateInfo->queryCount;
    pool->query_type = pCreateInfo->queryType;
+   if (pCreateInfo->queryType == VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR) {
+      const VkQueryPoolVideoEncodeFeedbackCreateInfoKHR *fb =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR);
+      pool->encode_feedback_flags =
+         fb ? fb->encodeFeedbackFlags
+            : (VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR |
+               VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR);
+   }
    query_size = pCreateInfo->queryCount * sizeof(uint32_t);
 
    result = pvr_query_pool_setup(device, pool);
@@ -392,6 +414,42 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
             return result;
 
          is_available = true;
+      }
+
+      if (pool->query_type == VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR) {
+         const uint64_t *vals =
+            (const uint64_t *)pvr_bo_suballoc_get_map_addr(pool->result_buffer) +
+            (size_t)query_idx * 4u;
+         uint32_t out_idx = 0u;
+         if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR)
+               pvr_write_query_to_buffer(data, flags, out_idx++, is_available ? vals[0] : 0u);
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR)
+               pvr_write_query_to_buffer(data, flags, out_idx++, is_available ? vals[1] : 0u);
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_HAS_OVERRIDES_BIT_KHR)
+               pvr_write_query_to_buffer(data, flags, out_idx++, is_available ? vals[2] : 0u);
+         } else {
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR)
+               out_idx++;
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR)
+               out_idx++;
+            if (pool->encode_feedback_flags &
+                VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_HAS_OVERRIDES_BIT_KHR)
+               out_idx++;
+            result = VK_NOT_READY;
+         }
+         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+            pvr_write_query_to_buffer(data, flags, out_idx++, is_available);
+         if (flags & VK_QUERY_RESULT_WITH_STATUS_BIT_KHR)
+            pvr_write_query_to_buffer(data, flags, out_idx++,
+                                      is_available ? vals[3] : VK_QUERY_RESULT_STATUS_NOT_READY_KHR);
+         data += stride;
+         continue;
       }
 
       switch (pool->query_type) {

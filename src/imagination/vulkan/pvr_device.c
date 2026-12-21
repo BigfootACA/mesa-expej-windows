@@ -259,6 +259,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
                             VkDeviceMemory *pMem)
 {
    const VkImportMemoryFdInfoKHR *fd_info = NULL;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   const VkImportMemoryWin32HandleInfoKHR *win32_info = NULL;
+#endif
    VK_FROM_HANDLE(pvr_device, device, _device);
    enum pvr_winsys_bo_type type = PVR_WINSYS_BO_TYPE_GPU;
    struct pvr_device_memory *mem;
@@ -294,6 +297,13 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
          fd_info = (void *)ext;
          break;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+         win32_info = (void *)ext;
+         break;
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+         break;
+#endif
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
          break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
@@ -350,6 +360,31 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        * If the import fails, we leave the file descriptor open.
        */
       close(fd_info->fd);
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   } else if (win32_info && win32_info->handleType) {
+      if (!device->ws->ops->buffer_create_from_win32_handle) {
+         result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+         goto err_vk_device_memory_destroy;
+      }
+      result = device->ws->ops->buffer_create_from_win32_handle(
+         device->ws,
+         win32_info->handleType,
+         win32_info->handle,
+         win32_info->name,
+         &mem->bo);
+      if (result != VK_SUCCESS)
+         goto err_vk_device_memory_destroy;
+      if (aligned_alloc_size > mem->bo->size) {
+         result = vk_errorf(device,
+                            VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                            "Aligned requested size too large for Win32 handle "
+                            "%" PRIu64 "B > %" PRIu64 "B",
+                            pAllocateInfo->allocationSize,
+                            mem->bo->size);
+         device->ws->ops->buffer_destroy(mem->bo);
+         goto err_vk_device_memory_destroy;
+      }
+#endif
    } else {
       /* Align physical allocations to the page size of the heap that will be
        * used when binding device memory (see pvr_bind_memory()) to ensure the
@@ -421,6 +456,55 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
 }
+
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+VkResult pvr_GetMemoryWin32HandleKHR(
+   VkDevice _device,
+   const VkMemoryGetWin32HandleInfoKHR *pGetWin32HandleInfo,
+   HANDLE *pHandle)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_device_memory, mem, pGetWin32HandleInfo->memory);
+
+   assert(pGetWin32HandleInfo->sType ==
+          VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR);
+
+   if (!device->ws->ops->buffer_get_win32_handle)
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   return device->ws->ops->buffer_get_win32_handle(
+      mem->bo,
+      pGetWin32HandleInfo->handleType,
+      NULL,
+      0u,
+      NULL,
+      (void **)pHandle);
+}
+
+VkResult pvr_GetMemoryWin32HandlePropertiesKHR(
+   VkDevice _device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   HANDLE handle,
+   VkMemoryWin32HandlePropertiesKHR *pMemoryWin32HandleProperties)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+
+   if (!handle)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   switch (handleType) {
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT:
+      pMemoryWin32HandleProperties->memoryTypeBits =
+         BITFIELD_BIT(PVR_MEMORY_TYPE_HOST_VISIBLE);
+      return VK_SUCCESS;
+   default:
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+}
+#endif
 
 void pvr_FreeMemory(VkDevice _device,
                     VkDeviceMemory _mem,

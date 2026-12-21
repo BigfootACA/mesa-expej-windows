@@ -22,6 +22,8 @@
 
 #ifndef _WIN32
 #include <sys/sysmacros.h>
+#else
+#include <windows.h>
 #endif
 
 #include "git_sha1.h"
@@ -152,6 +154,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_shader_float16_int8 = true,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
+      .KHR_calibrated_timestamps = pdevice->ws->features.timestamp_buffer,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -168,10 +171,14 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_external_memory = true,
 #ifndef _WIN32
       .KHR_external_memory_fd = true,
+#else
+      .KHR_external_memory_win32 = true,
 #endif
       .KHR_external_semaphore = PVR_USE_WSI_PLATFORM,
 #ifndef _WIN32
       .KHR_external_semaphore_fd = PVR_USE_WSI_PLATFORM,
+#else
+      .KHR_external_semaphore_win32 = true,
 #endif
       .KHR_format_feature_flags2 = true,
       .KHR_get_memory_requirements2 = true,
@@ -216,9 +223,19 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_timeline_semaphore = true,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_vertex_attribute_divisor = true,
+      .KHR_video_queue =
+         ((pdevice->ws->features.video_decode_codecs |
+           pdevice->ws->features.video_encode_codecs) & 0x3u) != 0,
+      .KHR_video_decode_queue = (pdevice->ws->features.video_decode_codecs & 0x3u) != 0,
+      .KHR_video_decode_h264 = (pdevice->ws->features.video_decode_codecs & 0x1u) != 0,
+      .KHR_video_decode_h265 = (pdevice->ws->features.video_decode_codecs & 0x2u) != 0,
+      .KHR_video_encode_queue = (pdevice->ws->features.video_encode_codecs & 0x3u) != 0,
+      .KHR_video_encode_h264 = (pdevice->ws->features.video_encode_codecs & 0x1u) != 0,
+      .KHR_video_encode_h265 = (pdevice->ws->features.video_encode_codecs & 0x2u) != 0,
       .KHR_vulkan_memory_model = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
+      .EXT_calibrated_timestamps = pdevice->ws->features.timestamp_buffer,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_depth_clamp_zero_one = true,
@@ -231,14 +248,18 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_extended_dynamic_state3 = true,
 #ifndef _WIN32
       .EXT_external_memory_dma_buf = true,
+#else
+      .EXT_full_screen_exclusive = PVR_USE_WSI_PLATFORM,
 #endif
       .EXT_host_query_reset = true,
+      .EXT_hdr_metadata = PVR_USE_WSI_PLATFORM,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_robustness = true,
       .EXT_pipeline_robustness = true,
       .EXT_inline_uniform_block = true,
       .EXT_index_type_uint8 = true,
       .EXT_line_rasterization = true,
+      .EXT_memory_budget = true,
 #ifndef _WIN32
       .EXT_map_memory_placed = true,
 #endif
@@ -296,7 +317,7 @@ static void pvr_physical_device_get_supported_features(
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = false,
-      .textureCompressionBC = false,
+      .textureCompressionBC = true,
       .occlusionQueryPrecise = false,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = false,
@@ -1384,6 +1405,16 @@ static const VkQueueFamilyProperties pvr_queue_families[] = {
       .queueCount = 1,
       .minImageTransferGranularity = { 1, 1, 1 },
    },
+   {
+      .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+      .queueCount = 1,
+      .minImageTransferGranularity = { 1, 1, 1 },
+   },
+   {
+      .queueFlags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+      .queueCount = 1,
+      .minImageTransferGranularity = { 1, 1, 1 },
+   },
 };
 
 void pvr_GetPhysicalDeviceQueueFamilyProperties2(
@@ -1393,12 +1424,22 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
 {
    VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
 
+   const bool has_dec = (pdevice->ws->features.video_decode_codecs & 0x3u) != 0;
+   const bool has_enc = (pdevice->ws->features.video_encode_codecs & 0x3u) != 0;
+   unsigned family_map[4] = { 0u, 1u, 2u, 3u };
+   unsigned count = 2u;
+   if (has_dec)
+      family_map[count++] = 2u;
+   if (has_enc)
+      family_map[count++] = 3u;
+
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(pvr_queue_families); i++) {
+   for (unsigned idx = 0; idx < count; idx++) {
+      const unsigned i = family_map[idx];
       vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
          p->queueFamilyProperties = pvr_queue_families[i];
          if (i == 0 && pdevice->ws->features.timestamp_buffer)
@@ -1411,6 +1452,27 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
                priorities->priorityCount = 2;
                priorities->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
                priorities->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+               break;
+            }
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
+               VkQueueFamilyVideoPropertiesKHR *vp = (void *)ext;
+               vp->videoCodecOperations = 0;
+               if (i == 2) {
+                  if (pdevice->ws->features.video_decode_codecs & 0x1u)
+                     vp->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+                  if (pdevice->ws->features.video_decode_codecs & 0x2u)
+                     vp->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+               } else if (i == 3) {
+                  if (pdevice->ws->features.video_encode_codecs & 0x1u)
+                     vp->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+                  if (pdevice->ws->features.video_encode_codecs & 0x2u)
+                     vp->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+               }
+               break;
+            }
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR: {
+               VkQueueFamilyQueryResultStatusPropertiesKHR *qr = (void *)ext;
+               qr->queryResultStatusSupport = (i == 3) ? VK_TRUE : VK_FALSE;
                break;
             }
             default:
@@ -1431,7 +1493,64 @@ void pvr_GetPhysicalDeviceMemoryProperties2(
    pMemoryProperties->memoryProperties = pdevice->memory;
 
    vk_foreach_struct (ext, pMemoryProperties->pNext) {
-      vk_debug_ignored_stype(ext->sType);
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
+         VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = (void *)ext;
+         memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+         memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+
+         uint64_t avail_bytes = 0;
+         uint64_t proc_usage = 0;
+#ifdef _WIN32
+         MEMORYSTATUSEX ms;
+         memset(&ms, 0, sizeof(ms));
+         ms.dwLength = sizeof(ms);
+         if (GlobalMemoryStatusEx(&ms))
+            avail_bytes = (uint64_t)ms.ullAvailPhys;
+
+         typedef struct {
+            DWORD cb;
+            DWORD PageFaultCount;
+            SIZE_T PeakWorkingSetSize;
+            SIZE_T WorkingSetSize;
+            SIZE_T QuotaPeakPagedPoolUsage;
+            SIZE_T QuotaPagedPoolUsage;
+            SIZE_T QuotaPeakNonPagedPoolUsage;
+            SIZE_T QuotaNonPagedPoolUsage;
+            SIZE_T PagefileUsage;
+            SIZE_T PeakPagefileUsage;
+            SIZE_T PrivateUsage;
+         } PVR_PMC_EX;
+         typedef BOOL (WINAPI *PFN_K32GetProcessMemoryInfo)(HANDLE, PVR_PMC_EX *, DWORD);
+         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+         if (k32) {
+            PFN_K32GetProcessMemoryInfo pGpmi =
+               (PFN_K32GetProcessMemoryInfo)GetProcAddress(k32, "K32GetProcessMemoryInfo");
+            if (pGpmi) {
+               PVR_PMC_EX pmc;
+               memset(&pmc, 0, sizeof(pmc));
+               pmc.cb = sizeof(pmc);
+               if (pGpmi(GetCurrentProcess(), &pmc, sizeof(pmc)))
+                  proc_usage = (uint64_t)pmc.WorkingSetSize;
+            }
+         }
+#endif
+         for (uint32_t i = 0; i < pdevice->memory.memoryHeapCount; i++) {
+            uint64_t heap_sz = pdevice->memory.memoryHeaps[i].size;
+            uint64_t b = heap_sz;
+            if (avail_bytes > 0) {
+               uint64_t dyn = (avail_bytes + proc_usage) * 8ULL / 10ULL;
+               b = MIN2(heap_sz, dyn);
+            }
+            budget->heapBudget[i] = b;
+            budget->heapUsage[i] = MIN2(proc_usage, b);
+         }
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(ext->sType);
+         break;
+      }
    }
 }
 

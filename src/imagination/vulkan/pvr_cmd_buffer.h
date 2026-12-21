@@ -30,6 +30,7 @@
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
 #include "pvr_types.h"
+#include "pvr_video.h"
 
 struct pvr_pds_upload;
 struct pvr_private_compute_pipeline;
@@ -327,6 +328,11 @@ struct pvr_sub_cmd {
       struct pvr_sub_cmd_compute compute;
       struct pvr_sub_cmd_transfer transfer;
       struct pvr_sub_cmd_event event;
+#ifdef _WIN32
+      struct pvr_sub_cmd_video_decode video_decode;
+      struct pvr_sub_cmd_video_encode video_encode;
+      struct pvr_sub_cmd_bc_decode bc_decode;
+#endif
    };
 };
 
@@ -575,6 +581,9 @@ struct pvr_cmd_buffer_state {
 
    uint32_t pds_fragment_descriptor_data_offset;
    uint32_t pds_compute_descriptor_data_offset;
+#ifdef _WIN32
+   struct pvr_cmd_video_state video;
+#endif
 };
 
 /* Do not change this. This is the format used for the depth_bias_array
