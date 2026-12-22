@@ -619,6 +619,8 @@ VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
                                      uint32_t memoryRangeCount,
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const bool use_winsys_sync = device->ws->ops->buffer_sync != NULL;
    bool flushed = false;
 
    for (uint32_t i = 0; i < memoryRangeCount; i++) {
@@ -632,6 +634,11 @@ VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
          vk_device_memory_range(&mem->vk, range->offset, range->size);
       if (size == 0)
          continue;
+
+      if (use_winsys_sync) {
+         device->ws->ops->buffer_sync(mem->bo, range->offset, size);
+         continue;
+      }
 
       if (!flushed) {
          util_pre_flush_fence();
@@ -652,6 +659,8 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const bool use_winsys_sync = device->ws->ops->buffer_sync != NULL;
    bool invalidated = false;
 
    for (uint32_t i = 0; i < memoryRangeCount; i++) {
@@ -665,6 +674,11 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
          vk_device_memory_range(&mem->vk, range->offset, range->size);
       if (size == 0)
          continue;
+
+      if (use_winsys_sync) {
+         device->ws->ops->buffer_sync(mem->bo, range->offset, size);
+         continue;
+      }
 
       if (!invalidated) {
          util_pre_flush_fence();

@@ -836,7 +836,9 @@ static bool pvr_physical_device_get_properties(
       .optimalBufferCopyOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .optimalBufferCopyRowPitchAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .nonCoherentAtomSize =
-         pdevice->has_cpu_cached_memory ? (VkDeviceSize)util_cache_granularity() : 1U,
+         pdevice->has_cpu_cached_memory
+            ? (VkDeviceSize)(util_cache_granularity() ? util_cache_granularity() : 64U)
+            : 1U,
 
       /* Vulkan 1.1 */
       .subgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
@@ -1305,8 +1307,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pdevice->memory.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    const size_t cache_granule = util_cache_granularity();
+   const bool has_el0_cache_ops = cache_granule > 0 && cache_granule <= 256U;
    const bool has_cpu_cached =
-      ws->features.cpu_cached_bo && cache_granule > 0 && cache_granule <= 256U;
+      ws->features.cpu_cached_bo && (has_el0_cache_ops || ws->ops->buffer_sync != NULL);
 
    pdevice->has_cpu_cached_memory = has_cpu_cached;
    pdevice->memory.memoryTypeCount = 0;

@@ -468,6 +468,7 @@ struct SUNXI_WDDM_ADAPTER {
     SUNXI_D3DKMT_HANDLE              vidsch_sync[SUNXI_VIDSCH_NODE_COUNT];
     const volatile uint64_t         *vidsch_fence_va[SUNXI_VIDSCH_NODE_COUNT];
     uint64_t                         vidsch_next_val[SUNXI_VIDSCH_NODE_COUNT];
+    HANDLE                           vidsch_wait_events[8];
     SRWLOCK                          vidsch_lock;
 };
 
@@ -553,6 +554,10 @@ static void VidSchShutdown(SUNXI_WDDM_ADAPTER *a)
 {
     if (!a) return;
     a->vidsch_ready = 0;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        HANDLE ev = (HANDLE)InterlockedExchangePointer((PVOID volatile *)&a->vidsch_wait_events[i], NULL);
+        if (ev) CloseHandle(ev);
+    }
     for (uint32_t n = 0u; n < SUNXI_VIDSCH_NODE_COUNT; ++n) {
         if (a->vidsch_sync[n] && a->pDestroySyncObj) {
             SUNXI_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT ds = { a->vidsch_sync[n] };
@@ -789,13 +794,34 @@ static int32_t VidSchFenceWaitOnceLocal(SUNXI_WDDM_ADAPTER *a, uint64_t fenceSeq
     }
     const uint32_t node = VidSchFenceNode(fenceSeq);
     const uint64_t val = VidSchFenceVal(fenceSeq);
+    /* Short userspace spin on the mapped monitored fence before paying a
+     * kernel transition (~15-30 us); near-complete jobs finish in a few us. */
+    if (a->vidsch_fence_va[node]) {
+        for (int spin = 0; spin < 64; ++spin) {
+            if (*a->vidsch_fence_va[node] >= val) {
+                if (outSignaled) *outSignaled = true;
+                return 0;
+            }
+            YieldProcessor();
+        }
+    }
     const SUNXI_D3DKMT_HANDLE syncObj = a->vidsch_sync[node];
     if (!syncObj || !a->pWaitForSyncFromCpu) {
         if (outSignaled) *outSignaled = true;
         return 0;
     }
 
-    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ev = NULL;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        ev = (HANDLE)InterlockedExchangePointer((PVOID volatile *)&a->vidsch_wait_events[i], NULL);
+        if (ev) {
+            ResetEvent(ev);
+            break;
+        }
+    }
+    if (!ev) {
+        ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    }
     if (!ev) {
         Sleep(1u);
         (void)VidSchFenceQueryLocal(a, fenceSeq, &sig);
@@ -810,14 +836,22 @@ static int32_t VidSchFenceWaitOnceLocal(SUNXI_WDDM_ADAPTER *a, uint64_t fenceSeq
     w.FenceValueArray = &val;
     w.hAsyncEvent = ev;
     int32_t st = a->pWaitForSyncFromCpu(&w);
+    bool ev_reusable = false;
     if (st >= 0) {
-        if (*a->vidsch_fence_va[node] < val) {
-            (void)WaitForSingleObject(ev, timeoutMs);
-        }
+        DWORD wr = WaitForSingleObject(ev, timeoutMs);
+        ev_reusable = (wr == WAIT_OBJECT_0);
         sig = (*a->vidsch_fence_va[node] >= val);
         st = 0;
     }
-    CloseHandle(ev);
+    if (ev_reusable) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (InterlockedCompareExchangePointer((PVOID volatile *)&a->vidsch_wait_events[i], ev, NULL) == NULL) {
+                ev = NULL;
+                break;
+            }
+        }
+    }
+    if (ev) CloseHandle(ev);
     if (outSignaled) *outSignaled = sig;
     return st;
 }

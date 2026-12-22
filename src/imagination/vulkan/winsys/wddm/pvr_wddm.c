@@ -351,6 +351,7 @@ static const struct pvr_winsys_ops wddm_winsys_ops = {
 #endif
    .buffer_map = pvr_wddm_winsys_buffer_map,
    .buffer_unmap = pvr_wddm_winsys_buffer_unmap,
+   .buffer_sync = pvr_wddm_winsys_buffer_sync,
    .heap_alloc = pvr_wddm_winsys_heap_alloc,
    .heap_free = pvr_wddm_winsys_heap_free,
    .vma_map = pvr_wddm_winsys_vma_map,
@@ -386,6 +387,11 @@ VkResult pvr_wddm_winsys_create(const VkAllocationCallbacks *alloc,
    wddm_ws->base.page_size = 4096u;
    wddm_ws->base.log2_page_size = 12u;
    wddm_ws->base.features.timestamp_buffer = true;
+   wddm_ws->base.features.fragment_fence_covers_geometry = true;
+   wddm_ws->base.features.reuse_private_render_syncobjs = true;
+   /* Windows ARM64 EL0 traps DC CVAC/CIVAC, so HOST_CACHED uses KMD BoSync
+    * via ops->buffer_sync in Flush/InvalidateMappedMemoryRanges. */
+   wddm_ws->base.features.cpu_cached_bo = true;
 
    wddm_ws->base.syncobj_type = pvr_wddm_sync_type;
    wddm_ws->base.timeline_syncobj_type =

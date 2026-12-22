@@ -1177,11 +1177,25 @@ wsi_win32_d3d11_worker(void *data)
       cnd_broadcast(&chain->d3d11.cond);
       mtx_unlock(&chain->d3d11.lock);
       wsi_win32_d3d11_present_image(chain, index);
-      /* Mailbox (and non-tearing immediate): present at the compositor's pace
-       * so only shown frames are copied. Tearing immediate presents right away
-       * without waiting on DwmFlush for lowest latency / VRR. */
+      /* Mailbox, non-tearing immediate, and windowed immediate (which DWM
+       * always composites at monitor refresh anyway): pace the presenter to
+       * DwmFlush so only shown frames pay the transfer blit + CopyResource.
+       * Fullscreen tearing immediate presents unpaced for lowest latency / VRR. */
+      bool pace_dwm = !chain->d3d11.allow_tearing;
+      if (!pace_dwm && chain->surface && chain->surface->base.hwnd) {
+         RECT wr = {};
+         HMONITOR mon = MonitorFromWindow(chain->surface->base.hwnd, MONITOR_DEFAULTTONEAREST);
+         MONITORINFO mi = { sizeof(mi) };
+         if (GetWindowRect(chain->surface->base.hwnd, &wr) && mon && GetMonitorInfoA(mon, &mi)) {
+            const bool covers_monitor =
+               wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+               wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+            if (!covers_monitor)
+               pace_dwm = true;
+         }
+      }
       if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR &&
-          !chain->d3d11.allow_tearing &&
+          pace_dwm &&
           chain->status == VK_SUCCESS)
          wsi_win32_dwm_flush();
       mtx_lock(&chain->d3d11.lock);

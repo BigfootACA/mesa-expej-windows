@@ -187,6 +187,7 @@ VkResult pvr_wddm_winsys_buffer_get_win32_handle(struct pvr_winsys_bo *bo,
                                                  void **const handle_out);
 VkResult pvr_wddm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_wddm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
+void pvr_wddm_winsys_buffer_sync(struct pvr_winsys_bo *bo, uint64_t offset, uint64_t size);
 
 VkResult pvr_wddm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                     uint64_t size,

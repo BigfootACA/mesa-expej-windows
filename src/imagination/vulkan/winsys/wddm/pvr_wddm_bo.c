@@ -78,7 +78,9 @@ VkResult pvr_wddm_winsys_buffer_create(struct pvr_winsys *ws,
 
    uint32_t bo_flags = (flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED)
                           ? SUNXI_GPU_BO_FLAG_UNCACHED
-                          : SUNXI_GPU_BO_FLAG_WC;
+                          : (flags & PVR_WINSYS_BO_FLAG_CPU_CACHED)
+                               ? SUNXI_GPU_BO_FLAG_CPU_CACHED
+                               : SUNXI_GPU_BO_FLAG_WC;
 
    uint32_t handle = 0u;
    uint64_t phys = 0ULL;
@@ -326,6 +328,19 @@ VkResult pvr_wddm_winsys_buffer_unmap(struct pvr_winsys_bo *bo,
    (void)SunxiWddmBoCpuUnmap(wddm_ws->adapter, wbo->handle);
    bo->map = NULL;
    return VK_SUCCESS;
+}
+
+void pvr_wddm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
+                                 uint64_t offset,
+                                 uint64_t size)
+{
+   struct pvr_wddm_winsys *wddm_ws = to_pvr_wddm_winsys(bo->ws);
+   struct pvr_wddm_winsys_bo *wbo = to_pvr_wddm_winsys_bo(bo);
+
+   if (!wbo->handle)
+      return;
+
+   (void)SunxiWddmBoSync(wddm_ws->adapter, wbo->handle, offset, size);
 }
 
 VkResult pvr_wddm_winsys_heap_alloc(struct pvr_winsys_heap *heap,

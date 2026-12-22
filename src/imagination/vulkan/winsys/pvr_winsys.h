@@ -406,6 +406,7 @@ struct pvr_winsys_ops {
 
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
+   void (*buffer_sync)(struct pvr_winsys_bo *bo, uint64_t offset, uint64_t size);
 
    VkResult (*heap_alloc)(struct pvr_winsys_heap *heap,
                           uint64_t size,
