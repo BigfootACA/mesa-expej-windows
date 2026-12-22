@@ -809,12 +809,17 @@ static int MakeParams(DEC *dec, const DXVA_PicParams_VP9 *pp, unsigned count, PI
  * flags, the host's use_prev_in_find_mv_refs next to ours) and, for frames with counts, NNN.bin the
  * engine's VP9_COUNTS area as read back. Probed once per decoder.
  */
-#ifdef _WIN32
+#if defined(_WIN32) && defined(MESA_DEBUG) && MESA_DEBUG
 #define VP9_DUMP_DIR "C:\\ProgramData\\sunxi\\vp9dump\\"
 #endif
 
 static FILE *DumpOpen(const char *name, const char *mode)
 {
+#if defined(_WIN32) && !defined(VP9_DUMP_DIR)
+   (void)name;
+   (void)mode;
+   return NULL;
+#else
    char path[260];
 #ifdef VP9_DUMP_DIR
    const char *dir = VP9_DUMP_DIR;
@@ -827,6 +832,7 @@ static FILE *DumpOpen(const char *name, const char *mode)
    if (n < 0 || (size_t)n >= sizeof(path))
       return NULL;
    return fopen(path, mode);
+#endif
 }
 
 static void DumpFrame(DEC *dec, const DXVA_PicParams_VP9 *pp, const SUNXI_VE_VP9_PARAMS *v, const uint8_t *counts)

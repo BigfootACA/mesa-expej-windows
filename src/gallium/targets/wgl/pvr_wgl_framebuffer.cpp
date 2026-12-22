@@ -377,9 +377,13 @@ bool
 fb_present(struct stw_winsys_framebuffer *pfb, int interval)
 {
    Framebuffer *fb = fb_cast(pfb);
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static int s_stats = -1;
    if (s_stats < 0)
       s_stats = GetFileAttributesA("C:\\ProgramData\\sunxi\\nativestats") != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+#else
+   const int s_stats = 0;
+#endif
    LARGE_INTEGER q0 = {};
    static LONG64 s_last, s_between, s_inside;
    static unsigned s_frames;
@@ -483,8 +487,10 @@ pvr_wgl_create_framebuffer(struct pipe_screen *screen, HWND hWnd, int iPixelForm
    if (pfi->stvis.color_format != PIPE_FORMAT_B8G8R8A8_UNORM &&
        pfi->stvis.color_format != PIPE_FORMAT_B8G8R8X8_UNORM)
       return NULL;
+#if defined(MESA_DEBUG) && MESA_DEBUG
    if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nowglflip") != INVALID_FILE_ATTRIBUTES)
       return NULL;
+#endif
    Framebuffer *fb = CALLOC_STRUCT(Framebuffer);
    if (!fb)
       return NULL;

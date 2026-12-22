@@ -417,9 +417,13 @@ notify_before_flush_cb(void* _args)
     * submits the render batch, and must also check WinSysDrawBuffer because
     * non-Zink WGL allocates depth/stencil via the Mesa state tracker rather
     * than stwfb->textures[]. */
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static int zs_invalidate = -1;   /* C:\ProgramData\sunxi\nozsinval turns it off (A/B) */
    if (zs_invalidate < 0)
       zs_invalidate = GetFileAttributesA("C:\\ProgramData\\sunxi\\nozsinval") == INVALID_FILE_ATTRIBUTES;
+#else
+   const int zs_invalidate = 1;
+#endif
    if (zs_invalidate && (args->flags & ST_FLUSH_END_OF_FRAME) && !(args->flags & ST_FLUSH_FRONT) &&
        args->stwfb->fb->winsys_framebuffer && pipe->invalidate_resource) {
       struct pipe_resource *zs_d = args->stwfb->textures[ST_ATTACHMENT_DEPTH_STENCIL];

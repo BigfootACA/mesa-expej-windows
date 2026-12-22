@@ -126,8 +126,14 @@ d3d10_create_screen(void)
     * file named C:\ProgramData\sunxi\zink for every process that creates its
     * first device afterwards. */
    const char *gallium = getenv("SUNXI_GALLIUM");
-   if (gallium ? !strcmp(gallium, "powervr")
-               : GetFileAttributesA("C:\\ProgramData\\sunxi\\zink") == INVALID_FILE_ATTRIBUTES) {
+#if defined(MESA_DEBUG) && MESA_DEBUG
+   const bool use_powervr = gallium
+      ? !strcmp(gallium, "powervr")
+      : GetFileAttributesA("C:\\ProgramData\\sunxi\\zink") == INVALID_FILE_ATTRIBUTES;
+#else
+   const bool use_powervr = !gallium || !strcmp(gallium, "powervr");
+#endif
+   if (use_powervr) {
       int fd = pvr_native_os_open();
       if (fd >= 0) {
          screen = pvr_native_create_screen(fd);

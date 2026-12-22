@@ -1890,7 +1890,7 @@ dxbc_nir_enabled(void)
       const char *env = os_get_option("SUNXI_DXBC");
       if (env)
          on = !strcmp(env, "spirv");
-#ifdef _WIN32
+#if defined(_WIN32) && defined(MESA_DEBUG) && MESA_DEBUG
       else
          on = GetFileAttributesA("C:\\ProgramData\\sunxi\\dxbcspirv") != INVALID_FILE_ATTRIBUTES;
 #endif

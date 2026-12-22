@@ -99,6 +99,7 @@ static bool s_shareOnly;  /* "<pid|names> share": only the share pub/read dumps,
 static bool
 SunxiDrawLogFileOn(void)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    HANDLE h = CreateFileA("C:\\ProgramData\\sunxi\\drawlog", GENERIC_READ,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -131,6 +132,7 @@ SunxiDrawLogFileOn(void)
       if (_stricmp(base, name) == 0)
          return true;
    }
+#endif
    return false;
 }
 
@@ -312,6 +314,7 @@ SunxiFrameTimePresent(void)
 void
 SunxiLogEntry(const char *func)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_on = -1;
    static volatile LONG s_count;
    LONG on = s_on;
@@ -324,4 +327,7 @@ SunxiLogEntry(const char *func)
    char buf[128];
    snprintf(buf, sizeof(buf), "SUNXI_DDI[%lu]: %s\n", GetCurrentProcessId(), func);
    sunxi_trace_write(buf);
+#else
+   (void)func;
+#endif
 }

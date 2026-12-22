@@ -493,7 +493,9 @@ static void VidMmInit(SUNXI_WDDM_ADAPTER *a, const SUNXI_GPU_ESC_DEV_QUERY *q)
     if (!(q->hdr.reserved & SUNXI_GPU_DEV_CAP_VIDMM_BO)) return;
     char env[16] = {0};
     if (GetEnvironmentVariableA("SUNXI_VIDMM", env, sizeof(env)) > 0 && env[0] == '0') return;
+#if defined(MESA_DEBUG) && MESA_DEBUG
     if (GetFileAttributesA("C:\\ProgramData\\sunxi\\novidmm") != INVALID_FILE_ATTRIBUTES) return;
+#endif
 
     a->pCreateDevice       = (PFN_D3DKMTCreateDevice)GetProcAddress(a->gdi32, "D3DKMTCreateDevice");
     a->pDestroyDevice      = (PFN_D3DKMTDestroyDevice)GetProcAddress(a->gdi32, "D3DKMTDestroyDevice");
@@ -599,7 +601,9 @@ static void VidSchInitLocked(SUNXI_WDDM_ADAPTER *a)
     if (!a || !a->gdi32 || !a->vidmm_ready || !a->vidsch_cap) return;
     char env[16] = {0};
     if (GetEnvironmentVariableA("SUNXI_VIDSCH", env, sizeof(env)) > 0 && env[0] == '0') return;
+#if defined(MESA_DEBUG) && MESA_DEBUG
     if (GetFileAttributesA("C:\\ProgramData\\sunxi\\novidsch") != INVALID_FILE_ATTRIBUTES) return;
+#endif
 
     a->pCreateContextVirtual = (PFN_D3DKMTCreateContextVirtual)GetProcAddress(a->gdi32, "D3DKMTCreateContextVirtual");
     a->pDestroyContext       = (PFN_D3DKMTDestroyContext)GetProcAddress(a->gdi32, "D3DKMTDestroyContext");

@@ -854,12 +854,17 @@ static void CopyExtent(const DEC *dec, const SURF *s, unsigned *rows, unsigned *
  * engine write the P010 target through its secondary output (which stalls it
  * on the A733, §22) instead of ExportP010. Probed once per decoder.
  */
-#ifdef _WIN32
+#if defined(_WIN32) && defined(MESA_DEBUG) && MESA_DEBUG
 #define HEVC_DBG_DIR "C:\\ProgramData\\sunxi\\hevcdbg\\"
 #endif
 
 static FILE *DbgOpen(const char *name, const char *mode)
 {
+#if defined(_WIN32) && !defined(HEVC_DBG_DIR)
+   (void)name;
+   (void)mode;
+   return NULL;
+#else
    char path[260];
 #ifdef HEVC_DBG_DIR
    const char *dir = HEVC_DBG_DIR;
@@ -872,6 +877,7 @@ static FILE *DbgOpen(const char *name, const char *mode)
    if (n < 0 || (size_t)n >= sizeof(path))
       return NULL;
    return fopen(path, mode);
+#endif
 }
 
 static void DbgProbe(DEC *dec)

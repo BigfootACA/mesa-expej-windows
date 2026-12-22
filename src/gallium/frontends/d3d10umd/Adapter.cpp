@@ -312,8 +312,10 @@ SunxiFl11Wanted(void)
       const DWORD len = GetEnvironmentVariableA("SUNXI_FL11", env, sizeof(env));
       if (len == 1)
          wanted = env[0] == '1';
+#if defined(MESA_DEBUG) && MESA_DEBUG
       else if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nofl11") != INVALID_FILE_ATTRIBUTES)
          wanted = 0;
+#endif
       else
          wanted = 1;
       InterlockedCompareExchange(&s_wanted, wanted, -1);
@@ -333,15 +335,20 @@ SunxiD3D10DdiOnly(void)
        * on it on the A7Z; DXVA needs it for every app). */
       const char *why = "offered (default)";
       only = 0;
+#if defined(MESA_DEBUG) && MESA_DEBUG
       if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d10ddi") != INVALID_FILE_ATTRIBUTES) {
          only = 1;
          why = "disabled by d3d10ddi, offering D3D10.x only";
-      } else if (len == 2 && env[0] == '1' && env[1] == '1') {
+      } else
+#endif
+      if (len == 2 && env[0] == '1' && env[1] == '1') {
          only = 0;
          why = "offered (SUNXI_D3D_DDI=11)";
+#if defined(MESA_DEBUG) && MESA_DEBUG
       } else if (GetFileAttributesA("C:\\ProgramData\\sunxi\\d3d11ddi") != INVALID_FILE_ATTRIBUTES) {
          only = 0;
          why = "offered (d3d11ddi)";
+#endif
       } else if (SunxiFl11Wanted()) {
          only = 0;
          why = "offered (feature level 11_0 switch fl11 / SUNXI_FL11)";

@@ -883,6 +883,7 @@ static bool s_msaaLog = false;
 static bool
 SunxiMsaaEnabled(void)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static int enabled = -1;
    if (enabled < 0) {
       if (GetFileAttributesA("C:\\ProgramData\\sunxi\\nomsaa") != INVALID_FILE_ATTRIBUTES) {
@@ -906,6 +907,9 @@ SunxiMsaaEnabled(void)
       }
    }
    return enabled != 0;
+#else
+   return true;
+#endif
 }
 
 /*

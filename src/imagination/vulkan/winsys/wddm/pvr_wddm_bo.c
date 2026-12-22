@@ -107,6 +107,7 @@ VkResult pvr_wddm_winsys_buffer_create(struct pvr_winsys *ws,
    wbo->base.is_imported = false;
    wbo->handle = handle;
    wbo->mmu_flags = 0u;
+#if defined(MESA_DEBUG) && MESA_DEBUG
    /* Debug A/B switch: with C:\ProgramData\sunxi\slcbypass present (read
     * once per process) every BO bypasses the GPU system level cache. */
    static int slc_bypass_all = -1;
@@ -120,6 +121,10 @@ VkResult pvr_wddm_winsys_buffer_create(struct pvr_winsys *ws,
    }
    if ((flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) || slc_bypass_all)
       wbo->mmu_flags |= PVR_MMU_FLAG_SLC_BYPASS;
+#else
+   if (flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED)
+      wbo->mmu_flags |= PVR_MMU_FLAG_SLC_BYPASS;
+#endif
    if (flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT)
       wbo->mmu_flags |= PVR_MMU_FLAG_PM_PROTECT;
    p_atomic_set(&wbo->ref_count, 1);

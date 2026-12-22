@@ -57,6 +57,7 @@
 static void
 SunxiDebugDumpPresent(struct Device *device, Resource *res)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static FILETIME s_seen;
    static unsigned s_frame;
    static DWORD s_lastCheck;
@@ -127,6 +128,10 @@ SunxiDebugDumpPresent(struct Device *device, Resource *res)
                   GetCurrentProcessId(), w, h, (unsigned)pr->format, path);
    }
    pipe_texture_unmap(pipe, transfer);
+#else
+   (void)device;
+   (void)res;
+#endif
 }
 
 /*
@@ -447,6 +452,7 @@ SunxiResourceReplaceImage(Device *pDevice, Resource *pResource, struct pipe_reso
 static bool
 SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_forceCopy = -1;
    if (s_forceCopy < 0) {
       InterlockedExchange(&s_forceCopy,
@@ -454,6 +460,10 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
    }
    if (s_forceCopy == 1 || !pDevice || n < 2 || n > 32)
       return false;
+#else
+   if (!pDevice || n < 2 || n > 32)
+      return false;
+#endif
 
    const struct pipe_resource *r0 = rs[0] ? rs[0]->resource : NULL;
    for (UINT i = 0; i < n; ++i) {

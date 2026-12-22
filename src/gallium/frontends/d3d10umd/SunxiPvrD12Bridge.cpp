@@ -1476,10 +1476,12 @@ static void D12NirInitLocked()
       g_d12_nir_disabled = true;
       return;
    }
+#if defined(MESA_DEBUG) && MESA_DEBUG
    if (GetFileAttributesW(L"C:\\ProgramData\\sunxi\\noshadercache") != INVALID_FILE_ATTRIBUTES) {
       g_d12_nir_disabled = true;
       return;
    }
+#endif
 
    g_d12_nir_dir[0] = L'\0';
    n = GetEnvironmentVariableW(L"SUNXI_SHADER_CACHE_DIR", envBuf, MAX_PATH - 16);

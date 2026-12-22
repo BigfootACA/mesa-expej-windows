@@ -201,7 +201,9 @@ SunxiHashBuffer(struct pipe_context *pipe, struct pipe_resource *res,
 /*
  * Debug dump mode ("<pid> dump" in C:\ProgramData\sunxi\drawlog). Files go to
  * C:\ProgramData\sunxi\dwmdump; all earlier GPU work is already done.
+ * Compiled only in debug builds (MESA_DEBUG).
  */
+#if defined(MESA_DEBUG) && MESA_DEBUG
 #define SUNXI_DUMP_DIR "C:\\ProgramData\\sunxi\\dwmdump"
 
 /* Write level 0 of a 2D texture as a 32-bit BMP, every step-th texel. 4-byte
@@ -374,6 +376,23 @@ SunxiDumpDrawState(Device *pDevice, unsigned d)
       SunxiWriteTextureBmp(pipe, rt, path, 2);
    }
 }
+#else
+static void
+SunxiDumpTextureOnce(struct pipe_context *pipe, struct pipe_resource *res, unsigned d, unsigned slot)
+{
+   (void)pipe;
+   (void)res;
+   (void)d;
+   (void)slot;
+}
+
+static void
+SunxiDumpDrawState(Device *pDevice, unsigned d)
+{
+   (void)pDevice;
+   (void)d;
+}
+#endif
 
 /* Debug (SUNXI_DRAWLOG): after all earlier work completed, hash every
  * buffer the next draw reads, to tell non-deterministic inputs apart from

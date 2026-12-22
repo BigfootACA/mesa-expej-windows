@@ -358,10 +358,15 @@ int pvr_native_os_scanout_bind(uint64_t key, uint32_t handle, uint32_t width, ui
  * no environment from us): true when C:\ProgramData\sunxi\<name> exists. */
 bool pvr_native_os_switch(const char *name)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    char path[MAX_PATH];
    if (!name || snprintf(path, sizeof(path), "C:\\ProgramData\\sunxi\\%s", name) >= (int)sizeof(path))
       return false;
    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+   (void)name;
+   return false;
+#endif
 }
 
 int pvr_native_os_share_export(uint32_t handle, uint64_t token)

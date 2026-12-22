@@ -711,6 +711,7 @@ static void
 SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
                      const uint8_t *p, uint32_t stride, unsigned w, unsigned h)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_dumps;
    static unsigned s_epoch;
    if (!p || !w || !h || w > 4096 || h > 4096 || !SunxiShareDumpEnabled())
@@ -744,6 +745,15 @@ SunxiDumpSharePixels(const char *what, uint64_t token, uint32_t gen,
    fclose(f);
    DebugPrintf("SUNXI_UMD[pid=%lu]: share-dump %s token=%llx gen=%u -> %s\n", GetCurrentProcessId(), what,
                (unsigned long long)token, gen, path);
+#else
+   (void)what;
+   (void)token;
+   (void)gen;
+   (void)p;
+   (void)stride;
+   (void)w;
+   (void)h;
+#endif
 }
 
 /*
@@ -787,6 +797,7 @@ extern "C" bool pvr_native_os_tfbd_supported(void);
 static bool
 SunxiZeroCopyWanted(struct pipe_screen *screen)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    /* On by default (zero-copy is required, faster or not); the file
     * C:\ProgramData\sunxi\nozerocopy turns it off, for debugging only. A
     * process that cannot look (an AppContainer: error 5) stays on. */
@@ -800,17 +811,24 @@ SunxiZeroCopyWanted(struct pipe_screen *screen)
       }
    }
    return s_on == 1 && pvr_native_owns_screen(screen);
+#else
+   return pvr_native_owns_screen(screen);
+#endif
 }
 
 static bool
 SunxiScanoutWanted(struct pipe_screen *screen)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_off = -1;
    if (s_off < 0) {
       InterlockedExchange(&s_off,
          GetFileAttributesA("C:\\ProgramData\\sunxi\\noscanout") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
    }
    return s_off == 0 && pvr_native_owns_screen(screen);
+#else
+   return pvr_native_owns_screen(screen);
+#endif
 }
 
 /* Give back the images of destroyed primaries that have left the screen. */
@@ -872,6 +890,7 @@ SunxiScanoutRelease(struct Device *pDevice, struct Resource *pResource)
 static void
 SunxiScanoutRetry(struct Device *pDevice, struct Resource *pResource)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_off = -1;
    if (s_off < 0) {
       InterlockedExchange(&s_off,
@@ -880,6 +899,11 @@ SunxiScanoutRetry(struct Device *pDevice, struct Resource *pResource)
    const uint64_t now = GetTickCount64();
    if (s_off == 1 || now < pDevice->scanout_retry_at)
       return;
+#else
+   const uint64_t now = GetTickCount64();
+   if (now < pDevice->scanout_retry_at)
+      return;
+#endif
    if (!pDevice->scanout_retry_at) {
       /* The first present of such a primary only starts the clock. */
       pDevice->scanout_retry_wait = 2000;
@@ -982,10 +1006,14 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
     * (SHARE_ESC_QUERY pitch=3); consumers attach that fence to their hardware
     * WAIT_LIST (pitch=4), eliminating the ~11 ms CPU stall per present. */
    if (pResource->zc_exported) {
+#if defined(MESA_DEBUG) && MESA_DEBUG
       static volatile LONG s_flipSkip = -1;
       if (s_flipSkip < 0)
          InterlockedExchange(&s_flipSkip,
             GetFileAttributesA("C:\\ProgramData\\sunxi\\noflipskip") != INVALID_FILE_ATTRIBUTES ? 0 : 1);
+#else
+      const LONG s_flipSkip = 1;
+#endif
 
       if (pResource->zc_published && (!pResource->wddm_primary || pvr_native_os_mpo_supported()) &&
           pvr_native_os_share_fence_supported()) {
@@ -1095,11 +1123,15 @@ SunxiWddmSyncResourceToAlloc(struct Device *pDevice, struct Resource *pResource)
          pDevice->KTCallbacks.pfnUnlockCb(pDevice->hDevice, &unlockCb);
       }
    };
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_allocCopy = -1;
    if (s_allocCopy < 0) {
       InterlockedExchange(&s_allocCopy,
          GetFileAttributesA("C:\\ProgramData\\sunxi\\alloccopy") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
    }
+#else
+   const LONG s_allocCopy = 0;
+#endif
    const bool storeOnly = pResource->share_token && !pResource->wddm_primary &&
                           s_shareBltFromStore == 1 && s_allocCopy == 0;
    if (!storeOnly)
@@ -1648,12 +1680,16 @@ SunxiSubresourceBox(Resource *res, UINT sub, unsigned *level, struct pipe_box *b
 static bool
 SunxiBcKilled(void)
 {
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_killed = -1;
    if (s_killed < 0) {
       InterlockedExchange(&s_killed,
          GetFileAttributesA("C:\\ProgramData\\sunxi\\nobcemul") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
    }
    return s_killed != 0;
+#else
+   return false;
+#endif
 }
 
 
@@ -2224,6 +2260,7 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
       }
       s_isDwm = (_stricmp(baseName, "dwm.exe") == 0) ? 1 : 0;
    }
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static int s_notfbd4k = -1;
    if (s_notfbd4k < 0) {
       s_notfbd4k = (GetFileAttributesA("C:\\ProgramData\\sunxi\\notfbd4k") != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
@@ -2232,6 +2269,10 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
    if (s_nosharetfbc < 0) {
       s_nosharetfbc = (GetFileAttributesA("C:\\ProgramData\\sunxi\\nosharetfbc") != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
    }
+#else
+   const int s_notfbd4k = 0;
+   const int s_nosharetfbc = 0;
+#endif
    const uint32_t maxTfbdW = s_notfbd4k ? 2560u : 4096u;
    if (zeroCopy)
       templat.bind |= PIPE_BIND_SHARED;
@@ -2339,11 +2380,15 @@ CreateResourceBind(D3D10DDI_HDEVICE hDevice,
        * C:\ProgramData\sunxi\bltalloc brings the allocation back. Not for a
        * primary: its allocation is what the kernel driver shows.
        */
+#if defined(MESA_DEBUG) && MESA_DEBUG
       static volatile LONG s_bltAlloc = -1;
       if (s_bltAlloc < 0) {
          InterlockedExchange(&s_bltAlloc,
             GetFileAttributesA("C:\\ProgramData\\sunxi\\bltalloc") != INVALID_FILE_ATTRIBUTES ? 1 : 0);
       }
+#else
+      const LONG s_bltAlloc = 0;
+#endif
       const bool bltToken = isPresent && !isPrimary && s_bltAlloc == 0;
       priv.share_token = (isShared || bltToken) ? SunxiNewShareToken() : 0u;
       /* Direct scan-out: the field then carries the key that names this
@@ -2953,6 +2998,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       break;
    case D3D10_DDI_MAP_WRITE_NOOVERWRITE:
       usage = PIPE_MAP_WRITE;
+#if defined(MESA_DEBUG) && MESA_DEBUG
       /* Debug A/B switch: with C:\ProgramData\sunxi\syncmaps present (read
        * once per process) NO_OVERWRITE maps are synchronized writes. */
       static int sync_maps = -1;
@@ -2965,6 +3011,9 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
       }
       if (!sync_maps)
          usage |= PIPE_MAP_UNSYNCHRONIZED;
+#else
+      usage |= PIPE_MAP_UNSYNCHRONIZED;
+#endif
       break;
    default:
       assert(0);
@@ -3681,6 +3730,7 @@ SunxiUploadTarget(Device *pDevice, Resource *pResource, unsigned level, const st
    if (++pResource->sunxi_big_uploads < 2) {
       return;   /* one upload is how a texture gets its first contents */
    }
+#if defined(MESA_DEBUG) && MESA_DEBUG
    static volatile LONG s_keep = -1;
    if (s_keep < 0) {
       InterlockedExchange(&s_keep,
@@ -3689,6 +3739,11 @@ SunxiUploadTarget(Device *pDevice, Resource *pResource, unsigned level, const st
    if (s_keep || SunxiDeviceLost(pDevice)) {
       return;
    }
+#else
+   if (SunxiDeviceLost(pDevice)) {
+      return;
+   }
+#endif
 
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_screen *screen = pipe->screen;

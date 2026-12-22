@@ -183,10 +183,12 @@ static void pco_dc_init_locked(void)
       g_pco_dc_disabled = true;
       return;
    }
+#if defined(MESA_DEBUG) && MESA_DEBUG
    if (GetFileAttributesW(L"C:\\ProgramData\\sunxi\\noshadercache") != INVALID_FILE_ATTRIBUTES) {
       g_pco_dc_disabled = true;
       return;
    }
+#endif
 
    g_pco_dc_dir[0] = L'\0';
    n = GetEnvironmentVariableW(L"SUNXI_SHADER_CACHE_DIR", envBuf, MAX_PATH - 16);
