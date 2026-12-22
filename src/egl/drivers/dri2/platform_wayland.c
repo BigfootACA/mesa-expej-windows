@@ -1264,6 +1264,7 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
 {
    MESA_TRACE_FUNC();
    bool checked_socket = false;
+   unsigned dispatch_waits = 0;
 
    /* There might be a buffer release already queued that wasn't processed */
    wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy, dri2_surf->wl_queue);
@@ -1304,6 +1305,24 @@ wait_for_free_buffer(struct dri2_egl_display *dri2_dpy,
       if (allow_spare && !spare->locked) {
          dri2_surf->back = spare;
          break;
+      }
+
+      /* Wait briefly for a compositor-flushed wl_buffer.release before issuing
+       * a synchronous roundtrip. Compositors that flush buffer releases
+       * immediately when fences signal avoid a redundant wl_display.sync
+       * roundtrip and extra compositor wakeup per frame, while preserving
+       * the roundtrip fallback for non-flushing compositors. */
+      if (dispatch_waits < 4) {
+         const struct timespec release_wait = { .tv_sec = 0, .tv_nsec = 2 * 1000 * 1000 };
+         int dispatched = wl_display_dispatch_queue_timeout(dri2_dpy->wl_dpy,
+                                                            dri2_surf->wl_queue,
+                                                            &release_wait);
+         if (dispatched < 0)
+            return;
+         if (dispatched > 0) {
+            dispatch_waits++;
+            continue;
+         }
       }
 
       /* If we don't have a buffer, then block on the server to release one for
@@ -1869,8 +1888,10 @@ dri2_wl_implicit_present_target(void *data)
    const struct dri2_egl_surface *surf = data;
    const struct dri2_egl_buffer *back = surf->back;
 
-   /* First exports still use the regular flush before creating a wl_buffer. */
-   if (back && back->wayland_buffer.buffer && back->dri_image && !back->linear_copy)
+   /* Allow first-export back buffers to publish implicit write fences
+    * asynchronously when the driver supports it; unsupported layouts fall back
+    * to pipe->flush_resource() inside dri_flush_impl(). */
+   if (back && back->dri_image && !back->linear_copy)
       return back->dri_image->texture;
    return NULL;
 }

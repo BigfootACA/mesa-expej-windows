@@ -73,6 +73,10 @@ u_upload_clone(struct pipe_context *pipe, struct u_upload_mgr *upload);
 void
 u_upload_disable_persistent(struct u_upload_mgr *upload);
 
+/** Keep persistent mapping alive without coherency, flushing on u_upload_unmap. */
+void
+u_upload_disable_coherent(struct u_upload_mgr *upload);
+
 /**
  * Destroy the upload manager.
  */

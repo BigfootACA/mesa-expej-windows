@@ -1717,6 +1717,22 @@ wsi_wl_display_destroy(struct wsi_wl_display *display)
    vk_free(wsi->alloc, display);
 }
 
+static bool
+wsi_wl_queue_supports_present(const struct wsi_device *wsi_device,
+                              uint32_t queueFamilyIndex)
+{
+   /* These should overlap. */
+   uint64_t effective_queues =
+      wsi_device->queue_supports_blit & wsi_device->queue_supports_timestamps;
+
+   /* If there are no queues that support both blits and timestamps,
+    * don't report support for queue timestamps. */
+   if (!effective_queues)
+      effective_queues = wsi_device->queue_supports_blit;
+
+   return (effective_queues & BITFIELD64_BIT(queueFamilyIndex)) != 0;
+}
+
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physicalDevice,
                                                    uint32_t queueFamilyIndex,
@@ -1727,15 +1743,7 @@ wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physicalDevi
    struct wsi_wayland *wsi =
       (struct wsi_wayland *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
 
-   /* These should overlap. */
-   uint64_t effective_queues = wsi_device->queue_supports_blit & wsi_device->queue_supports_timestamps;
-
-   /* If there are no queues that support both blits and timestamps,
-    * don't report support for queue timestamps. */
-   if (!effective_queues)
-      effective_queues = wsi_device->queue_supports_blit;
-
-   if (!(effective_queues & BITFIELD64_BIT(queueFamilyIndex)))
+   if (!wsi_wl_queue_supports_present(wsi_device, queueFamilyIndex))
       return false;
 
    struct wsi_wl_display display;
@@ -1753,7 +1761,7 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *surface,
                            uint32_t queueFamilyIndex,
                            VkBool32* pSupported)
 {
-   *pSupported = true;
+   *pSupported = wsi_wl_queue_supports_present(wsi_device, queueFamilyIndex);
 
    return VK_SUCCESS;
 }

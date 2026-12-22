@@ -61,8 +61,11 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+   uint32_t csb_dirty_bytes;
    bool cache_csb;
 };
+
+#define PVR_SUBALLOCATOR_MAX_CACHED_BOS 4U
 
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
@@ -77,8 +80,9 @@ struct pvr_suballocator {
 
    /* Current buffer object where sub-allocations are made from */
    struct pvr_bo *bo;
-   /* Previous buffer that can be used when a new buffer object is needed */
-   struct pvr_bo *bo_cached;
+   /* Idle buffers that can be reused without kernel BO/VMA/TLB churn */
+   struct pvr_bo *bo_cached[PVR_SUBALLOCATOR_MAX_CACHED_BOS];
+   uint32_t bo_cached_count;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
 };

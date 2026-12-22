@@ -878,6 +878,25 @@ static inline uint32_t pvr_frag_km_stream_pbe_reg_words_offset(
 
 #define DWORDS_PER_U64 2
 
+static inline uint32_t pvr_frag_km_stream_isp_bgobjvals_offset(
+   const struct pvr_device_info *const dev_info)
+{
+   uint32_t offset = 0;
+
+   offset += pvr_frag_km_stream_pbe_reg_words_offset(dev_info) / 4U;
+   offset +=
+      PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_REG_WORDS * DWORDS_PER_U64;
+   offset += pvr_cmd_length(CR_TPU_BORDER_COLOUR_TABLE_PDM);
+   offset += ROGUE_NUM_CR_PDS_BGRND_WORDS * DWORDS_PER_U64;
+   offset += ROGUE_NUM_CR_PDS_BGRND_WORDS * DWORDS_PER_U64;
+   offset += ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT *
+             pvr_cmd_length(CR_USC_CLEAR_REGISTER);
+   offset += pvr_cmd_length(CR_USC_PIXEL_OUTPUT_CTRL);
+   offset += pvr_cmd_length(CR_ISP_BGOBJDEPTH);
+
+   return PVR_DW_TO_BYTES(offset);
+}
+
 static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
    const struct pvr_device_info *const dev_info)
 {
@@ -989,6 +1008,11 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
              !job->ds.has_alignment_transfers) {
             value.loadtwiddled = true;
             value.storetwiddled = true;
+            if (job->ds.fbc == PVR_FBC_8X8) {
+               assert(!(job->ds.addr.addr & 255));
+               value.fb_storeen = true;
+               value.fb_loaden = true;
+            }
          }
 
          value.zloadformat = job->ds.zls_format;
@@ -1092,10 +1116,13 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
 
 #undef DWORDS_PER_U64
 
-   memset(stream_ptr,
-          0,
-          ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT *
-             PVR_DW_TO_BYTES(pvr_cmd_length(CR_USC_CLEAR_REGISTER)));
+   STATIC_ASSERT(ARRAY_SIZE(job->usc_clear_register) ==
+                 ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT);
+   STATIC_ASSERT(sizeof(job->usc_clear_register[0]) ==
+                 PVR_DW_TO_BYTES(pvr_cmd_length(CR_USC_CLEAR_REGISTER)));
+   memcpy(stream_ptr,
+          job->usc_clear_register,
+          sizeof(job->usc_clear_register));
    stream_ptr += ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT *
                  pvr_cmd_length(CR_USC_CLEAR_REGISTER);
 
@@ -1129,6 +1156,8 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    }
    stream_ptr += pvr_cmd_length(CR_ISP_BGOBJDEPTH);
 
+   assert((uint8_t *)stream_ptr - (uint8_t *)state->fw_stream ==
+          pvr_frag_km_stream_isp_bgobjvals_offset(dev_info));
    pvr_csb_pack (stream_ptr, CR_ISP_BGOBJVALS, value) {
       value.enablebgtag = job->enable_bg_tag;
 
@@ -1411,6 +1440,22 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
                  CR_EVENT_PIXEL_PDS_DATA,
                  eot_pds_data) {
       eot_pds_data.addr = PVR_DEV_ADDR(pr_pds_pixel_event_data_offset);
+   }
+
+   if (job->pr_enable_bg_tag != job->enable_bg_tag) {
+      const uint32_t bgobjvals_byte_offset =
+         pvr_frag_km_stream_isp_bgobjvals_offset(dev_info);
+
+      assert(state->fw_stream_len >=
+             bgobjvals_byte_offset +
+                PVR_DW_TO_BYTES(pvr_cmd_length(CR_ISP_BGOBJVALS)));
+      pvr_csb_pack ((uint32_t *)&state->fw_stream[bgobjvals_byte_offset],
+                    CR_ISP_BGOBJVALS,
+                    value) {
+         value.enablebgtag = job->pr_enable_bg_tag;
+         value.mask = true;
+         value.stencil = job->ds_clear_value.stencil & 0xFF;
+      }
    }
 }
 

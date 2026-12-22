@@ -206,6 +206,7 @@ VkResult pvr_CreateDescriptorSetLayout(
    layout->immutable_samplers = immutable_samplers;
 
    unsigned dynamic_buffer_idx = 0;
+   uint32_t flat_desc_idx = 0;
    for (unsigned b = 0; b < pCreateInfo->bindingCount; ++b) {
       const VkDescriptorSetLayoutBinding *binding = &bindings[b];
 
@@ -242,6 +243,8 @@ VkResult pvr_CreateDescriptorSetLayout(
       layout_binding->flags = binding_flags ? binding_flags[b] : 0;
 
       layout_binding->descriptor_count = binding->descriptorCount;
+      layout_binding->first_desc_idx = flat_desc_idx;
+      flat_desc_idx += binding_descriptor_count(binding);
       layout_binding->stage_flags = binding->stageFlags;
       layout->stage_flags |= binding->stageFlags;
 

@@ -259,12 +259,6 @@ dri2_allocate_textures(struct dri_context *ctx,
 
    /* Third use the buffers retrieved to fill the drawable info */
 
-   memset(&templ, 0, sizeof(templ));
-   templ.target = screen->target;
-   templ.last_level = 0;
-   templ.depth0 = 1;
-   templ.array_size = 1;
-
    if (images.image_mask & __DRI_IMAGE_BUFFER_FRONT) {
       struct pipe_resource **buf =
          &drawable->textures[ST_ATTACHMENT_FRONT_LEFT];
@@ -308,8 +302,19 @@ dri2_allocate_textures(struct dri_context *ctx,
    /* Note: if there is both a back and a front buffer,
     * then they have the same size.
     */
-   templ.width0 = drawable->w;
-   templ.height0 = drawable->h;
+   if (drawable->stvis.samples > 1 ||
+       (alloc_depthstencil &&
+        (!drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL] ||
+         drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]->width0 != drawable->w ||
+         drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]->height0 != drawable->h))) {
+      memset(&templ, 0, sizeof(templ));
+      templ.target = screen->target;
+      templ.last_level = 0;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.width0 = drawable->w;
+      templ.height0 = drawable->h;
+   }
 
    /* Allocate private MSAA colorbuffers. */
    if (drawable->stvis.samples > 1) {
@@ -365,43 +370,37 @@ dri2_allocate_textures(struct dri_context *ctx,
    /* Allocate a private depth-stencil buffer. */
    if (alloc_depthstencil) {
       enum st_attachment_type statt = ST_ATTACHMENT_DEPTH_STENCIL;
-      struct pipe_resource **zsbuf;
-      enum pipe_format format;
-      unsigned bind;
+      struct pipe_resource **zsbuf = drawable->stvis.samples > 1 ?
+         &drawable->msaa_textures[statt] : &drawable->textures[statt];
+      if (!*zsbuf || (*zsbuf)->width0 != drawable->w || (*zsbuf)->height0 != drawable->h) {
+         enum pipe_format format;
+         unsigned bind;
 
-      dri_drawable_get_format(drawable, statt, &format, &bind);
+         dri_drawable_get_format(drawable, statt, &format, &bind);
 
-      if (format) {
-         templ.format = format;
-         templ.bind = bind & ~PIPE_BIND_SHARED;
+         if (format) {
+            templ.format = format;
+            templ.bind = bind & ~PIPE_BIND_SHARED;
 
-         if (drawable->stvis.samples > 1) {
-            templ.nr_samples = drawable->stvis.samples;
-            templ.nr_storage_samples = drawable->stvis.samples;
-            zsbuf = &drawable->msaa_textures[statt];
-         }
-         else {
-            templ.nr_samples = 0;
-            templ.nr_storage_samples = 0;
-            zsbuf = &drawable->textures[statt];
-         }
+            if (drawable->stvis.samples > 1) {
+               templ.nr_samples = drawable->stvis.samples;
+               templ.nr_storage_samples = drawable->stvis.samples;
+            }
+            else {
+               templ.nr_samples = 0;
+               templ.nr_storage_samples = 0;
+            }
 
-         /* Try to reuse the resource.
-          * (the other resource parameters should be constant)
-          */
-         if (!*zsbuf ||
-             (*zsbuf)->width0 != templ.width0 ||
-             (*zsbuf)->height0 != templ.height0) {
             /* Allocate a new one. */
             pipe_resource_reference(zsbuf, NULL);
             *zsbuf = screen->base.screen->resource_create(screen->base.screen,
                                                           &templ);
             assert(*zsbuf);
          }
-      }
-      else {
-         pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
-         pipe_resource_reference(&drawable->textures[statt], NULL);
+         else {
+            pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
+            pipe_resource_reference(&drawable->textures[statt], NULL);
+         }
       }
    }
 }

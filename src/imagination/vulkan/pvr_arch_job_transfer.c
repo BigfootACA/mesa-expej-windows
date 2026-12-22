@@ -5643,6 +5643,7 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
        * scaling doesn't matter as long as point sampled.
        */
       if (src->surface.vk_format == transfer_cmd->dst.vk_format &&
+          !src->surface.fbc && !transfer_cmd->dst.fbc &&
           state->filter[0] == PVR_FILTER_POINT &&
           src->surface.sample_count <= transfer_cmd->dst.sample_count &&
           (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) == 0U) {

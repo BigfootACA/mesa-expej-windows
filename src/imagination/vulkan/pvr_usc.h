@@ -206,6 +206,22 @@ pvr_uscgen_clear_attach_index(struct pvr_clear_attach_props *props)
 pco_shader *
 pvr_usc_zero_init_wg_mem(pco_ctx *ctx, unsigned start, unsigned count);
 
+pco_shader *
+pvr_usc_zero_init_cs_shmem(pco_ctx *ctx,
+                           const pco_cs_data *cs,
+                           unsigned usc_slots);
+
+pco_shader *pvr_uscgen_buffer_copy(pco_ctx *ctx,
+                                   unsigned burst_dwords,
+                                   unsigned unroll,
+                                   unsigned local_size,
+                                   bool non_temporal);
+
+pco_shader *pvr_uscgen_buffer_fill(pco_ctx *ctx,
+                                   unsigned burst_dwords,
+                                   unsigned unroll,
+                                   unsigned local_size);
+
 /* SPM load shader generation. */
 struct pvr_spm_load_props {
    unsigned output_reg_count;

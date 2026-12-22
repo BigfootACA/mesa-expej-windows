@@ -61,6 +61,17 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+struct pvr_compute_transfer_shader {
+   struct pvr_compute_query_shader prog;
+   uint32_t local_size;
+   uint32_t burst_dwords;
+   uint32_t unroll;
+   uint32_t bytes_per_wg;
+   uint32_t const_shared_regs;
+   uint32_t coeff_regs;
+   uint32_t vtxin_regs;
+};
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -91,6 +102,20 @@ struct pvr_device {
    struct pvr_compute_query_shader availability_shader;
    struct pvr_compute_query_shader reset_queries_shader;
    struct pvr_compute_query_shader copy_results_shader;
+
+   /* Compute shaders for bulk buffer transfers. */
+   struct pvr_compute_transfer_shader buffer_copy_cached_shader;
+   struct pvr_compute_transfer_shader buffer_copy_stream_shader;
+   struct pvr_compute_transfer_shader buffer_fill_shader;
+
+   /* Compute shaders and LUT for emulated BC1-BC7 decompression. */
+   simple_mtx_t bc_decode_mtx;
+   bool bc_decode_inited;
+   struct pvr_compute_query_shader bc123_decode_shader;
+   struct pvr_compute_query_shader bc45_decode_shader;
+   struct pvr_compute_query_shader bc6h_decode_shader;
+   struct pvr_compute_query_shader bc7_decode_shader;
+   struct pvr_bo *bc_lut_bo;
 
    struct pvr_suballocator suballoc_general;
    struct pvr_suballocator suballoc_pds;
@@ -156,6 +181,7 @@ struct pvr_device {
    } csb_bo_cache;
 
    struct pvr_bo *robustness_buffer;
+   struct pvr_image_descriptor null_image_desc;
 
    struct vk_sync *presignaled_sync;
 
@@ -178,6 +204,7 @@ struct pvr_device {
 struct pvr_device_memory {
    struct vk_device_memory vk;
    struct pvr_winsys_bo *bo;
+   bool is_cpu_cached;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,

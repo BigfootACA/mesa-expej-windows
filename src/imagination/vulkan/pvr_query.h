@@ -24,6 +24,7 @@
 #include "pvr_common.h"
 
 struct pvr_device;
+struct pvr_image;
 
 struct pvr_query_pool {
    struct vk_object_base base;
@@ -97,6 +98,38 @@ void PVR_PER_ARCH(device_destroy_compute_query_programs)(
 
 #   define pvr_arch_device_destroy_compute_query_programs \
       PVR_PER_ARCH(device_destroy_compute_query_programs)
+
+#define PVR_BUFFER_COMPUTE_COPY_MIN_BYTES 4096U
+#define PVR_BUFFER_COMPUTE_COPY_STREAM_MIN_BYTES (128U << 10)
+
+VkResult PVR_PER_ARCH(add_buffer_copy_cmd)(struct pvr_cmd_buffer *cmd_buffer,
+                                           pvr_dev_addr_t src_addr,
+                                           pvr_dev_addr_t dst_addr,
+                                           VkDeviceSize size,
+                                           bool streaming);
+
+#   define pvr_arch_add_buffer_copy_cmd PVR_PER_ARCH(add_buffer_copy_cmd)
+
+VkResult PVR_PER_ARCH(add_buffer_fill_cmd)(struct pvr_cmd_buffer *cmd_buffer,
+                                           pvr_dev_addr_t dst_addr,
+                                           VkDeviceSize size,
+                                           uint32_t fill_data);
+
+#   define pvr_arch_add_buffer_fill_cmd PVR_PER_ARCH(add_buffer_fill_cmd)
+
+VkResult PVR_PER_ARCH(add_bc_decode_cmd)(struct pvr_cmd_buffer *cmd_buffer,
+                                         pvr_dev_addr_t src_addr,
+                                         const struct pvr_image *dst,
+                                         const VkBufferImageCopy2 *region);
+
+#   define pvr_arch_add_bc_decode_cmd PVR_PER_ARCH(add_bc_decode_cmd)
+
+VkResult PVR_PER_ARCH(add_bc_decode_image_cmd)(struct pvr_cmd_buffer *cmd_buffer,
+                                               const struct pvr_image *src,
+                                               const struct pvr_image *dst,
+                                               const VkImageCopy2 *region);
+
+#   define pvr_arch_add_bc_decode_image_cmd PVR_PER_ARCH(add_bc_decode_image_cmd)
 
 #endif
 

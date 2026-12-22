@@ -58,25 +58,54 @@ usclib_emu_global_atomic_comp_swap(uint2 addr, uint compare, uint data)
 void
 usclib_barrier(uint num_slots, uint counter_offset)
 {
-   #define load_barrier_counter() nir_load_shared(counter_offset, 0, 0, 4, 0)
-   #define store_barrier_counter(value) nir_store_shared(value, counter_offset, 0, 0, 0x1, 4, 0)
+   /* Pack epoch + arrivals in a single zero-initialized shared dword so a fast
+    * slot re-entering a barrier in a loop cannot advance arrivals and trap
+    * waking slots from the previous iteration. For power-of-two slot counts
+    * (2..32), a simple monotonic counter (epoch = state >> shift) avoids
+    * masking and branching around the store inside the mutex critical section.
+    */
+   #define load_barrier_state() nir_load_shared(counter_offset, 0, 0, 4, 0)
+   #define store_barrier_state(value) nir_store_shared(value, counter_offset, 0, 0, 0x1, 4, 0)
 
    bool is_inst_zero = !nir_load_instance_num_pco();
+   uint shift = (num_slots == 2U) ? 1U :
+                (num_slots == 4U) ? 2U :
+                (num_slots == 8U) ? 3U :
+                (num_slots == 16U) ? 4U :
+                (num_slots == 32U) ? 5U : 8U;
+   bool is_pow2 = shift != 8U;
 
    nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_LOCK);
 
-   if (is_inst_zero)
-      store_barrier_counter(load_barrier_counter() + 1);
+   uint state = load_barrier_state();
+   uint epoch = state >> shift;
+   uint next;
+   bool all_slots_done;
 
-   bool all_slots_done = load_barrier_counter() == num_slots;
-   if (all_slots_done) {
-      if (is_inst_zero)
-         store_barrier_counter(0);
+   if (is_pow2) {
+      next = state + 1U;
+      all_slots_done = (next & (num_slots - 1U)) == 0U;
    } else {
+      uint count = (state & 0xffU) + 1U;
+      all_slots_done = count == num_slots;
+      next = all_slots_done ? ((epoch + 1U) << 8) : ((epoch << 8) | count);
+   }
+
+   if (is_inst_zero)
+      store_barrier_state(next);
+
+   /* Keep the final release at the same control-flow nesting as mutex.lock:
+    * Rogue mutex instructions ignore PE, so splitting the release across both
+    * arms of an if/else leaks the barrier mutex whenever a slot reaches the
+    * barrier with all lanes masked off (e.g. after a divergent loop break) and
+    * br.allinst skips both arms. Every slot emits RELEASE_WAKEUP so waking
+    * slots chain-wake the remaining sleepers.
+    */
+   if (!all_slots_done) {
       do {
          nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_RELEASE_SLEEP);
          nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_LOCK);
-      } while (load_barrier_counter() != 0);
+      } while ((load_barrier_state() >> shift) == epoch);
    }
 
    nir_mutex_pco(PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_RELEASE_WAKEUP);

@@ -552,10 +552,11 @@ struct drm_pvr_ioctl_dev_query_args {
 #define DRM_PVR_BO_BYPASS_DEVICE_CACHE _BITULL(0)
 #define DRM_PVR_BO_PM_FW_PROTECT _BITULL(1)
 #define DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS _BITULL(2)
-/* Bits 3..63 are reserved. */
+#define DRM_PVR_BO_CPU_CACHED _BITULL(8)
+/* Bits 3..7 and 9..63 are reserved. */
 
 #define DRM_PVR_BO_FLAGS_MASK (DRM_PVR_BO_BYPASS_DEVICE_CACHE | DRM_PVR_BO_PM_FW_PROTECT | \
-			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS)
+			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED)
 
 /**
  * struct drm_pvr_ioctl_create_bo_args - Arguments for %DRM_IOCTL_PVR_CREATE_BO

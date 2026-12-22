@@ -87,7 +87,7 @@ native_classify_snapshot_locked(struct native_screen *screen, struct native_colo
    if ((owner->base.format != PIPE_FORMAT_R8G8B8A8_UNORM &&
         owner->base.format != PIPE_FORMAT_B8G8R8A8_UNORM) ||
        width < native_constant_source_block || height < native_constant_source_block ||
-       width > 2048 || height > 2048)
+       width > 4096 || height > 4096)
       return;
 
    if (!classifier->shader || classifier->width != width || classifier->height != height) {
@@ -100,7 +100,8 @@ native_classify_snapshot_locked(struct native_screen *screen, struct native_colo
        classifier->resources.ssbo[0] == UINT32_MAX)
       return;
    const pco_data *data = pco_shader_data(classifier->shader);
-   if (data->cs.zero_shmem || data->cs.zero_global_shmem || data->cs.global_shmem_bytes)
+   if (data->cs.zero_shmem || data->cs.has_barrier_counter ||
+       data->cs.zero_global_shmem || data->cs.global_shmem_bytes)
       return;
    unsigned count = DIV_ROUND_UP(width, native_constant_source_block) * DIV_ROUND_UP(height, native_constant_source_block);
    unsigned bytes = count * sizeof(struct native_constant_tile);
@@ -120,10 +121,8 @@ native_classify_snapshot_locked(struct native_screen *screen, struct native_colo
    memset(commands->descriptors, 0, sizeof(commands->descriptors));
    struct pvr_native_color_surface surface = native_color_surface(owner, (struct native_color_slice){0});
    surface.address = snapshot->bo.address + snapshot->compression_header;
-   if (snapshot->compression_header) {
-      surface.pitch = 0;
-      surface.fbc = PVR_NATIVE_FBC_8X8;
-   }
+   surface.pitch = snapshot->pitch;
+   surface.fbc = snapshot->fbc;
    if (!native_compute_prepare_private(screen, &data->common, commands->descriptors) ||
        !native_color_load_state(&surface, commands->descriptors + classifier->resources.texture_base))
       return;
@@ -153,13 +152,6 @@ native_classify_snapshot_locked(struct native_screen *screen, struct native_colo
    classifier->valid = true;
 }
 
-enum { native_constant_draw_block = 8, native_constant_max_rects = 32 };
-
-struct native_constant_filter_rect {
-   struct pipe_scissor_state box;
-   uint32_t rgba;
-};
-
 struct native_constant_filter_vertex {
    float xy[2];
    uint32_t rgba;
@@ -176,23 +168,18 @@ enum {
 };
 
 static bool
-native_constant_filter_geometry(const struct native_context *ctx,
+native_constant_filter_geometry(struct native_context *ctx,
                                 const struct pipe_draw_start_count_bias *draw,
                                 struct pvr_native_filter_draw_key filter,
                                 const unsigned min[2], const unsigned max[2],
                                 double origin[2], int direction[2],
                                 struct pipe_scissor_state *box)
 {
-   const nir_intrinsic_instr *position = pvr_native_filter_output(ctx->vs, VARYING_SLOT_POS);
-   if (!position)
-      return false;
-   nir_scalar z = nir_scalar_resolved(position->src[1].ssa, 2);
-   if (!nir_scalar_is_const(z) || nir_scalar_as_float(z) != 0.0f)
-      return false;
-
    unsigned position_attr, uv_attr;
+   bool z_zero = false;
    float clip[2][4], uv[2][4];
-   if (!pvr_native_filter_vertex_attributes(ctx->vs, filter.varying, &position_attr, &uv_attr) ||
+   if (!native_get_vs_filter_attrs(ctx, filter.varying, &position_attr, &uv_attr, &z_zero) ||
+       !z_zero ||
        !native_filter_read_vec2(ctx, draw, position_attr, clip) ||
        !native_filter_read_vec2(ctx, draw, uv_attr, uv))
       return false;
@@ -242,61 +229,117 @@ native_constant_filter_geometry(const struct native_context *ctx,
    return true;
 }
 
-static uint32_t
-native_constant_filter_color(const struct native_color_snapshot *snapshot,
-                             unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+static ATTRIBUTE_NOINLINE uint32_t
+native_constant_filter_color_blk(const struct native_constant_run *runs,
+                                 unsigned columns,
+                                 unsigned left, unsigned right,
+                                 unsigned top, unsigned bottom,
+                                 unsigned *out_min_right_blk)
 {
-   if (x0 >= x1 || y0 >= y1)
-      return 0;
-   if (!snapshot->active) {
-      for (unsigned i = 0; i < snapshot->regions.count; i++) {
-         const struct pipe_scissor_state *dirty = &snapshot->regions.boxes[i];
-         if (dirty->minx < x1 && dirty->maxx > x0 && dirty->miny < y1 && dirty->maxy > y0)
-            return 0;
-      }
-   }
-   const struct native_snapshot_classifier *classifier = &snapshot->classifier;
-   const unsigned columns = DIV_ROUND_UP(classifier->width, native_constant_source_block);
-   const unsigned left = x0 / native_constant_source_block, top = y0 / native_constant_source_block;
-   const unsigned right = DIV_ROUND_UP(x1, native_constant_source_block);
-   const unsigned bottom = DIV_ROUND_UP(y1, native_constant_source_block);
-   const struct native_constant_run *row = classifier->runs + top * columns + left;
+   const struct native_constant_run *row = runs + (size_t)top * columns + left;
    const uint32_t rgba = row->rgba;
+   unsigned min_right = UINT_MAX;
    for (unsigned y = top; y < bottom; y++, row += columns) {
-      if (row->right < right || row->rgba != rgba)
+      const unsigned r = row->right;
+      if (r < right || row->rgba != rgba)
          return 0;
+      if (r < min_right)
+         min_right = r;
    }
+   *out_min_right_blk = min_right;
    return rgba | 0xff000000;
 }
 
 static unsigned
 native_constant_filter_rects(const struct native_color_snapshot *snapshot,
                              const struct pipe_scissor_state *box,
-                             const double origin[2], const int direction[2], unsigned halo,
+                             const double origin[2], const int direction[2],
+                             unsigned axis, unsigned halo,
                              struct native_constant_filter_rect rects[native_constant_max_rects])
 {
-   unsigned count = 0, filled = 0;
-   unsigned left[64], right[64];
+   unsigned count = 0;
+   uint64_t filled = 0;
+   unsigned left[128], right[128];
+   unsigned left_blk[128], right_blk[128];
    unsigned step = native_constant_draw_block;
    while (DIV_ROUND_UP(box->maxx - box->minx, step) > ARRAY_SIZE(left))
       step *= 2;
+   const unsigned halo_x = axis == 0 ? halo : 2;
+   const unsigned halo_y = axis == 1 ? halo : 2;
    const unsigned ncols = DIV_ROUND_UP(box->maxx - box->minx, step);
+   const struct native_snapshot_classifier *classifier = &snapshot->classifier;
+   const struct native_constant_run *runs = classifier->runs;
+   const unsigned columns = DIV_ROUND_UP(classifier->width, native_constant_source_block);
    for (unsigned col = 0; col < ncols; col++) {
       const unsigned x0 = box->minx + col * step, x1 = MIN2(box->maxx, x0 + step);
       const double a = origin[0] + direction[0] * (double)x0;
       const double b = origin[0] + direction[0] * (double)x1;
-      left[col] = CLAMP(floor(MIN2(a, b)) - halo, 0.0, snapshot->classifier.width);
-      right[col] = CLAMP(ceil(MAX2(a, b)) + halo, 0.0, snapshot->classifier.width);
+      left[col] = CLAMP(floor(MIN2(a, b)) - (double)halo_x, 0.0, classifier->width);
+      right[col] = CLAMP(ceil(MAX2(a, b)) + (double)halo_x, 0.0, classifier->width);
+      left_blk[col] = left[col] / native_constant_source_block;
+      right_blk[col] = DIV_ROUND_UP(right[col], native_constant_source_block);
    }
    for (unsigned y0 = box->miny; y0 < box->maxy; y0 += step) {
       const unsigned y1 = MIN2(box->maxy, y0 + step);
       const double a = origin[1] + direction[1] * (double)y0;
       const double b = origin[1] + direction[1] * (double)y1;
-      const unsigned top = CLAMP(floor(MIN2(a, b)) - 2.0, 0.0, snapshot->classifier.height);
-      const unsigned bottom = CLAMP(ceil(MAX2(a, b)) + 2.0, 0.0, snapshot->classifier.height);
+      const unsigned top = CLAMP(floor(MIN2(a, b)) - (double)halo_y, 0.0, classifier->height);
+      const unsigned bottom = CLAMP(ceil(MAX2(a, b)) + (double)halo_y, 0.0, classifier->height);
+      if (top >= bottom)
+         continue;
+      const unsigned top_blk = top / native_constant_source_block;
+      const unsigned bottom_blk = DIV_ROUND_UP(bottom, native_constant_source_block);
+      unsigned dirty_x0[ARRAY_SIZE(snapshot->regions.boxes)];
+      unsigned dirty_x1[ARRAY_SIZE(snapshot->regions.boxes)];
+      unsigned dirty_n = 0;
+      if (!snapshot->active) {
+         for (unsigned i = 0; i < snapshot->regions.count; i++) {
+            const struct pipe_scissor_state *dirty = &snapshot->regions.boxes[i];
+            if (dirty->miny < bottom && dirty->maxy > top) {
+               dirty_x0[dirty_n] = dirty->minx;
+               dirty_x1[dirty_n] = dirty->maxx;
+               dirty_n++;
+            }
+         }
+      }
       uint32_t colors[ARRAY_SIZE(left)];
-      for (unsigned col = 0; col < ncols; col++)
-         colors[col] = native_constant_filter_color(snapshot, left[col], top, right[col], bottom);
+      for (unsigned col = 0; col < ncols;) {
+         const unsigned lx = left[col], rx = right[col];
+         if (lx >= rx) {
+            colors[col++] = 0;
+            continue;
+         }
+         unsigned safe_lo = 0, safe_hi = UINT_MAX;
+         bool hit_dirty = false;
+         for (unsigned i = 0; i < dirty_n; i++) {
+            if (dirty_x0[i] < rx && dirty_x1[i] > lx) {
+               hit_dirty = true;
+               break;
+            }
+            if (dirty_x1[i] <= lx && dirty_x1[i] > safe_lo)
+               safe_lo = dirty_x1[i];
+            if (dirty_x0[i] >= rx && dirty_x0[i] < safe_hi)
+               safe_hi = dirty_x0[i];
+         }
+         if (hit_dirty) {
+            colors[col++] = 0;
+            continue;
+         }
+         unsigned min_right_blk = 0;
+         const unsigned start_lb = left_blk[col];
+         uint32_t c = native_constant_filter_color_blk(runs, columns,
+                                                       start_lb, right_blk[col],
+                                                       top_blk, bottom_blk,
+                                                       &min_right_blk);
+         colors[col++] = c;
+         if (c && min_right_blk) {
+            while (col < ncols && left[col] < right[col] &&
+                   left[col] >= safe_lo && right[col] <= safe_hi &&
+                   left_blk[col] >= start_lb && right_blk[col] <= min_right_blk) {
+               colors[col++] = c;
+            }
+         }
+      }
 
       for (unsigned col = 0; col < ncols;) {
          unsigned start = col++;
@@ -320,10 +363,63 @@ native_constant_filter_rects(const struct native_color_snapshot *snapshot,
                continue;
             rects[count++] = (struct native_constant_filter_rect){{x0, y0, x1, y1}, color};
          }
-         filled += (x1 - x0) * (y1 - y0);
+         filled += (uint64_t)(x1 - x0) * (y1 - y0);
       }
    }
-   const unsigned area = (box->maxx - box->minx) * (box->maxy - box->miny);
+   const uint64_t area = (uint64_t)(box->maxx - box->minx) * (box->maxy - box->miny);
+   return filled * 4 >= area ? count : 0;
+}
+
+static unsigned
+native_constant_filter_rects_from_regions(const struct native_constant_regions *src,
+                                          unsigned src_w, unsigned src_h,
+                                          const struct pipe_scissor_state *box,
+                                          const double origin[2], const int direction[2],
+                                          unsigned axis, unsigned halo,
+                                          struct native_constant_filter_rect rects[native_constant_max_rects])
+{
+   unsigned count = 0;
+   uint64_t filled = 0;
+   const unsigned halo_x = axis == 0 ? halo : 2;
+   const unsigned halo_y = axis == 1 ? halo : 2;
+   for (unsigned i = 0; i < src->count && count < native_constant_max_rects; i++) {
+      const struct native_constant_filter_rect *r = &src->rects[i];
+      if (!r->rgba)
+         continue;
+      const unsigned rx0 = r->box.minx, rx1 = r->box.maxx;
+      const unsigned ry0 = r->box.miny, ry1 = r->box.maxy;
+      const double sx0 = rx0 == 0 ? 0.0 : (double)rx0 + halo_x + 1.0;
+      const double sx1 = rx1 == src_w ? (double)src_w : (double)rx1 - halo_x - 1.0;
+      const double sy0 = ry0 == 0 ? 0.0 : (double)ry0 + halo_y + 1.0;
+      const double sy1 = ry1 == src_h ? (double)src_h : (double)ry1 - halo_y - 1.0;
+      if (!(sx0 < sx1 && sy0 < sy1))
+         continue;
+      const double dax0 = direction[0] * (sx0 - origin[0]);
+      const double dax1 = direction[0] * (sx1 - origin[0]);
+      const double day0 = direction[1] * (sy0 - origin[1]);
+      const double day1 = direction[1] * (sy1 - origin[1]);
+      const unsigned dx0 = CLAMP(ceil(MIN2(dax0, dax1)), (double)box->minx, (double)box->maxx);
+      const unsigned dx1 = CLAMP(floor(MAX2(dax0, dax1)), (double)box->minx, (double)box->maxx);
+      const unsigned dy0 = CLAMP(ceil(MIN2(day0, day1)), (double)box->miny, (double)box->maxy);
+      const unsigned dy1 = CLAMP(floor(MAX2(day0, day1)), (double)box->miny, (double)box->maxy);
+      if (dx0 >= dx1 || dy0 >= dy1)
+         continue;
+      /* Forward-verify that every tap of every covered pixel stays inside r->box
+       * under CLAMP_TO_EDGE addressing. */
+      const double fx0 = origin[0] + direction[0] * (double)dx0;
+      const double fx1 = origin[0] + direction[0] * (double)dx1;
+      const unsigned cx0 = CLAMP(floor(MIN2(fx0, fx1)) - (double)halo_x, 0.0, (double)src_w);
+      const unsigned cx1 = CLAMP(ceil(MAX2(fx0, fx1)) + (double)halo_x, 0.0, (double)src_w);
+      const double fy0 = origin[1] + direction[1] * (double)dy0;
+      const double fy1 = origin[1] + direction[1] * (double)dy1;
+      const unsigned cy0 = CLAMP(floor(MIN2(fy0, fy1)) - (double)halo_y, 0.0, (double)src_h);
+      const unsigned cy1 = CLAMP(ceil(MAX2(fy0, fy1)) + (double)halo_y, 0.0, (double)src_h);
+      if (cx0 < rx0 || cx1 > rx1 || cy0 < ry0 || cy1 > ry1)
+         continue;
+      rects[count++] = (struct native_constant_filter_rect){{dx0, dy0, dx1, dy1}, r->rgba};
+      filled += (uint64_t)(dx1 - dx0) * (dy1 - dy0);
+   }
+   const uint64_t area = (uint64_t)(box->maxx - box->minx) * (box->maxy - box->miny);
    return filled * 4 >= area ? count : 0;
 }
 

@@ -44,6 +44,7 @@
 #include "pvr_job_transfer.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
+#include "pvr_query.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "util/bitscan.h"
@@ -159,6 +160,44 @@ VkFormat pvr_get_raw_copy_format(VkFormat format)
    }
 }
 
+static inline VkFormat pvr_get_fbc_raw_copy_format(VkFormat format,
+                                                   enum pvr_fbc_layout fbc)
+{
+   /* Match TFBC channel packmode while preserving exact raw bits without
+    * float or sRGB conversion.
+    */
+   if (fbc) {
+      switch (format) {
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB:
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB:
+      case VK_FORMAT_D24_UNORM_S8_UINT:
+      case VK_FORMAT_X8_D24_UNORM_PACK32:
+         return VK_FORMAT_R8G8B8A8_UINT;
+      case VK_FORMAT_R16G16_SFLOAT:
+      case VK_FORMAT_R16G16_UNORM:
+         return VK_FORMAT_R16G16_UINT;
+      case VK_FORMAT_R32_SFLOAT:
+      case VK_FORMAT_D32_SFLOAT:
+         /* TFBC v50 rotates the F32 sign bit during compression/decompression,
+          * so F32/D32F TFBC transfers must stay in F32 packmode.
+          */
+         return VK_FORMAT_R32_SFLOAT;
+      case VK_FORMAT_D16_UNORM:
+         return VK_FORMAT_R16_UINT;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+         return format;
+      default:
+         break;
+      }
+   }
+
+   return pvr_get_raw_copy_format(format);
+}
+
 static void pvr_setup_transfer_surface(struct pvr_device *device,
                                        struct pvr_transfer_cmd_surface *surface,
                                        VkRect2D *rect,
@@ -197,9 +236,8 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
               mip_level,
            1U);
    enum pipe_format image_pformat = vk_format_to_pipe_format(
-      image->is_bc_emul
-         ? image->bc_backing_format
-         : vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
+      pvr_bc_backing_format(
+         vk_format_get_plane_aspect_format(image->vk.format, aspect_mask)));
    enum pipe_format pformat = vk_format_to_pipe_format(format);
    const VkImageSubresource sub_resource = {
       .aspectMask = aspect_mask,
@@ -227,7 +265,9 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->vk_format = format;
    surface->mem_layout = image->memlayout;
    surface->sample_count = image->vk.samples;
-   surface->fbc = image->fbc;
+   surface->fbc = (image->vk.mip_levels > 1 && MIN2(width, height) < 8U)
+                     ? PVR_FBC_NONE
+                     : image->fbc;
 
    if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
       surface->z_position = fdepth;
@@ -246,7 +286,6 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
 
       surface->width = MAX2(1U, DIV_ROUND_UP(surface->width, block_width));
       surface->height = MAX2(1U, DIV_ROUND_UP(surface->height, block_height));
-      surface->stride = MAX2(1U, DIV_ROUND_UP(surface->stride, block_width));
 
       rect->offset.x /= block_width;
       rect->offset.y /= block_height;
@@ -410,9 +449,10 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                     &region->srcOffsets[0],
                                     &src_extent,
                                     initial_depth_offset,
-                                    vk_format_get_plane_aspect_format(
-                                       src->vk.format,
-                                       region->srcSubresource.aspectMask),
+                                    pvr_bc_backing_format(
+                                       vk_format_get_plane_aspect_format(
+                                          src->vk.format,
+                                          region->srcSubresource.aspectMask)),
                                     region->srcSubresource.aspectMask);
 
          pvr_setup_transfer_surface(device,
@@ -424,9 +464,10 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                     &dst_offset,
                                     &dst_extent,
                                     min_dst_z,
-                                    vk_format_get_plane_aspect_format(
-                                       dst->vk.format,
-                                       region->dstSubresource.aspectMask),
+                                    pvr_bc_backing_format(
+                                       vk_format_get_plane_aspect_format(
+                                          dst->vk.format,
+                                          region->dstSubresource.aspectMask)),
                                     region->dstSubresource.aspectMask);
 
          for (uint32_t dst_z = min_dst_z; dst_z < max_dst_z; dst_z++) {
@@ -556,11 +597,13 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
                                  const VkImageCopy2 *region,
                                  struct pvr_transfer_cmd *ds_transfer_cmd)
 {
+   const VkFormat src_vk_fmt = pvr_bc_backing_format(src->vk.format);
+   const VkFormat dst_vk_fmt = pvr_bc_backing_format(dst->vk.format);
    enum pipe_format src_pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(src->vk.format,
+      vk_format_get_plane_aspect_format(src_vk_fmt,
                                         region->srcSubresource.aspectMask));
    enum pipe_format dst_pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(dst->vk.format,
+      vk_format_get_plane_aspect_format(dst_vk_fmt,
                                         region->dstSubresource.aspectMask));
    const bool do_resolve = src->vk.samples > 1U && dst->vk.samples < 2U;
    bool src_block_compressed = util_format_is_compressed(src_pformat);
@@ -592,27 +635,33 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
       dst_extent.height = MAX2(1U, src_extent.height * block_height);
    }
 
-   src_format = pvr_get_copy_or_resolve_format(src->vk.format,
+   src_format = pvr_get_copy_or_resolve_format(src_vk_fmt,
                                                region->srcSubresource.aspectMask,
                                                do_resolve);
-   if (pvr_vk_format_is_combined_ds(src->vk.format)) {
-      dst_format = dst->vk.format;
+   if (pvr_vk_format_is_combined_ds(src_vk_fmt)) {
+      dst_format = dst_vk_fmt;
    } else if (src_block_compressed && !dst_block_compressed) {
       src_format = dst_format =
-         pvr_get_copy_or_resolve_format(dst->vk.format,
+         pvr_get_copy_or_resolve_format(dst_vk_fmt,
                                         region->srcSubresource.aspectMask,
                                         do_resolve);
    } else if (dst->vk.image_type == VK_IMAGE_TYPE_3D &&
               dst_block_compressed) {
       src_format = dst_format =
-         pvr_get_copy_or_resolve_format(dst->vk.format,
+         pvr_get_copy_or_resolve_format(dst_vk_fmt,
                                         region->dstSubresource.aspectMask,
                                         do_resolve);
    } else if (src_block_compressed && dst_block_compressed) {
       /* For compressed copies, only retain the size from the original
        * source image format.
        */
-      src_format = dst_format = pvr_get_raw_copy_format(src->vk.format);
+      src_format = dst_format = pvr_get_raw_copy_format(src_vk_fmt);
+   } else if (!do_resolve && !src_block_compressed && !dst_block_compressed &&
+              (src->fbc || dst->fbc)) {
+      /* Preserve raw bits while matching the TFBC channel packmode. */
+      const VkFormat fbc_fmt = src->fbc ? src_vk_fmt : dst_vk_fmt;
+      const enum pvr_fbc_layout fbc = src->fbc ? src->fbc : dst->fbc;
+      src_format = dst_format = pvr_get_fbc_raw_copy_format(fbc_fmt, fbc);
    } else {
       /* We don't care what format dst is as it's guaranteed to be size
        * compatible with src.
@@ -820,6 +869,409 @@ static bool pvr_can_merge_ds_regions(const VkImageCopy2 *pRegionA,
    return true;
 }
 
+static VkResult
+pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
+                                const pvr_dev_addr_t buffer_dev_addr,
+                                const struct pvr_image *const image,
+                                const VkBufferImageCopy2 *const region);
+
+static VkResult
+pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
+                                const struct pvr_image *const image,
+                                const pvr_dev_addr_t buffer_dev_addr,
+                                const VkBufferImageCopy2 *const region);
+
+static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
+                                           pvr_dev_addr_t src_addr,
+                                           VkDeviceSize src_offset,
+                                           pvr_dev_addr_t dst_addr,
+                                           VkDeviceSize dst_offset,
+                                           VkDeviceSize size,
+                                           uint32_t fill_data,
+                                           bool is_fill);
+
+static VkFormat
+pvr_bc_linear_format(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+      return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+      return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+   case VK_FORMAT_BC2_SRGB_BLOCK:
+      return VK_FORMAT_BC2_UNORM_BLOCK;
+   case VK_FORMAT_BC3_SRGB_BLOCK:
+      return VK_FORMAT_BC3_UNORM_BLOCK;
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      return VK_FORMAT_BC7_UNORM_BLOCK;
+   default:
+      return vk_format;
+   }
+}
+
+static VkResult
+pvr_bc_copy_rect_linear(struct pvr_cmd_buffer *cmd_buffer,
+                        uint64_t src_base,
+                        VkDeviceSize src_row_bytes,
+                        VkDeviceSize src_slice_bytes,
+                        uint64_t dst_base,
+                        VkDeviceSize dst_row_bytes,
+                        VkDeviceSize dst_slice_bytes,
+                        VkDeviceSize copy_row_bytes,
+                        uint32_t rows,
+                        uint32_t slices)
+{
+   if (!copy_row_bytes || !rows || !slices)
+      return VK_SUCCESS;
+
+   const VkDeviceSize slice_copy_bytes = copy_row_bytes * rows;
+   if (copy_row_bytes == src_row_bytes && copy_row_bytes == dst_row_bytes) {
+      if (slices == 1U || (src_slice_bytes == slice_copy_bytes &&
+                           dst_slice_bytes == slice_copy_bytes)) {
+         return pvr_cmd_copy_buffer_region(cmd_buffer,
+                                           PVR_DEV_ADDR(src_base),
+                                           0,
+                                           PVR_DEV_ADDR(dst_base),
+                                           0,
+                                           slice_copy_bytes * slices,
+                                           0,
+                                           false);
+      }
+
+      for (uint32_t s = 0U; s < slices; s++) {
+         VkResult result = pvr_cmd_copy_buffer_region(
+            cmd_buffer,
+            PVR_DEV_ADDR(src_base + (VkDeviceSize)s * src_slice_bytes),
+            0,
+            PVR_DEV_ADDR(dst_base + (VkDeviceSize)s * dst_slice_bytes),
+            0,
+            slice_copy_bytes,
+            0,
+            false);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      return VK_SUCCESS;
+   }
+
+   for (uint32_t s = 0U; s < slices; s++) {
+      const uint64_t s_src = src_base + (VkDeviceSize)s * src_slice_bytes;
+      const uint64_t s_dst = dst_base + (VkDeviceSize)s * dst_slice_bytes;
+      for (uint32_t y = 0U; y < rows; y++) {
+         VkResult result = pvr_cmd_copy_buffer_region(
+            cmd_buffer,
+            PVR_DEV_ADDR(s_src + (VkDeviceSize)y * src_row_bytes),
+            0,
+            PVR_DEV_ADDR(s_dst + (VkDeviceSize)y * dst_row_bytes),
+            0,
+            copy_row_bytes,
+            0,
+            false);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+pvr_bc_copy_buffer_raw(struct pvr_cmd_buffer *cmd_buffer,
+                       const struct pvr_image *image,
+                       pvr_dev_addr_t buffer_dev_addr,
+                       const VkBufferImageCopy2 *region,
+                       bool to_image)
+{
+   assert(pvr_image_has_bc_raw(image));
+
+   const uint32_t mip = region->imageSubresource.mipLevel;
+   const uint32_t base_layer = region->imageSubresource.baseArrayLayer;
+   const uint32_t layers =
+      vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
+   const uint32_t blk_bytes = vk_format_get_blocksize(image->vk.format);
+   const uint32_t bx = (uint32_t)region->imageOffset.x >> 2;
+   const uint32_t by = (uint32_t)region->imageOffset.y >> 2;
+   const uint32_t copy_bw = DIV_ROUND_UP(region->imageExtent.width, 4U);
+   const uint32_t copy_bh = DIV_ROUND_UP(region->imageExtent.height, 4U);
+   const uint32_t mip_bw = DIV_ROUND_UP(u_minify(image->vk.extent.width, mip), 4U);
+   const uint32_t row_texels = region->bufferRowLength
+                                  ? region->bufferRowLength
+                                  : region->imageExtent.width;
+   const uint32_t height_texels = region->bufferImageHeight
+                                     ? region->bufferImageHeight
+                                     : region->imageExtent.height;
+   const VkDeviceSize buf_row_bytes =
+      (VkDeviceSize)DIV_ROUND_UP(row_texels, 4U) * blk_bytes;
+   const VkDeviceSize buf_slice_bytes =
+      (VkDeviceSize)DIV_ROUND_UP(height_texels, 4U) * buf_row_bytes;
+   const VkDeviceSize raw_row_bytes = (VkDeviceSize)mip_bw * blk_bytes;
+   const VkDeviceSize raw_slice_bytes = image->bc_raw_layer_size;
+   const uint64_t raw_base = pvr_image_get_bc_raw_addr(image, mip, base_layer) +
+                             ((VkDeviceSize)by * mip_bw + bx) * blk_bytes;
+   const uint64_t buf_base = buffer_dev_addr.addr + region->bufferOffset;
+   const VkDeviceSize copy_row_bytes = (VkDeviceSize)copy_bw * blk_bytes;
+
+   return to_image
+             ? pvr_bc_copy_rect_linear(cmd_buffer,
+                                       buf_base,
+                                       buf_row_bytes,
+                                       buf_slice_bytes,
+                                       raw_base,
+                                       raw_row_bytes,
+                                       raw_slice_bytes,
+                                       copy_row_bytes,
+                                       copy_bh,
+                                       layers)
+             : pvr_bc_copy_rect_linear(cmd_buffer,
+                                       raw_base,
+                                       raw_row_bytes,
+                                       raw_slice_bytes,
+                                       buf_base,
+                                       buf_row_bytes,
+                                       buf_slice_bytes,
+                                       copy_row_bytes,
+                                       copy_bh,
+                                       layers);
+}
+
+static VkResult
+pvr_bc_copy_image_region(struct pvr_cmd_buffer *cmd_buffer,
+                         const struct pvr_image *src,
+                         const struct pvr_image *dst,
+                         const VkImageCopy2 *region,
+                         bool *handled)
+{
+   const bool src_bc = pvr_format_is_emulated_bc(src->vk.format);
+   const bool dst_bc = pvr_format_is_emulated_bc(dst->vk.format);
+   *handled = false;
+
+   if (!src_bc && !dst_bc)
+      return VK_SUCCESS;
+
+   if (!src_bc && dst_bc) {
+      *handled = true;
+      if (!pvr_image_has_bc_raw(dst))
+         return pvr_arch_add_bc_decode_image_cmd(cmd_buffer, src, dst, region);
+
+      const uint32_t dst_mip = region->dstSubresource.mipLevel;
+      const uint32_t dst_mip_w = u_minify(dst->vk.extent.width, dst_mip);
+      const uint32_t dst_mip_h = u_minify(dst->vk.extent.height, dst_mip);
+      const uint32_t dst_mip_bw = DIV_ROUND_UP(dst_mip_w, 4U);
+      const uint32_t dst_bx = (uint32_t)region->dstOffset.x >> 2;
+      const uint32_t dst_by = (uint32_t)region->dstOffset.y >> 2;
+      const uint32_t blk_bytes = vk_format_get_blocksize(dst->vk.format);
+      const uint32_t src_bw = vk_format_get_blockwidth(src->vk.format);
+      const uint32_t src_bh = vk_format_get_blockheight(src->vk.format);
+      const uint32_t blocks_x = DIV_ROUND_UP(region->extent.width, src_bw);
+      const uint32_t blocks_y = DIV_ROUND_UP(region->extent.height, src_bh);
+      const bool src_is_3d = src->vk.image_type == VK_IMAGE_TYPE_3D;
+      const uint32_t dst_layers =
+         vk_image_subresource_layer_count(&dst->vk, &region->dstSubresource);
+      const uint32_t slices = src_is_3d ? region->extent.depth : dst_layers;
+
+      for (uint32_t s = 0U; s < slices; s++) {
+         const uint32_t dst_layer = region->dstSubresource.baseArrayLayer + s;
+         const uint64_t dst_raw =
+            pvr_image_get_bc_raw_addr(dst, dst_mip, dst_layer) +
+            ((VkDeviceSize)dst_by * dst_mip_bw + dst_bx) * blk_bytes;
+         const VkBufferImageCopy2 buf_region = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 0,
+            .bufferRowLength = dst_mip_bw * src_bw,
+            .bufferImageHeight = blocks_y * src_bh,
+            .imageSubresource = {
+               .aspectMask = region->srcSubresource.aspectMask,
+               .mipLevel = region->srcSubresource.mipLevel,
+               .baseArrayLayer =
+                  src_is_3d ? 0U : region->srcSubresource.baseArrayLayer + s,
+               .layerCount = 1U,
+            },
+            .imageOffset = {
+               .x = region->srcOffset.x,
+               .y = region->srcOffset.y,
+               .z = src_is_3d ? region->srcOffset.z + (int32_t)s : 0,
+            },
+            .imageExtent = {
+               .width = region->extent.width,
+               .height = region->extent.height,
+               .depth = 1U,
+            },
+         };
+         VkResult result = pvr_copy_image_to_buffer_region(
+            cmd_buffer, src, PVR_DEV_ADDR(dst_raw), &buf_region);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
+      const VkExtent3D dec_extent = {
+         .width = MIN2(blocks_x * 4U, dst_mip_w - (uint32_t)region->dstOffset.x),
+         .height = MIN2(blocks_y * 4U, dst_mip_h - (uint32_t)region->dstOffset.y),
+         .depth = 1U,
+      };
+      for (uint32_t s = 0U; s < slices; s++) {
+         const uint32_t dst_layer = region->dstSubresource.baseArrayLayer + s;
+         const uint64_t dst_raw =
+            pvr_image_get_bc_raw_addr(dst, dst_mip, dst_layer) +
+            ((VkDeviceSize)dst_by * dst_mip_bw + dst_bx) * blk_bytes;
+         const VkBufferImageCopy2 dec_region = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 0,
+            .bufferRowLength = dst_mip_bw * 4U,
+            .bufferImageHeight = blocks_y * 4U,
+            .imageSubresource = {
+               .aspectMask = region->dstSubresource.aspectMask,
+               .mipLevel = dst_mip,
+               .baseArrayLayer = dst_layer,
+               .layerCount = 1U,
+            },
+            .imageOffset = {
+               .x = region->dstOffset.x,
+               .y = region->dstOffset.y,
+               .z = 0,
+            },
+            .imageExtent = dec_extent,
+         };
+         VkResult result = pvr_arch_add_bc_decode_cmd(
+            cmd_buffer, PVR_DEV_ADDR(dst_raw), dst, &dec_region);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      return VK_SUCCESS;
+   }
+
+   assert(pvr_image_has_bc_raw(src));
+   const uint32_t src_mip = region->srcSubresource.mipLevel;
+   const uint32_t src_mip_bw =
+      DIV_ROUND_UP(u_minify(src->vk.extent.width, src_mip), 4U);
+   const uint32_t src_bx = (uint32_t)region->srcOffset.x >> 2;
+   const uint32_t src_by = (uint32_t)region->srcOffset.y >> 2;
+   const uint32_t blocks_x = DIV_ROUND_UP(region->extent.width, 4U);
+   const uint32_t blocks_y = DIV_ROUND_UP(region->extent.height, 4U);
+   const uint32_t blk_bytes = vk_format_get_blocksize(src->vk.format);
+
+   if (src_bc && !dst_bc) {
+      *handled = true;
+      const uint32_t dst_mip = region->dstSubresource.mipLevel;
+      const uint32_t dst_mip_w = u_minify(dst->vk.extent.width, dst_mip);
+      const uint32_t dst_mip_h = u_minify(dst->vk.extent.height, dst_mip);
+      const uint32_t dst_bw = vk_format_get_blockwidth(dst->vk.format);
+      const uint32_t dst_bh = vk_format_get_blockheight(dst->vk.format);
+      const bool dst_is_3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+      const uint32_t src_layers =
+         vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+      const uint32_t slices = dst_is_3d ? region->extent.depth : src_layers;
+      const VkExtent3D dst_extent = {
+         .width = MIN2(blocks_x * dst_bw, dst_mip_w - (uint32_t)region->dstOffset.x),
+         .height = MIN2(blocks_y * dst_bh, dst_mip_h - (uint32_t)region->dstOffset.y),
+         .depth = 1U,
+      };
+
+      for (uint32_t s = 0U; s < slices; s++) {
+         const uint32_t src_layer = region->srcSubresource.baseArrayLayer + s;
+         const uint64_t src_raw =
+            pvr_image_get_bc_raw_addr(src, src_mip, src_layer) +
+            ((VkDeviceSize)src_by * src_mip_bw + src_bx) * blk_bytes;
+         const VkBufferImageCopy2 buf_region = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 0,
+            .bufferRowLength = src_mip_bw * dst_bw,
+            .bufferImageHeight = blocks_y * dst_bh,
+            .imageSubresource = {
+               .aspectMask = region->dstSubresource.aspectMask,
+               .mipLevel = dst_mip,
+               .baseArrayLayer =
+                  dst_is_3d ? 0U : region->dstSubresource.baseArrayLayer + s,
+               .layerCount = 1U,
+            },
+            .imageOffset = {
+               .x = region->dstOffset.x,
+               .y = region->dstOffset.y,
+               .z = dst_is_3d ? region->dstOffset.z + (int32_t)s : 0,
+            },
+            .imageExtent = dst_extent,
+         };
+         VkResult result = pvr_copy_buffer_to_image_region(
+            cmd_buffer, PVR_DEV_ADDR(src_raw), dst, &buf_region);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      return VK_SUCCESS;
+   }
+
+   /* src_bc && dst_bc */
+   const uint32_t dst_mip = region->dstSubresource.mipLevel;
+   const uint32_t dst_mip_w = u_minify(dst->vk.extent.width, dst_mip);
+   const uint32_t dst_mip_h = u_minify(dst->vk.extent.height, dst_mip);
+   const uint32_t dst_mip_bw = DIV_ROUND_UP(dst_mip_w, 4U);
+   const uint32_t dst_bx = (uint32_t)region->dstOffset.x >> 2;
+   const uint32_t dst_by = (uint32_t)region->dstOffset.y >> 2;
+   const uint32_t layers =
+      vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+
+   if (pvr_image_has_bc_raw(dst)) {
+      const uint64_t src_raw =
+         pvr_image_get_bc_raw_addr(src, src_mip,
+                                   region->srcSubresource.baseArrayLayer) +
+         ((VkDeviceSize)src_by * src_mip_bw + src_bx) * blk_bytes;
+      const uint64_t dst_raw =
+         pvr_image_get_bc_raw_addr(dst, dst_mip,
+                                   region->dstSubresource.baseArrayLayer) +
+         ((VkDeviceSize)dst_by * dst_mip_bw + dst_bx) * blk_bytes;
+      VkResult result = pvr_bc_copy_rect_linear(cmd_buffer,
+                                                src_raw,
+                                                (VkDeviceSize)src_mip_bw * blk_bytes,
+                                                src->bc_raw_layer_size,
+                                                dst_raw,
+                                                (VkDeviceSize)dst_mip_bw * blk_bytes,
+                                                dst->bc_raw_layer_size,
+                                                (VkDeviceSize)blocks_x * blk_bytes,
+                                                blocks_y,
+                                                layers);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (pvr_bc_linear_format(src->vk.format) ==
+       pvr_bc_linear_format(dst->vk.format))
+      return VK_SUCCESS;
+
+   *handled = true;
+   const VkExtent3D dec_extent = {
+      .width = MIN2(blocks_x * 4U, dst_mip_w - (uint32_t)region->dstOffset.x),
+      .height = MIN2(blocks_y * 4U, dst_mip_h - (uint32_t)region->dstOffset.y),
+      .depth = 1U,
+   };
+   for (uint32_t l = 0U; l < layers; l++) {
+      const uint64_t src_raw =
+         pvr_image_get_bc_raw_addr(src, src_mip,
+                                   region->srcSubresource.baseArrayLayer + l) +
+         ((VkDeviceSize)src_by * src_mip_bw + src_bx) * blk_bytes;
+      const VkBufferImageCopy2 dec_region = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferOffset = 0,
+         .bufferRowLength = src_mip_bw * 4U,
+         .bufferImageHeight = blocks_y * 4U,
+         .imageSubresource = {
+            .aspectMask = region->dstSubresource.aspectMask,
+            .mipLevel = dst_mip,
+            .baseArrayLayer = region->dstSubresource.baseArrayLayer + l,
+            .layerCount = 1U,
+         },
+         .imageOffset = {
+            .x = region->dstOffset.x,
+            .y = region->dstOffset.y,
+            .z = 0,
+         },
+         .imageExtent = dec_extent,
+      };
+      VkResult result = pvr_arch_add_bc_decode_cmd(
+         cmd_buffer, PVR_DEV_ADDR(src_raw), dst, &dec_region);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return VK_SUCCESS;
+}
+
 void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
                              const VkCopyImageInfo2 *pCopyImageInfo)
 {
@@ -834,6 +1286,20 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
       VkResult result;
+
+      if (pvr_format_is_emulated_bc(src->vk.format) ||
+          pvr_format_is_emulated_bc(dst->vk.format)) {
+         bool handled = false;
+         result = pvr_bc_copy_image_region(cmd_buffer,
+                                           src,
+                                           dst,
+                                           &pCopyImageInfo->pRegions[i],
+                                           &handled);
+         if (result != VK_SUCCESS)
+            return;
+         if (handled)
+            continue;
+      }
 
       /* If an application has split a copy between D24S8 images into two
        * separate copy regions (one for the depth aspect and one for the
@@ -893,7 +1359,9 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format,
                                        const uint32_t flags)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(dst_format);
+   enum pipe_format img_pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format,
+                                        region->imageSubresource.aspectMask));
    uint32_t row_length_in_texels;
    uint32_t buffer_slice_size;
    uint32_t buffer_layer_size;
@@ -910,17 +1378,16 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    else
       height_in_blks = region->bufferImageHeight;
 
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
+   if (util_format_is_compressed(img_pformat)) {
+      uint32_t block_width = util_format_get_blockwidth(img_pformat);
+      uint32_t block_height = util_format_get_blockheight(img_pformat);
+      uint32_t block_size = util_format_get_blocksize(img_pformat);
 
       height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
+      row_length = DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
+   } else {
+      row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
    }
-
-   row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
 
    buffer_slice_size = height_in_blks * row_length;
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
@@ -949,11 +1416,10 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
             buffer_dev_addr,
             buffer_offset,
             src_format,
-            image->is_bc_emul
-               ? image->bc_backing_format
-               : vk_format_get_plane_aspect_format(
-                    image->vk.format,
-                    region->imageSubresource.aspectMask),
+            pvr_bc_backing_format(
+               vk_format_get_plane_aspect_format(
+                  image->vk.format,
+                  region->imageSubresource.aspectMask)),
             region->imageExtent.width,
             region->imageExtent.height,
             row_length_in_texels);
@@ -1019,8 +1485,9 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
 
       dst_format = image->vk.format;
    } else {
-      src_format = pvr_get_raw_copy_format(
-         vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
+      src_format = pvr_get_fbc_raw_copy_format(
+         vk_format_get_plane_aspect_format(image->vk.format, aspect_mask),
+         image->fbc);
       dst_format = src_format;
    }
 
@@ -1043,92 +1510,20 @@ void pvr_rogue_CmdCopyBufferToImage2(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
-#ifdef _WIN32
-   if (dst->is_bc_emul && pCopyBufferToImageInfo->regionCount > 0u) {
-      const uint32_t n = pCopyBufferToImageInfo->regionCount;
-      const uint32_t dst_cpp = vk_format_get_blocksize(dst->bc_backing_format);
-      uint64_t *offsets = vk_alloc(&cmd_buffer->vk.pool->alloc,
-                                   n * sizeof(uint64_t), 8,
-                                   VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-      VkBufferImageCopy2 *regs = vk_alloc(&cmd_buffer->vk.pool->alloc,
-                                          n * sizeof(VkBufferImageCopy2), 8,
-                                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-      if (!offsets || !regs) {
-         if (offsets) vk_free(&cmd_buffer->vk.pool->alloc, offsets);
-         if (regs) vk_free(&cmd_buffer->vk.pool->alloc, regs);
-         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
-
-      uint64_t total_bytes = 0;
-      for (uint32_t i = 0; i < n; i++) {
-         regs[i] = pCopyBufferToImageInfo->pRegions[i];
-         offsets[i] = align64(total_bytes, 64);
-         const uint32_t layers =
-            vk_image_subresource_layer_count(&dst->vk, &regs[i].imageSubresource);
-         const uint64_t rbytes = (uint64_t)regs[i].imageExtent.width *
-                                 regs[i].imageExtent.height *
-                                 regs[i].imageExtent.depth *
-                                 layers * dst_cpp;
-         total_bytes = offsets[i] + MAX2(rbytes, 64ULL);
-      }
-
-      struct pvr_bo *staging_bo = NULL;
-      VkResult result = pvr_bo_alloc(cmd_buffer->device,
-                                     cmd_buffer->device->heaps.general_heap,
-                                     align64(total_bytes, 4096),
-                                     64,
-                                     PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                                     &staging_bo);
-      if (result != VK_SUCCESS) {
-         vk_free(&cmd_buffer->vk.pool->alloc, offsets);
-         vk_free(&cmd_buffer->vk.pool->alloc, regs);
-         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-         return;
-      }
-
-      struct pvr_sub_cmd_bc_decode *bc_sub = NULL;
-      result = pvr_cmd_buffer_add_bc_decode_sub_cmd(cmd_buffer, &bc_sub);
-      if (result != VK_SUCCESS || !bc_sub) {
-         pvr_bo_free(cmd_buffer->device, staging_bo);
-         vk_free(&cmd_buffer->vk.pool->alloc, offsets);
-         vk_free(&cmd_buffer->vk.pool->alloc, regs);
-         return;
-      }
-      bc_sub->src_bo = src->vma->bo;
-      bc_sub->src_bo_offset = src->vma->bo_offset;
-      bc_sub->dst_image = dst;
-      bc_sub->staging_bo = staging_bo;
-      bc_sub->region_count = n;
-      bc_sub->regions = regs;
-      bc_sub->staging_offsets = offsets;
-
-      const VkFormat raw_fmt = pvr_get_raw_copy_format(dst->bc_backing_format);
-      for (uint32_t i = 0; i < n; i++) {
-         VkBufferImageCopy2 uncomp = regs[i];
-         uncomp.bufferOffset = offsets[i];
-         uncomp.bufferRowLength = 0;
-         uncomp.bufferImageHeight = 0;
-         result = pvr_copy_buffer_to_image_region_format(cmd_buffer,
-                                                         staging_bo->vma->dev_addr,
-                                                         dst,
-                                                         &uncomp,
-                                                         raw_fmt,
-                                                         raw_fmt,
-                                                         0);
-         if (result != VK_SUCCESS)
-            return;
-      }
-      return;
-   }
-#endif
-
    for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; i++) {
-      const VkResult result =
-         pvr_copy_buffer_to_image_region(cmd_buffer,
-                                         src->dev_addr,
-                                         dst,
-                                         &pCopyBufferToImageInfo->pRegions[i]);
+      const VkBufferImageCopy2 *region = &pCopyBufferToImageInfo->pRegions[i];
+      VkResult result;
+      if (pvr_format_is_emulated_bc(dst->vk.format)) {
+         result = pvr_arch_add_bc_decode_cmd(
+            cmd_buffer, src->dev_addr, dst, region);
+         if (result == VK_SUCCESS && pvr_image_has_bc_raw(dst)) {
+            result = pvr_bc_copy_buffer_raw(
+               cmd_buffer, dst, src->dev_addr, region, true);
+         }
+      } else {
+         result = pvr_copy_buffer_to_image_region(
+            cmd_buffer, src->dev_addr, dst, region);
+      }
       if (result != VK_SUCCESS)
          return;
    }
@@ -1143,8 +1538,9 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format)
 {
    enum pipe_format pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(image->vk.format,
-                                        region->imageSubresource.aspectMask));
+      pvr_bc_backing_format(
+         vk_format_get_plane_aspect_format(image->vk.format,
+                                           region->imageSubresource.aspectMask)));
    struct pvr_transfer_cmd_surface dst_surface = { 0 };
    VkImageSubresource sub_resource;
    uint32_t buffer_image_height;
@@ -1169,8 +1565,18 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
+   if (util_format_is_compressed(pformat)) {
+      uint32_t block_width = util_format_get_blockwidth(pformat);
+      uint32_t block_height = util_format_get_blockheight(pformat);
+      uint32_t block_size = util_format_get_blocksize(pformat);
+
+      buffer_slice_size = DIV_ROUND_UP(buffer_image_height, block_height) *
+                          DIV_ROUND_UP(buffer_row_length, block_width) *
+                          block_size;
+   } else {
+      buffer_slice_size = buffer_image_height * buffer_row_length *
+                          vk_format_get_blocksize(dst_format);
+   }
 
    max_depth_slice = region->imageExtent.depth + region->imageOffset.z;
 
@@ -1180,8 +1586,9 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       buffer_dev_addr,
       region->bufferOffset,
       dst_format,
-      vk_format_get_plane_aspect_format(image->vk.format,
-                                        region->imageSubresource.aspectMask),
+      pvr_bc_backing_format(
+         vk_format_get_plane_aspect_format(image->vk.format,
+                                           region->imageSubresource.aspectMask)),
       buffer_row_length,
       buffer_image_height,
       buffer_row_length);
@@ -1276,7 +1683,8 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
 {
    const VkImageAspectFlags aspect_mask = region->imageSubresource.aspectMask;
 
-   VkFormat src_format = pvr_get_copy_format(image->vk.format, aspect_mask);
+   VkFormat src_format =
+      pvr_get_copy_format(pvr_bc_backing_format(image->vk.format), aspect_mask);
    VkFormat dst_format;
 
    /* From the Vulkan spec:
@@ -1292,7 +1700,7 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
       if (src_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          dst_format = VK_FORMAT_D32_SFLOAT;
       } else {
-         src_format = pvr_get_raw_copy_format(src_format);
+         src_format = pvr_get_fbc_raw_copy_format(src_format, image->fbc);
 
          dst_format = src_format;
       }
@@ -1328,10 +1736,12 @@ void pvr_rogue_CmdCopyImageToBuffer2(
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
       const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
 
-      const VkResult result = pvr_copy_image_to_buffer_region(cmd_buffer,
-                                                              src,
-                                                              dst->dev_addr,
-                                                              region);
+      const VkResult result =
+         pvr_format_is_emulated_bc(src->vk.format)
+            ? pvr_bc_copy_buffer_raw(
+                 cmd_buffer, src, dst->dev_addr, region, false)
+            : pvr_copy_image_to_buffer_region(
+                 cmd_buffer, src, dst->dev_addr, region);
       if (result != VK_SUCCESS)
          return;
    }
@@ -1359,7 +1769,7 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, psRange);
    const uint32_t max_layers = psRange->baseArrayLayer + layer_count;
-   VkFormat format = image->vk.format;
+   VkFormat format = pvr_bc_backing_format(image->vk.format);
    const VkOffset3D offset = { 0 };
    VkExtent3D mip_extent;
 
@@ -1414,6 +1824,20 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+void pvr_clear_color_image(struct pvr_cmd_buffer *cmd_buffer,
+                           const struct pvr_image *image,
+                           const VkClearColorValue *pColor,
+                           uint32_t rangeCount,
+                           const VkImageSubresourceRange *pRanges)
+{
+   for (uint32_t i = 0; i < rangeCount; i++) {
+      const VkResult result =
+         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
+      if (result != VK_SUCCESS)
+         return;
+   }
+}
+
 void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
                                   VkImage _image,
                                   VkImageLayout imageLayout,
@@ -1424,12 +1848,7 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
 
-   for (uint32_t i = 0; i < rangeCount; i++) {
-      const VkResult result =
-         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   pvr_clear_color_image(cmd_buffer, image, pColor, rangeCount, pRanges);
 }
 
 void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
@@ -1493,7 +1912,46 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
                                            uint32_t fill_data,
                                            bool is_fill)
 {
+   struct pvr_device *device = cmd_buffer->device;
    VkDeviceSize offset = 0;
+
+   if (size >= PVR_BUFFER_COMPUTE_COPY_MIN_BYTES) {
+      const bool streaming =
+         !is_fill && size > PVR_BUFFER_COMPUTE_COPY_STREAM_MIN_BYTES;
+      const struct pvr_compute_transfer_shader *xfer =
+         is_fill ? &device->buffer_fill_shader
+                 : (streaming ? &device->buffer_copy_stream_shader
+                              : &device->buffer_copy_cached_shader);
+      const uint64_t dst_base = dst_addr.addr + dst_offset;
+      const bool aligned =
+         (dst_base & 3ULL) == 0 &&
+         (is_fill || ((src_addr.addr + src_offset) & 3ULL) == 0);
+
+      if (aligned && xfer->bytes_per_wg > 0 && size >= xfer->bytes_per_wg) {
+         const VkDeviceSize bulk_size =
+            (size / xfer->bytes_per_wg) * xfer->bytes_per_wg;
+         VkResult result;
+
+         if (is_fill) {
+            result = pvr_arch_add_buffer_fill_cmd(cmd_buffer,
+                                                  PVR_DEV_ADDR(dst_base),
+                                                  bulk_size,
+                                                  fill_data);
+         } else {
+            result = pvr_arch_add_buffer_copy_cmd(
+               cmd_buffer,
+               PVR_DEV_ADDR(src_addr.addr + src_offset),
+               PVR_DEV_ADDR(dst_base),
+               bulk_size,
+               streaming);
+         }
+
+         if (result != VK_SUCCESS)
+            return result;
+
+         offset = bulk_size;
+      }
+   }
 
    while (offset < size) {
       const VkDeviceSize remaining_size = size - offset;

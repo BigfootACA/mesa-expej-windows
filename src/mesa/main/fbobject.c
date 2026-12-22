@@ -4176,6 +4176,20 @@ _mesa_framebuffer_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 
    simple_mtx_lock(&fb->Mutex);
    if (texObj) {
+      const GLuint face = _mesa_tex_target_to_face(textarget);
+      if (attachment != GL_DEPTH_STENCIL_ATTACHMENT &&
+          face < 6 && (unsigned)level < MAX_TEXTURE_LEVELS &&
+          att->Type == GL_TEXTURE && att->Texture == texObj &&
+          att->TextureLevel == (GLuint)level && att->CubeMapFace == face &&
+          att->NumSamples == samples && att->Zoffset == (GLuint)layer &&
+          att->Layered == layered && att->NumViews == numviews &&
+          att->Complete && fb->_Status == GL_FRAMEBUFFER_COMPLETE &&
+          texObj->_RenderToTexture && att->Renderbuffer &&
+          !att->Renderbuffer->is_rtt &&
+          att->Renderbuffer->TexImage == texObj->Image[face][level]) {
+         simple_mtx_unlock(&fb->Mutex);
+         return;
+      }
       if (attachment == GL_DEPTH_ATTACHMENT &&
           texObj == fb->Attachment[BUFFER_STENCIL].Texture &&
           level == fb->Attachment[BUFFER_STENCIL].TextureLevel &&

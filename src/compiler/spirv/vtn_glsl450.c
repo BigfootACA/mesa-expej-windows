@@ -527,10 +527,12 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
        * e^x dominates the sum, e^(-x) is lost and tanh(x) is 1.0 for 32 bit
        * floating point.
        *
-       * For 16-bit precision this we clamp x to [-4.2, +4.2].
+       * For 16-bit precision clamp x to [-9.0, +9.0] so e^9 and e^-9 stay
+       * inside the fp16 normal range while still rounding to exact +-1.0 when
+       * a backend widens fp16 arithmetic to fp32.
        */
       const uint32_t bit_size = src[0]->bit_size;
-      const double clamped_x = bit_size > 16 ? 10.0 : 4.2;
+      const double clamped_x = bit_size > 16 ? 10.0 : 9.0;
       nir_def *x = nir_fclamp(nb, src[0],
                                   nir_imm_floatN_t(nb, -clamped_x, bit_size),
                                   nir_imm_floatN_t(nb, clamped_x, bit_size));

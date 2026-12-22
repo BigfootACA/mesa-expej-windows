@@ -43,7 +43,12 @@ struct pvr_queue {
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *borrowed_job_wait;
+   struct vk_sync *prev_transfer_compute_sync;
+   struct vk_sync *prev_compute_checkpoint_sync;
+   uint64_t inflight_compute_work;
+   uint32_t inflight_compute_jobs;
    bool last_fragment_covers_geometry;
+   bool last_transfer_was_compute;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

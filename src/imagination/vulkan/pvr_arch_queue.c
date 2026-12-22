@@ -39,6 +39,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef _WIN32
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -208,6 +211,12 @@ static void pvr_queue_finish(struct pvr_queue *queue)
       if (queue->last_job_signal_sync[i])
          vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
    }
+
+   if (queue->prev_transfer_compute_sync)
+      vk_sync_destroy(&queue->device->vk, queue->prev_transfer_compute_sync);
+
+   if (queue->prev_compute_checkpoint_sync)
+      vk_sync_destroy(&queue->device->vk, queue->prev_compute_checkpoint_sync);
 
    pvr_arch_render_ctx_destroy(queue->gfx_ctx);
    pvr_arch_compute_ctx_destroy(queue->query_ctx);
@@ -413,8 +422,27 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
                                         struct pvr_queue *queue,
                                         struct pvr_sub_cmd_compute *sub_cmd)
 {
+   const uint64_t throttle_work = 16ULL * 1024 * 1024;
+   const uint32_t throttle_jobs = 16U;
+   const uint64_t next_work =
+      queue->inflight_compute_work + sub_cmd->estimated_work;
+   const bool hit_budget = sub_cmd->is_sliced_compute ||
+                           next_work >= throttle_work ||
+                           queue->inflight_compute_jobs >= throttle_jobs;
    struct vk_sync *sync;
    VkResult result;
+
+   if (hit_budget && queue->prev_compute_checkpoint_sync) {
+      result = vk_sync_wait(&device->vk,
+                            queue->prev_compute_checkpoint_sync,
+                            0UL,
+                            VK_SYNC_WAIT_COMPLETE,
+                            UINT64_MAX);
+      vk_sync_destroy(&device->vk, queue->prev_compute_checkpoint_sync);
+      queue->prev_compute_checkpoint_sync = NULL;
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -424,14 +452,37 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_arch_compute_job_submit(
-      queue->compute_ctx,
-      sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
-      sync);
+   /* Serialize back-to-back compute sub-cmds through the previous compute fence
+    * and double-buffer heavy bursts (sliced dispatches or long chains of
+    * unsliced/indirect dispatches) so queued jobs stay below the 500 ms
+    * drm_sched timeout without introducing GPU bubbles.
+    */
+   struct vk_sync *wait_sync = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+   if (!wait_sync)
+      wait_sync = queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE];
+
+   result = pvr_arch_compute_job_submit(queue->compute_ctx,
+                                        sub_cmd,
+                                        wait_sync,
+                                        sync);
    if (result != VK_SUCCESS) {
       vk_sync_destroy(&device->vk, sync);
       return result;
+   }
+
+   if (hit_budget) {
+      if (queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE]) {
+         if (queue->prev_compute_checkpoint_sync)
+            vk_sync_destroy(&device->vk, queue->prev_compute_checkpoint_sync);
+         queue->prev_compute_checkpoint_sync =
+            queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE];
+         queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE] = NULL;
+      }
+      queue->inflight_compute_work = sub_cmd->estimated_work;
+      queue->inflight_compute_jobs = 1U;
+   } else {
+      queue->inflight_compute_work = next_work;
+      queue->inflight_compute_jobs++;
    }
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
@@ -439,16 +490,35 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    return result;
 }
 
+static VkResult
+pvr_process_event_cmd_barrier(struct pvr_device *device,
+                              struct pvr_queue *queue,
+                              struct pvr_sub_cmd_event_barrier *sub_cmd);
+
 static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
                                           struct pvr_queue *queue,
                                           struct pvr_sub_cmd_transfer *sub_cmd)
 {
    struct vk_sync *reusable = NULL;
+   VkResult result;
+
+   if (queue->last_transfer_was_compute &&
+       queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER]) {
+      struct pvr_sub_cmd_event_barrier barrier = {
+         .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+      };
+
+      result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    if (device->ws->features.reuse_private_render_syncobjs &&
+       !queue->last_transfer_was_compute &&
        !list_is_empty(sub_cmd->transfer_cmds))
       reusable = queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER];
    struct vk_sync *sync = reusable;
-   VkResult result;
 
    /* The kernel snapshots the inputs of each kick. The final kick can replace
     * the queue's private transfer payload without changing earlier waits.
@@ -473,6 +543,85 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    }
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_TRANSFER);
+   if (queue->prev_transfer_compute_sync) {
+      vk_sync_destroy(&device->vk, queue->prev_transfer_compute_sync);
+      queue->prev_transfer_compute_sync = NULL;
+   }
+   queue->last_transfer_was_compute = false;
+
+   return result;
+}
+
+static VkResult
+pvr_process_transfer_compute_cmd(struct pvr_device *device,
+                                 struct pvr_queue *queue,
+                                 struct pvr_sub_cmd_compute *sub_cmd)
+{
+   struct vk_sync *sync;
+   VkResult result;
+
+   if (sub_cmd->bc_decode_work > 0U && queue->prev_transfer_compute_sync) {
+      result = vk_sync_wait(&device->vk,
+                            queue->prev_transfer_compute_sync,
+                            0UL,
+                            VK_SYNC_WAIT_COMPLETE,
+                            UINT64_MAX);
+      vk_sync_destroy(&device->vk, queue->prev_transfer_compute_sync);
+      queue->prev_transfer_compute_sync = NULL;
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER] &&
+       (!queue->last_transfer_was_compute ||
+        queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER])) {
+      struct pvr_sub_cmd_event_barrier barrier = {
+         .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+      };
+
+      result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Chain consecutive compute-transfer chunks (e.g. split BC decodes) and
+    * double-buffer at most two chunks in flight so queued chunks do not wait
+    * in the firmware CCB past the 500 ms drm_sched job timeout.
+    */
+   struct vk_sync *wait_sync = queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER];
+   if (!wait_sync && queue->last_transfer_was_compute)
+      wait_sync = queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER];
+
+   result = pvr_arch_compute_job_submit(queue->query_ctx,
+                                        sub_cmd,
+                                        wait_sync,
+                                        sync);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, sync);
+      return result;
+   }
+
+   if (sub_cmd->bc_decode_work > 0U &&
+       queue->last_transfer_was_compute &&
+       queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER]) {
+      if (queue->prev_transfer_compute_sync)
+         vk_sync_destroy(&device->vk, queue->prev_transfer_compute_sync);
+      queue->prev_transfer_compute_sync =
+         queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER];
+      queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER] = NULL;
+   }
+
+   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_TRANSFER);
+   queue->last_transfer_was_compute = true;
 
    return result;
 }
@@ -954,6 +1103,11 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          break;
       }
 
+      case PVR_SUB_CMD_TYPE_TRANSFER_COMPUTE:
+         result =
+            pvr_process_transfer_compute_cmd(device, queue, &sub_cmd->compute);
+         break;
+
       case PVR_SUB_CMD_TYPE_QUERY:
          result = pvr_process_query_cmd(device, queue, &sub_cmd->compute);
          break;
@@ -1063,6 +1217,20 @@ static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
          queue->last_job_signal_sync[i] = NULL;
       }
    }
+
+   if (queue->prev_transfer_compute_sync) {
+      vk_sync_destroy(&queue->device->vk, queue->prev_transfer_compute_sync);
+      queue->prev_transfer_compute_sync = NULL;
+   }
+
+   if (queue->prev_compute_checkpoint_sync) {
+      vk_sync_destroy(&queue->device->vk, queue->prev_compute_checkpoint_sync);
+      queue->prev_compute_checkpoint_sync = NULL;
+   }
+
+   queue->inflight_compute_work = 0U;
+   queue->inflight_compute_jobs = 0U;
+   queue->last_transfer_was_compute = false;
 
    return VK_SUCCESS;
 }
@@ -1242,9 +1410,39 @@ static int pvr_borrow_single_job_wait(struct pvr_queue *queue,
    return stage;
 }
 
+static void pvr_boost_thread(void)
+{
+#ifdef SYS_sched_setattr
+   static __thread bool done;
+   if (done)
+      return;
+   done = true;
+   static int uclamp_min = -1;
+   if (uclamp_min < 0)
+      uclamp_min = MIN2(debug_get_num_option("PVR_UCLAMP_MIN", 512), 1024);
+   if (!uclamp_min)
+      return;
+   struct {
+      uint32_t size, sched_policy;
+      uint64_t sched_flags;
+      int32_t sched_nice;
+      uint32_t sched_priority;
+      uint64_t sched_runtime, sched_deadline, sched_period;
+      uint32_t sched_util_min, sched_util_max;
+   } attr = {
+      .size = sizeof(attr),
+      /* SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN */
+      .sched_flags = 0x08 | 0x10 | 0x20,
+      .sched_util_min = uclamp_min,
+   };
+   syscall(SYS_sched_setattr, 0, &attr, 0);
+#endif
+}
+
 static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
                                         struct vk_queue_submit *submit)
 {
+   pvr_boost_thread();
    struct pvr_queue *driver_queue = container_of(queue, struct pvr_queue, vk);
    struct pvr_device *device = driver_queue->device;
    VkResult result;
@@ -1252,7 +1450,10 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
    /* Keep the queue's dependencies across submissions. Kernel jobs retain
     * their fence references, so releasing a userspace syncobj after chaining
     * it does not require waiting for GPU completion on the CPU. */
-   if (!debug_get_bool_option("PVR_ASYNC_SUBMIT", true)) {
+   static int async_submit = -1;
+   if (async_submit < 0)
+      async_submit = debug_get_bool_option("PVR_ASYNC_SUBMIT", true) ? 1 : 0;
+   if (!async_submit) {
       result = pvr_clear_last_submits_syncs(driver_queue);
       if (result != VK_SUCCESS)
          return result;

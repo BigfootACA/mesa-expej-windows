@@ -4,6 +4,7 @@
 #define PVR_NATIVE_FILTER_DRAW_H
 
 #include "pvr_native_linear_filter_nir.h"
+#include <float.h>
 
 /* Describe an affine varying and the texture state used to prove that its
  * samples along one or both axes lie on the texel-center grid. */
@@ -118,19 +119,28 @@ pvr_native_filter_grid_axis(const float clip[4], const float uv[4],
    if (!extent || !isfinite(scale) || !isfinite(translate) || scale == 0.0f)
       return false;
 
-   double first = (double)clip[0] * scale + translate;
-   double source = (double)uv[0] * extent;
-   const double error = 1.0 / 16384.0;
+   /* Scale tolerance with FP32 UV/NDC quantization while remaining strictly
+    * tighter than half of a hardware 8-bit subtexel step (1/256). */
+   const double scale_tol = 4.0 * (double)FLT_EPSILON *
+      ((double)extent + fabs((double)scale) + fabs((double)translate));
+   const double error = CLAMP(scale_tol, 1.0 / 16384.0, 1.0 / 512.0);
    for (int direction = -1; direction <= 1; direction += 2) {
-      double translation = source - direction * first;
-      bool match = true;
+      double dest[4], texel[4];
+      double sum = 0.0;
       for (unsigned i = 0; i < 4; i++) {
-         double dest = (double)clip[i] * scale + translate;
-         double texel = (double)uv[i] * extent;
-         match &= fabs(texel - direction * dest - translation) <= error;
+         dest[i] = (double)clip[i] * scale + translate;
+         texel[i] = (double)uv[i] * extent;
+         sum += texel[i] - direction * dest[i];
       }
+      double translation = sum * 0.25;
+      bool match = true;
+      for (unsigned i = 0; i < 4; i++)
+         match &= fabs(texel[i] - direction * dest[i] - translation) <= error;
       if (match) {
-         *phase = translation - floor(translation);
+         double frac = translation - floor(translation);
+         if (!(frac >= 0.0 && frac < 1.0))
+            frac = 0.0;
+         *phase = frac;
          return true;
       }
    }

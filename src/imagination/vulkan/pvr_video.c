@@ -2640,7 +2640,7 @@ VkResult pvr_bc_process_decode_cmd(struct pvr_device *device,
    }
 
    const enum pipe_format src_pfmt = vk_format_to_pipe_format(cmd->dst_image->vk.format);
-   const enum pipe_format dst_pfmt = vk_format_to_pipe_format(cmd->dst_image->bc_backing_format);
+   const enum pipe_format dst_pfmt = vk_format_to_pipe_format(pvr_bc_backing_format(cmd->dst_image->vk.format));
    const uint32_t bw = util_format_get_blockwidth(src_pfmt);
    const uint32_t bh = util_format_get_blockheight(src_pfmt);
    const uint32_t bsz = util_format_get_blocksize(src_pfmt);

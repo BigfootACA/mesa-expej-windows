@@ -46,12 +46,6 @@ typedef void *drmDevicePtr;
 struct pvr_instance;
 typedef struct _pco_ctx pco_ctx;
 
-enum pvr_memory_type {
-   PVR_MEMORY_TYPE_HOST_VISIBLE,
-   PVR_MEMORY_TYPE_TRANSIENT,
-   PVR_MEMORY_TYPE_COUNT,
-};
-
 struct pvr_physical_device {
    struct vk_physical_device vk;
 
@@ -74,6 +68,10 @@ struct pvr_physical_device {
    struct pvr_device_runtime_info dev_runtime_info;
 
    VkPhysicalDeviceMemoryProperties memory;
+   uint32_t memory_type_mask_buffer;
+   uint32_t memory_type_mask_dmabuf;
+   int32_t transient_memory_type;
+   bool has_cpu_cached_memory;
 
    struct wsi_device wsi_device;
 

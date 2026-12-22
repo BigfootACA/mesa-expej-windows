@@ -30,11 +30,13 @@ struct nir_builder;
 typedef struct _pco_shader pco_shader;
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pco_data pco_data;
+typedef struct _pco_cs_data pco_cs_data;
 
 pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info, void *mem_ctx);
 void pco_ctx_enable_compile_queue(pco_ctx *ctx);
 void pco_run_on_compiler(pco_ctx *ctx, void (*execute)(void *), void *data);
 pco_shader *pco_compile_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
+bool pco_attach_phase1(pco_shader *phase0, pco_shader *phase1);
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size);
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
@@ -54,7 +56,13 @@ void pco_postprocess_nir_with_alternative(pco_ctx *ctx, nir_shader *nir,
                                           pco_data *data, nir_shader **alternative);
 void pco_schedule_fragment_alternative(nir_shader *nir);
 bool pco_prefer_lower_pressure(pco_shader *baseline, pco_shader *candidate);
+#define PCO_GLOBAL_SHMEM_POOL_SLOTS 32U
+#define PCO_GLOBAL_SHMEM_POOL_HEADER_BYTES 64U
+
 nir_def *pco_shared_spill_offset(struct nir_builder *b, unsigned stride, unsigned usc_slots);
+void pco_shared_spill_acquire_and_zero(struct nir_builder *b,
+                                       const pco_cs_data *cs,
+                                       unsigned usc_slots);
 
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);

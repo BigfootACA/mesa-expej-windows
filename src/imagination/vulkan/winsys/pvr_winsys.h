@@ -118,6 +118,11 @@ enum pvr_winsys_bo_type {
  * accessible to the Parameter Manager unit and firmware processor.
  */
 #define PVR_WINSYS_BO_FLAG_PM_FW_PROTECT BITFIELD_BIT(2U)
+/**
+ * \brief Flag passed to #pvr_winsys_ops.buffer_create to request a CPU-cached
+ * mapping even when the GPU does not snoop CPU caches.
+ */
+#define PVR_WINSYS_BO_FLAG_CPU_CACHED BITFIELD_BIT(3U)
 
 struct pvr_winsys_bo {
    struct pvr_winsys *ws;
@@ -495,6 +500,7 @@ struct pvr_winsys {
       /* A combined render submission completes geometry before fragment. */
       bool fragment_fence_covers_geometry : 1;
       bool reuse_private_render_syncobjs : 1;
+      bool cpu_cached_bo : 1;
       uint32_t video_decode_codecs;     /* bit 0 = H.264, bit 1 = HEVC */
       uint32_t video_decode_max_width;
       uint32_t video_decode_max_height;

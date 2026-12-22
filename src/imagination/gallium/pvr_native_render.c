@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "pvr_native_render.h"
 #include "pvr_native_xfb.h"
+#include "common/pvr_device_info.h"
 #include "pvr_pds.h"
 #include "pvr_rogue_pds_encode.h"
 #include "pipe/p_state.h"
@@ -92,16 +93,56 @@ bool pvr_native_render_format_supported(enum pipe_format format)
    return native_pbe_packmode(format) >= 0;
 }
 
-bool pvr_native_color_uses_half(enum pipe_format format)
+bool pvr_native_format_pbe_downscalable(const struct pvr_device_info *dev_info,
+                                        enum pipe_format format)
 {
+   if (util_format_is_pure_integer(format))
+      return false;
+   switch (native_pbe_packmode(format)) {
+   case ROGUE_PBESTATE_PACKMODE_U8:
+   case ROGUE_PBESTATE_PACKMODE_S8:
+   case ROGUE_PBESTATE_PACKMODE_U8U8:
+   case ROGUE_PBESTATE_PACKMODE_S8S8:
+   case ROGUE_PBESTATE_PACKMODE_U8U8U8U8:
+   case ROGUE_PBESTATE_PACKMODE_S8S8S8S8:
+   case ROGUE_PBESTATE_PACKMODE_R5G6B5:
+   case ROGUE_PBESTATE_PACKMODE_A1R5G5B5:
+   case ROGUE_PBESTATE_PACKMODE_A4R4G4B4:
+   case ROGUE_PBESTATE_PACKMODE_A2R10B10G10:
+   case ROGUE_PBESTATE_PACKMODE_F10F11F11:
+      return true;
+   case ROGUE_PBESTATE_PACKMODE_F16:
+   case ROGUE_PBESTATE_PACKMODE_F16F16:
+   case ROGUE_PBESTATE_PACKMODE_F16F16F16F16:
+      return PVR_HAS_FEATURE(dev_info, pbe_filterable_f16);
+   default:
+      return false;
+   }
+}
+
+bool pvr_native_f16_unorm8_enabled(void)
+{
+   return true;
+}
+
+bool pvr_native_format_supports_f16_unorm8(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R8G8B8A8_UNORM || format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          format == PIPE_FORMAT_R8G8B8X8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM;
+}
+
+bool pvr_native_color_uses_half(enum pipe_format format, bool f16_unorm8)
+{
+   if (f16_unorm8 && pvr_native_format_supports_f16_unorm8(format))
+      return true;
    return util_format_is_srgb(format) || format == PIPE_FORMAT_R11G11B10_FLOAT ||
           format == PIPE_FORMAT_R10G10B10A2_UNORM || format == PIPE_FORMAT_R16_FLOAT ||
           format == PIPE_FORMAT_R16G16_FLOAT || format == PIPE_FORMAT_R16G16B16A16_FLOAT;
 }
 
-unsigned pvr_native_color_dwords(enum pipe_format format)
+unsigned pvr_native_color_dwords(enum pipe_format format, bool f16_unorm8)
 {
-   unsigned bytes = pvr_native_color_uses_half(format) ?
+   unsigned bytes = pvr_native_color_uses_half(format, f16_unorm8) ?
       2 * util_format_get_nr_components(format) : util_format_get_blocksize(format);
    return DIV_ROUND_UP(bytes, sizeof(uint32_t));
 }
@@ -119,7 +160,7 @@ void pvr_native_pbe_layout(uint32_t words[4], const struct pvr_native_color_surf
               (color->fbc ? 1u << 3 : 0) |
               (color->fbc == PVR_NATIVE_FBC_16X4 ? 1u << 2 : 0) |
               (clip_x << 6); /* PBE minclip_x */
-   words[1] = 0x02000000;
+   words[1] = 0x02000000 | (color->downscale ? 0x01000000u : 0);
    words[2] = clip_y + clip_height - 1;
    words[3] = (clip_y << 14) | (clip_x + clip_width - 1);
    if (color->pitch) {
@@ -151,7 +192,7 @@ void pvr_native_clip_draw_writeback(struct pvr_native_draw_streams *streams,
 }
 
 static uint32_t native_pbe_state_word1(uint64_t address, enum pipe_format format,
-                                       unsigned mrt, unsigned source)
+                                       bool f16_unorm8, unsigned mrt, unsigned source)
 {
    /* Release the tile partition even when there is no color store. */
    struct ROGUE_PBESTATE_STATE_WORD1 state = {
@@ -159,7 +200,7 @@ static uint32_t native_pbe_state_word1(uint64_t address, enum pipe_format format
       .emptytile = !address,
       .mrt_index = mrt,
       .source_pos = source,
-      .source_format = address && !pvr_native_color_uses_half(format) ?
+      .source_format = address && !pvr_native_color_uses_half(format, f16_unorm8) ?
          ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL : ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL,
       .norm = address && !util_format_is_pure_integer(format) && !util_format_is_float(format),
       .packmode = address ? native_pbe_packmode(format) : ROGUE_PBESTATE_PACKMODE_U8U8U8U8,
@@ -169,14 +210,15 @@ static uint32_t native_pbe_state_word1(uint64_t address, enum pipe_format format
    return word;
 }
 
-uint32_t pvr_native_pbe_state_word1(uint64_t address, enum pipe_format format)
+uint32_t pvr_native_pbe_state_word1(uint64_t address, enum pipe_format format, bool f16_unorm8)
 {
-   return native_pbe_state_word1(address, format, 0, 0);
+   return native_pbe_state_word1(address, format, f16_unorm8, 0, 0);
 }
 
 bool pvr_native_encode_render_eot(uint8_t usc[PVR_NATIVE_RENDER_EOT_BYTES],
                                    uint32_t task[PVR_NATIVE_RENDER_EOT_DATA_WORDS],
-                                   uint64_t target, enum pipe_format format, uint32_t usc_offset)
+                                   uint64_t target, enum pipe_format format, bool f16_unorm8,
+                                   uint32_t usc_offset)
 {
    if (target >= (UINT64_C(1) << 40) || (target & 3) ||
        !usc_offset || (usc_offset & 3))
@@ -189,14 +231,29 @@ bool pvr_native_encode_render_eot(uint8_t usc[PVR_NATIVE_RENDER_EOT_BYTES],
       0x48, 0xa0, 0x80, 0xc2, 0xc1, 0x40, 0x00, 0x40, 0x00, 0x00, 0xf3, 0xff,
    };
    uint32_t pbe_lo = (uint32_t)(target >> 2);
-   uint32_t pbe_hi = pvr_native_pbe_state_word1(target, format);
-   memcpy(usc, emit, sizeof(emit));
-   memcpy(usc + 4, &pbe_hi, sizeof(pbe_hi));
-   memcpy(usc + 16, &pbe_lo, sizeof(pbe_lo));
+   uint32_t pbe_hi = pvr_native_pbe_state_word1(target, format, f16_unorm8);
+   uint8_t buf[PVR_NATIVE_RENDER_EOT_BYTES];
+   memcpy(buf, emit, sizeof(buf));
+   memcpy(buf + 4, &pbe_hi, sizeof(pbe_hi));
+   memcpy(buf + 16, &pbe_lo, sizeof(pbe_lo));
+   memcpy(usc, buf, sizeof(buf));
    /* The kernel's static pixel-event PDS program reads the DOUTU task. */
    task[0] = usc_offset;
    task[1] = 0x8; /* One unit of four USC temporaries. */
    task[2] = task[3] = 0;
+   return true;
+}
+
+bool pvr_native_patch_render_eot(uint8_t usc[PVR_NATIVE_RENDER_EOT_BYTES],
+                                  uint64_t target, enum pipe_format format, bool f16_unorm8)
+{
+   if (target >= (UINT64_C(1) << 40) || (target & 3))
+      return false;
+
+   uint32_t pbe_lo = (uint32_t)(target >> 2);
+   uint32_t pbe_hi = pvr_native_pbe_state_word1(target, format, f16_unorm8);
+   memcpy(usc + 4, &pbe_hi, sizeof(pbe_hi));
+   memcpy(usc + 16, &pbe_lo, sizeof(pbe_lo));
    return true;
 }
 
@@ -214,7 +271,7 @@ static bool native_encode_mrt_eot(void *code, uint32_t task[PVR_NATIVE_RENDER_EO
          return false;
       uint32_t state[2] = {
          (uint32_t)(color->address >> 2),
-         native_pbe_state_word1(color->address, color->format, mrt, info->color_layout->offsets[slot]),
+         native_pbe_state_word1(color->address, color->format, color->f16_unorm8, mrt, info->color_layout->offsets[slot]),
       };
       for (unsigned i = 0; i < ARRAY_SIZE(state); i++)
          memcpy((uint8_t *)code + program->offsets[mrt][i], &state[i], sizeof(state[i]));
@@ -280,15 +337,16 @@ unsigned pvr_native_encode_ppp(struct pvr_native_ppp *ppp, unsigned width, unsig
    return PVR_NATIVE_PPP_WORDS;
 }
 
-bool pvr_native_encode_varying(struct pvr_native_varying *varying,
-                               const struct pvr_native_varying_layout *layout)
+static unsigned pvr_native_encode_varying_words(struct pvr_native_varying *varying,
+                                                const struct pvr_native_varying_layout *layout)
 {
    if (!varying_coefficients(layout) || varying_components(layout) > PVR_NATIVE_SMOOTH_COMPONENTS ||
        layout->provoking_vertex > 2)
-      return false;
+      return 0;
    unsigned position_iterators = layout->z + layout->w;
-   *varying = (struct pvr_native_varying){0};
-   uint32_t *code = varying->words + varying_data_units(layout) * 4;
+   unsigned data_dwords = varying_data_units(layout) * 4;
+   memset(varying->words, 0, data_dwords * sizeof(uint32_t));
+   uint32_t *code = varying->words + data_dwords;
    unsigned iterator = 0;
 
    /* The hardware provides reciprocal W before Z; the compiler allocates
@@ -331,6 +389,17 @@ bool pvr_native_encode_varying(struct pvr_native_varying *varying,
    }
    varying->words[iterator * 2 - 1] |= 1u << 31;
    code[iterator - 1] |= 1u << 26;
+   return data_dwords + iterator;
+}
+
+bool pvr_native_encode_varying(struct pvr_native_varying *varying,
+                               const struct pvr_native_varying_layout *layout)
+{
+   unsigned used = pvr_native_encode_varying_words(varying, layout);
+   if (!used)
+      return false;
+   if (used < ARRAY_SIZE(varying->words))
+      memset(varying->words + used, 0, (ARRAY_SIZE(varying->words) - used) * sizeof(uint32_t));
    return true;
 }
 
@@ -755,7 +824,8 @@ uint32_t pvr_native_depth_size(enum pipe_format format, unsigned width, unsigned
 
 bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
                                    uint64_t address, unsigned width, unsigned height, unsigned samples,
-                                   enum pipe_format format, uint64_t clear, bool load, bool compressed)
+                                   enum pipe_format format, uint64_t clear,
+                                   bool load_depth, bool load_stencil, bool compressed)
 {
    bool separate_stencil = format == PIPE_FORMAT_S8_UINT;
    bool packed = pvr_native_zs_packed(format);
@@ -770,15 +840,19 @@ bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
    /* A clear initializes the background. Subsequent jobs load the surface. */
    uint64_t zls = (y << 27) | (1u << 17) | (1u << 13) | (x << 3) | force_z_store;
    if (compressed) {
-      if (format != PIPE_FORMAT_Z24X8_UNORM || samples != 1 || (address & 255))
+      if ((format != PIPE_FORMAT_Z24X8_UNORM &&
+           format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+           format != PIPE_FORMAT_Z32_FLOAT &&
+           format != PIPE_FORMAT_Z16_UNORM) ||
+          samples != 1 || (address & 255))
          return false;
       /* FB_STOREEN and FB_LOADEN select the encoding for enabled transfers,
-       * including depth loads following a partial render. */
+       * including depth/stencil loads following a partial render. */
       zls |= BITFIELD_BIT(22) | BITFIELD_BIT(21);
    }
    if (separate_stencil || packed) {
       zls |= s_store_enable;
-      if (load)
+      if (load_stencil)
          zls |= s_load_enable | force_z_load;
       stream[12] = (uint32_t)address | separate_stencil; /* CR_ISP_STENCIL_LOAD_BASE.enable */
       stream[13] = (uint32_t)(address >> 32);
@@ -790,7 +864,7 @@ bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
          ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT : !floating ? ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT :
          packed ? ROGUE_CR_ZLS_FORMAT_TYPE_F64Z : ROGUE_CR_ZLS_FORMAT_TYPE_F32Z;
       zls |= (zls_format << 25) | (zls_format << 23) | z_store_enable;
-      if (load)
+      if (load_depth)
          zls |= z_load_enable | force_z_load;
       stream[10] = (uint32_t)address;
       stream[11] = (uint32_t)(address >> 32);
@@ -808,6 +882,11 @@ bool pvr_native_encode_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
 void pvr_native_discard_fragment_zs(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS])
 {
    stream[8] &= ~(z_store_enable | s_store_enable | force_z_store);
+}
+
+bool pvr_native_fragment_stores_zs(const uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS])
+{
+   return (stream[8] & (z_store_enable | s_store_enable | force_z_store)) != 0;
 }
 
 bool pvr_native_encode_fragment(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
@@ -838,7 +917,7 @@ bool pvr_native_encode_fragment(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
          if (color->width < info->width || color->width > 8192 ||
              color->height < info->height || color->height > 8192 ||
              (color->depth && (color->depth > 2048 || color->slice >= color->depth || color->pitch || color->fbc)) ||
-             !pvr_native_fbc_layout_supported(color->fbc, color->width, color->height, color->pitch) ||
+             !pvr_native_fbc_layout_supported(color->fbc, color->width, color->height, color->pitch, cpp) ||
              (color->pitch && (color->pitch < color->width * cpp ||
                                color->pitch > 8192 * cpp || (color->pitch & 63))))
             return false;
@@ -866,7 +945,8 @@ bool pvr_native_encode_fragment(uint32_t stream[PVR_NATIVE_FRAGMENT_WORDS],
       stream[88] |= 1u << 31;
    if (info->depth && !pvr_native_encode_fragment_zs(stream, info->depth, info->depth_width,
                                                      info->depth_height, samples, info->depth_format,
-                                                     info->depth_clear, info->load_depth, info->compressed_depth))
+                                                     info->depth_clear, info->load_depth,
+                                                     info->load_stencil, info->compressed_depth))
       return false;
    stream[89] = 0x201; /* CR_EVENT_PIXEL_PDS_INFO: one constant and shared unit. */
    stream[91] = info->eot_data_offset;
@@ -937,6 +1017,46 @@ int pvr_native_tpu_format(enum pipe_format format)
       [PIPE_FORMAT_R32G32_SINT] = 36 + 1,
       [PIPE_FORMAT_R32G32B32A32_UINT] = 62 + 1,
       [PIPE_FORMAT_R32G32B32A32_SINT] = 63 + 1,
+      /* Compressed TPU formats (ROGUE_TEXSTATE_FORMAT_COMPRESSED, used with COMPRESSION_MODE_TPU). */
+      [PIPE_FORMAT_ASTC_4x4] = 0 + 1,
+      [PIPE_FORMAT_ASTC_4x4_SRGB] = 0 + 1,
+      [PIPE_FORMAT_ASTC_5x4] = 1 + 1,
+      [PIPE_FORMAT_ASTC_5x4_SRGB] = 1 + 1,
+      [PIPE_FORMAT_ASTC_5x5] = 2 + 1,
+      [PIPE_FORMAT_ASTC_5x5_SRGB] = 2 + 1,
+      [PIPE_FORMAT_ASTC_6x5] = 3 + 1,
+      [PIPE_FORMAT_ASTC_6x5_SRGB] = 3 + 1,
+      [PIPE_FORMAT_ASTC_6x6] = 4 + 1,
+      [PIPE_FORMAT_ASTC_6x6_SRGB] = 4 + 1,
+      [PIPE_FORMAT_ASTC_8x5] = 5 + 1,
+      [PIPE_FORMAT_ASTC_8x5_SRGB] = 5 + 1,
+      [PIPE_FORMAT_ASTC_8x6] = 6 + 1,
+      [PIPE_FORMAT_ASTC_8x6_SRGB] = 6 + 1,
+      [PIPE_FORMAT_ASTC_8x8] = 7 + 1,
+      [PIPE_FORMAT_ASTC_8x8_SRGB] = 7 + 1,
+      [PIPE_FORMAT_ASTC_10x5] = 8 + 1,
+      [PIPE_FORMAT_ASTC_10x5_SRGB] = 8 + 1,
+      [PIPE_FORMAT_ASTC_10x6] = 9 + 1,
+      [PIPE_FORMAT_ASTC_10x6_SRGB] = 9 + 1,
+      [PIPE_FORMAT_ASTC_10x8] = 10 + 1,
+      [PIPE_FORMAT_ASTC_10x8_SRGB] = 10 + 1,
+      [PIPE_FORMAT_ASTC_10x10] = 11 + 1,
+      [PIPE_FORMAT_ASTC_10x10_SRGB] = 11 + 1,
+      [PIPE_FORMAT_ASTC_12x10] = 12 + 1,
+      [PIPE_FORMAT_ASTC_12x10_SRGB] = 12 + 1,
+      [PIPE_FORMAT_ASTC_12x12] = 13 + 1,
+      [PIPE_FORMAT_ASTC_12x12_SRGB] = 13 + 1,
+      [PIPE_FORMAT_ETC1_RGB8] = 68 + 1,
+      [PIPE_FORMAT_ETC2_RGB8] = 68 + 1,
+      [PIPE_FORMAT_ETC2_SRGB8] = 68 + 1,
+      [PIPE_FORMAT_ETC2_RGBA8] = 69 + 1,
+      [PIPE_FORMAT_ETC2_SRGBA8] = 69 + 1,
+      [PIPE_FORMAT_ETC2_RGB8A1] = 70 + 1,
+      [PIPE_FORMAT_ETC2_SRGB8A1] = 70 + 1,
+      [PIPE_FORMAT_ETC2_R11_UNORM] = 71 + 1,
+      [PIPE_FORMAT_ETC2_R11_SNORM] = 72 + 1,
+      [PIPE_FORMAT_ETC2_RG11_UNORM] = 73 + 1,
+      [PIPE_FORMAT_ETC2_RG11_SNORM] = 74 + 1,
    };
    return (unsigned)format < ARRAY_SIZE(formats) ? formats[format] - 1 : -1;
 }
@@ -958,8 +1078,9 @@ bool pvr_native_encode_texture(uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS],
        (info->array_layers && (!info->twiddled || info->array_layers > PVR_NATIVE_TEXTURE_ARRAY_LAYERS ||
                               info->depth_slices || info->fbc)) ||
        (info->cube && (!info->twiddled || width != height || info->fbc)) ||
-       (info->fbc && (cpp != 4 || (info->mipmapped && info->fbc != PVR_NATIVE_FBC_8X8) ||
-                      !pvr_native_fbc_layout_supported(info->fbc, width, height, pitch) ||
+       (info->fbc && ((cpp != 2 && cpp != 4) ||
+                      (info->mipmapped && info->fbc != PVR_NATIVE_FBC_8X8) ||
+                      !pvr_native_fbc_layout_supported(info->fbc, width, height, pitch, cpp) ||
                       info->twiddled != (info->fbc == PVR_NATIVE_FBC_8X8))) ||
        (!info->twiddled && ((pitch & 3) || pitch % cpp || pitch / cpp < width || pitch / cpp > 32768 ||
                             info->mipmapped || info->base_level || info->levels != 1)) ||
@@ -984,6 +1105,8 @@ bool pvr_native_encode_texture(uint32_t state[PVR_NATIVE_TEXTURE_STATE_DWORDS],
    uint64_t layout = (address << 14) | (UINT64_C(1) << 59);
    if (info->fbc)
       layout |= (uint64_t)(info->fbc == PVR_NATIVE_FBC_16X4 ? 3 : 2) << 54;
+   else if (util_format_is_compressed(info->format))
+      layout |= UINT64_C(1) << 54; /* COMPRESSION_MODE_TPU */
    if (info->twiddled)
       layout |= ((uint64_t)info->base_level << 60) | ((uint64_t)info->mipmapped << 15) | info->levels;
    else
@@ -1080,6 +1203,13 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    unsigned blend_offset = literal_offset;
    if (info->blend_constants)
       literal_offset += PVR_NATIVE_BLEND_CONSTANT_DWORDS;
+   unsigned phase1_offset = literal_offset;
+   literal_offset += info->dual_phase;
+   unsigned bg_tex_offset = literal_offset;
+   if (info->bg_blend_tex) {
+      bg_tex_offset = ALIGN_POT(literal_offset, 4);
+      literal_offset = bg_tex_offset + PVR_NATIVE_TEXTURE_STATE_DWORDS;
+   }
    unsigned tile_dwords = 2 * info->color_layout->tile_count;
    unsigned tile_offset = tile_dwords ? ALIGN_POT(literal_offset, 2) : literal_offset;
    /* Match the compiler's shared-register layout even when spill slots are reserved but unused. */
@@ -1087,6 +1217,13 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    unsigned scratch_offset = spill_offset + info->fragment_spill_dwords;
    literal_offset = scratch_offset + info->fragment_scratch_dwords;
    unsigned fragment_dwords = literal_offset + info->fragment_literal_dwords;
+   unsigned total_fragment_shareds = fragment_dwords + info->fragment_uniform_results;
+   if (info->fragment_preamble &&
+       ((info->fragment_preamble & 3) || !info->fragment_uniform_results ||
+        total_fragment_shareds > 128 ||
+        DIV_ROUND_UP(info->fragment_preamble_temps, 4) >
+           PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_TEMPS_MASK))
+      return false;
    bool extended_fetch = geometry || info->robust_vertex_fetch ||
                          info->vertex_id_register >= 0 || info->instance_id_register >= 0;
    unsigned vertex_inputs = (geometry != NULL) + (info->vertex_id_register >= 0) +
@@ -1098,42 +1235,69 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    bool fetch_ok = extended_fetch ? pvr_native_encode_instanced_fetch(&fetch, info) :
       pvr_native_encode_vertex_fetch(&fetch, info->streams, info->stream_count,
                                       info->vertex_usc, info->vertex_temps);
+   struct pvr_native_pixel_program pixel_program;
    if (!fetch_ok || info->vertex_inputs != vertex_inputs ||
-       !pvr_native_encode_pixel_program(&pds->pixel, info->fragment_usc, info->fragment_temps,
+       !pvr_native_encode_pixel_program(&pixel_program, info->fragment_usc, info->fragment_temps,
                                           info->state + offsetof(struct pvr_native_draw_memory, fragment_shared),
                                           fragment_dwords))
       return false;
-   if (info->sample_rate_full)
-      pds->pixel.shader[1] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_FULL <<
+   if (info->fragment_preamble) {
+      struct pvr_pds_usc_task_control task;
+      pvr_pds_setup_doutu(&task, info->fragment_preamble, info->fragment_preamble_temps,
+                          PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE, false);
+      pixel_program.uniform_data[4] = (uint32_t)task.src0;
+      pixel_program.uniform_data[5] = (uint32_t)(task.src0 >> 32);
+      pixel_program.uniform_code[0] = pvr_pds_inst_encode_dout(0, 0, 2, 0, PVR_ROGUE_PDSINST_DSTDOUT_DOUTD);
+      pixel_program.uniform_code[1] = pvr_pds_inst_encode_dout(0, 1, 0, 2, PVR_ROGUE_PDSINST_DSTDOUT_DOUTU);
+   }
+   static_assert(PVR_NATIVE_SAMPLE_RATE_INSTANCE == PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_INSTANCE &&
+                 PVR_NATIVE_SAMPLE_RATE_SELECTIVE == PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_SELECTIVE &&
+                 PVR_NATIVE_SAMPLE_RATE_FULL == PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_FULL,
+                 "Native sample rate enum must match Rogue DOUTU encoding.");
+   if (info->sample_rate)
+      pixel_program.shader[1] |= (uint32_t)info->sample_rate <<
                              (PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_SHIFT - 32);
+   if (info->dual_phase)
+      pixel_program.shader[1] |=
+         (uint32_t)(PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_DUAL_PHASE_EN >> 32);
+   pds->pixel = pixel_program;
    memcpy(pds->fetch_code, fetch.code, fetch.code_dwords * sizeof(uint32_t));
    memcpy(pds->fetch_data, fetch.data, align(fetch.data_dwords, 4) * sizeof(uint32_t));
-   memset(mem->fragment_shared, 0, fragment_dwords * sizeof(uint32_t));
-   mem->fragment_shared[0] = info->framebuffer_layer;
+   /* Assemble fragment shared registers in cached stack RAM to avoid double
+    * writes to write-combined GPU command memory. */
+   uint32_t frag_shared[PVR_NATIVE_FRAGMENT_SHARED_MAX];
+   memset(frag_shared, 0, fragment_dwords * sizeof(uint32_t));
+   frag_shared[0] = info->framebuffer_layer;
    if (info->depth_range)
-      memcpy(mem->fragment_shared + 1, info->depth_range, 2 * sizeof(float));
+      memcpy(frag_shared + 1, info->depth_range, 2 * sizeof(float));
    if (info->texture)
-      memcpy(mem->fragment_shared + PVR_NATIVE_TEXTURE_SHARED, info->texture,
+      memcpy(frag_shared + PVR_NATIVE_TEXTURE_SHARED, info->texture,
              info->texture_slots * PVR_NATIVE_TEXTURE_STATE_DWORDS * sizeof(uint32_t));
    if (info->fragment_constant_dwords)
-      memcpy(mem->fragment_shared + constant_base, info->fragment_constants,
+      memcpy(frag_shared + constant_base, info->fragment_constants,
              info->fragment_constant_dwords * sizeof(uint32_t));
    if (info->reads_front_face)
-      mem->fragment_shared[front_face_offset] = info->front_face_op;
+      frag_shared[front_face_offset] = info->front_face_op;
    if (info->blend_constants)
-      memcpy(mem->fragment_shared + blend_offset, info->blend_constants,
+      memcpy(frag_shared + blend_offset, info->blend_constants,
              PVR_NATIVE_BLEND_CONSTANT_DWORDS * sizeof(float));
+   if (info->dual_phase)
+      frag_shared[phase1_offset] = info->fragment_phase1_usc >> 2;
+   if (info->bg_blend_tex)
+      memcpy(frag_shared + bg_tex_offset, info->bg_blend_tex,
+             PVR_NATIVE_TEXTURE_STATE_DWORDS * sizeof(uint32_t));
    if (tile_dwords)
-      memcpy(mem->fragment_shared + tile_offset, info->tile_addresses, tile_dwords * sizeof(uint32_t));
+      memcpy(frag_shared + tile_offset, info->tile_addresses, tile_dwords * sizeof(uint32_t));
    if (info->fragment_spill_dwords)
-      memcpy(mem->fragment_shared + spill_offset, info->fragment_spill,
+      memcpy(frag_shared + spill_offset, info->fragment_spill,
              info->fragment_spill_dwords * sizeof(uint32_t));
    if (info->fragment_scratch_dwords)
-      memcpy(mem->fragment_shared + scratch_offset, info->fragment_scratch,
+      memcpy(frag_shared + scratch_offset, info->fragment_scratch,
              info->fragment_scratch_dwords * sizeof(uint32_t));
    if (info->fragment_literal_dwords)
-      memcpy(mem->fragment_shared + literal_offset, info->fragment_literals,
+      memcpy(frag_shared + literal_offset, info->fragment_literals,
              info->fragment_literal_dwords * sizeof(uint32_t));
+   memcpy(mem->fragment_shared, frag_shared, fragment_dwords * sizeof(uint32_t));
    /* Build the commands in cached memory because several words are edited
     * after they are first written. Copy them once they are complete. */
    uint32_t commands[ARRAY_SIZE(mem->vdm)];
@@ -1152,11 +1316,15 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       /* The encoder edits earlier words. Reading them back from the
        * write-combined GPU mapping would stall on every draw. */
       struct pvr_native_varying program;
-      if (!pvr_native_encode_varying(&program, &info->varying))
+      unsigned used = pvr_native_encode_varying_words(&program, &info->varying);
+      if (!used)
          return false;
       if (info->depth_range && info->depth_bias && info->varying.z)
          program.words[0] |= 1u << 27; /* DOUTI_SRC.depthbias for Z. */
-      pds->varying = program;
+      unsigned copy_words = MIN2(align(used, 4), (unsigned)ARRAY_SIZE(program.words));
+      for (unsigned w = used; w < copy_words; w++)
+         program.words[w] = 0;
+      memcpy(pds->varying.words, program.words, copy_words * sizeof(uint32_t));
       varying = info->pds_offset + offsetof(struct pvr_native_draw_pds, varying);
    }
    const uint32_t pixel = info->pds_offset + offsetof(struct pvr_native_draw_pds, pixel);
@@ -1172,7 +1340,9 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       memcpy(ppp.scissor, info->scissor, sizeof(ppp.scissor));
    assert(info->scissor_index <= UINT16_MAX);
    ppp.draw[4] = info->scissor_index; /* ISPDBSC.scindex, dbindex stays zero. */
-   ppp.draw[8] = (ppp.draw[8] & 0x007fffff) | (((fragment_dwords + 15) / 16) << 23);
+   if (info->fragment_preamble)
+      ppp.draw[7] = (ppp.draw[7] & 0x007fffffu) | (2u << 23); /* Two uniform data units (DOUTD + DOUTU). */
+   ppp.draw[8] = (ppp.draw[8] & 0x007fffff) | (((total_fragment_shareds + 15) / 16) << 23);
    if (info->depth_state || (info->depth && !info->stencil_state)) {
       /* A standalone draw with no explicit state defaults to LESS and writes. */
       const struct pvr_native_depth_state *depth = info->depth_state;
@@ -1207,6 +1377,34 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       ppp.draw[2] |= 1u << 24; /* ISPA: translucent pass reads tile color. */
    if (info->triangle_merge)
       ppp.draw[8] &= ~(1u << 14);
+   streams->frag_ppp_words = 0;
+   if (streams->frag_shared_out && info->fragment_constant_dwords &&
+       !geometry && !info->xfb && !info->depth_range &&
+       !info->framebuffer_layer && !tile_dwords && !info->fragment_spill_dwords &&
+       !info->fragment_scratch_dwords &&
+       fragment_dwords <= PVR_NATIVE_FRAGMENT_FAST_SHARED_DWORDS) {
+      /* Capture PDS words before two-sided stencil can shift ppp.draw[4..]. */
+      streams->frag_ppp_pds[0] = (1u << 6) | (has_varying ? (1u << 7) : 0) | (1u << 9);
+      streams->frag_ppp_pds[1] = ppp.draw[5];
+      streams->frag_ppp_pds[2] = ppp.draw[6];
+      streams->frag_ppp_pds[3] = ppp.draw[7];
+      streams->frag_ppp_pds[4] = ppp.draw[8];
+      if (has_varying) {
+         streams->frag_ppp_pds[5] = ppp.draw[9];
+         streams->frag_ppp_words = 7;
+      } else {
+         streams->frag_ppp_words = 6;
+      }
+      streams->frag_shared_dwords = fragment_dwords;
+      streams->frag_constant_base = constant_base;
+      streams->has_frag_preamble = info->fragment_preamble != 0;
+      if (info->fragment_preamble) {
+         streams->frag_preamble_task[0] = pixel_program.uniform_data[4];
+         streams->frag_preamble_task[1] = pixel_program.uniform_data[5];
+      }
+      if (streams->frag_shared_out)
+         memcpy(streams->frag_shared_out, frag_shared, fragment_dwords * sizeof(uint32_t));
+   }
    if (info->viewport) {
       const struct pvr_native_viewport *vp = info->viewport;
       if (vp->cull > 2)
@@ -1334,9 +1532,11 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    if (info->continues_render)
       return true;
 
-   unsigned background_dwords = info->background_texture ? info->background_dwords : 1;
+   unsigned background_dwords = info->background_texture ? info->background_dwords :
+      (info->clear_background_usc ? info->clear_background_dwords : 1);
+   struct pvr_native_pixel_program bg_program;
    if (background_dwords > ARRAY_SIZE(mem->background) || info->background_temps > 15 * 4 ||
-       !pvr_native_encode_pixel_program(&pds->background, info->background_usc, info->background_temps,
+       !pvr_native_encode_pixel_program(&bg_program, info->background_usc, info->background_temps,
                                           info->state + offsetof(struct pvr_native_draw_memory, background),
                                           background_dwords))
       return false;
@@ -1348,16 +1548,20 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       for (unsigned i = 1; !color->address && i < PVR_NATIVE_COLOR_ATTACHMENTS; i++)
          color = &info->colors[i];
       if (!pvr_native_encode_render_eot(eot_code, pds->eot, info->depth_only ? 0 : color->address,
-                                        color->format, info->eot_usc))
+                                        color->format, color->f16_unorm8, info->eot_usc))
          return false;
    }
-   if (info->background_texture && info->samples > 1)
-      pds->background.shader[1] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_FULL <<
-                                  (PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_SHIFT - 32);
+   if (info->background_texture && info->color_layout->physical_ms_mask)
+      bg_program.shader[1] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SAMPLE_RATE_FULL <<
+                              (PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_SHIFT - 32);
+   pds->background = bg_program;
    if (info->background_texture) {
       memcpy(mem->background, info->background_texture, background_dwords * sizeof(mem->background[0]));
    } else {
-      pvr_native_upload_background_shader(background_code);
+      if (info->clear_background_usc && info->clear_background_size)
+         memcpy(background_code, info->clear_background_usc, info->clear_background_size);
+      else
+         pvr_native_upload_background_shader(background_code);
       memcpy(mem->background, info->clear_color, sizeof(info->clear_color));
    }
    uint32_t background = info->pds_offset + offsetof(struct pvr_native_draw_pds, background);
@@ -1371,6 +1575,7 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
       .depth_format = info->depth_format,
       .visibility = info->visibility,
       .load_depth = info->load_depth,
+      .load_stencil = info->load_stencil,
       .compressed_depth = info->compressed_depth,
       .preserve_empty_tiles = info->background_texture && !info->depth,
       .depth_only = info->depth_only,
@@ -1392,9 +1597,11 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
    if (info->z_only_render)
       streams->partial_fragment[8] |= PVR_NATIVE_ZLS_ONLY_RENDER;
    memcpy(streams->fragment, streams->partial_fragment, sizeof(streams->fragment));
-   if (!info->background_texture) {
-      /* A constant clear can initialize the tile output directly.
-       * A load still needs the background texture program.
+   if (!info->background_texture && !info->mrt_eot) {
+      /* A constant clear can initialize a single-attachment tile directly via
+       * CR_USC_CLEAR_REGISTER. A load needs the background texture program, and
+       * MRT keeps enablebgtag so the clear background shader initializes every
+       * output register even when a draw only writes a subset of attachments.
        */
       memcpy(&streams->fragment[76], info->clear_color, sizeof(info->clear_color));
       streams->fragment[86] &= ~(1u << 9); /* CR_ISP_BGOBJVALS.enablebgtag */

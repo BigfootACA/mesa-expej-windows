@@ -421,10 +421,15 @@ pvr_native_cdm_encode(const struct pvr_native_cdm *cdm, const struct pvr_device_
       .max_instances = ROGUE_MAX_INSTANCES_PER_TASK, .unified_dwords = data->common.vtxins,
       .shared_dwords = data->common.coeffs + shareds, .usc_dependency = shareds != 0,
    };
-   if (data->cs.global_shmem_bytes && local_size > ROGUE_MAX_INSTANCES_PER_TASK) {
-      /* Reserve the common store for one multi-slot workgroup per cluster,
-       * so simultaneously resident workgroups never alias the spill buffer.
-       */
+   if (data->cs.global_shmem_pool_slots > 0) {
+      const uint32_t common_store_dwords =
+         PVR_GET_FEATURE_VALUE(info, common_store_size_in_dwords,
+                               (uint32_t)data->cs.local_mem_dwords);
+      const uint32_t max_wgs = MAX2(1U, data->cs.global_shmem_pool_slots / 2U);
+      const uint32_t min_pool_coeffs =
+         MIN2(data->cs.local_mem_dwords, DIV_ROUND_UP(common_store_dwords, max_wgs));
+      user.shared_dwords = MAX2(user.shared_dwords, min_pool_coeffs);
+   } else if (data->cs.global_shmem_bytes && local_size > ROGUE_MAX_INSTANCES_PER_TASK) {
       user.shared_dwords = data->cs.local_mem_dwords;
    }
    if (!cdm_shader_task(cdm, info, &program, 6, &user))

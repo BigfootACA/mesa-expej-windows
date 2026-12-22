@@ -549,6 +549,198 @@ fetch_in_bounds(nir_builder *b, nir_tex_instr *tex, nir_def *state, nir_def *met
  * fractional clamp can itself cause an endpoint sample to blend two mips.
  */
 static nir_def *
+native_shadow_lerp(nir_builder *b, nir_def *a, nir_def *c, nir_def *t)
+{
+   return nir_fadd(b,
+                   nir_fmul(b, a, nir_fadd_imm(b, nir_fneg(b, t), 1.0f)),
+                   nir_fmul(b, c, t));
+}
+
+static nir_def *
+native_shadow_compare(nir_builder *b,
+                      nir_def *ref,
+                      nir_def *depth,
+                      enum compare_func func)
+{
+   nir_def *pass;
+   switch (func) {
+   case COMPARE_FUNC_LESS: pass = nir_flt(b, ref, depth); break;
+   case COMPARE_FUNC_EQUAL: pass = nir_feq(b, ref, depth); break;
+   case COMPARE_FUNC_LEQUAL: pass = nir_fge(b, depth, ref); break;
+   case COMPARE_FUNC_GREATER: pass = nir_flt(b, depth, ref); break;
+   case COMPARE_FUNC_NOTEQUAL: pass = nir_fneu(b, ref, depth); break;
+   case COMPARE_FUNC_GEQUAL: pass = nir_fge(b, ref, depth); break;
+   case COMPARE_FUNC_NEVER: pass = nir_imm_false(b); break;
+   default: pass = nir_imm_true(b); break;
+   }
+   return nir_b2f32(b, pass);
+}
+
+static nir_def *
+native_shadow_sample_level(nir_builder *b,
+                           const pco_smp_params *base,
+                           nir_def *point_smp,
+                           nir_def *linear_smp,
+                           nir_def *level,
+                           nir_def *bias,
+                           nir_def *ref,
+                           enum compare_func func,
+                           bool linear,
+                           bool use_1d)
+{
+   pco_smp_params p = *base;
+   p.lod_bias = NULL;
+   p.lod_ddx = NULL;
+   p.lod_ddy = NULL;
+   p.lod_replace = nir_fsub(b, level, bias);
+   p.sample_coeffs = false;
+   p.sample_raw = false;
+   if (!linear) {
+      p.smp_state = point_smp;
+      p.sample_components = 4;
+      nir_def *s = &pco_emit_nir_smp(b, &p)->def;
+      return native_shadow_compare(b, ref, nir_channel(b, s, 0), func);
+   }
+
+   p.smp_state = linear_smp;
+   p.sample_components = 0;
+   p.sample_coeffs = true;
+   nir_def *coeffs = &pco_emit_nir_smp(b, &p)->def;
+   nir_def *uf = nir_fmul_imm(b, nir_channel(b, coeffs, ROGUE_SMP_COEFF_UFRAC),
+                              255.0f / 256.0f);
+   nir_def *vf = nir_fmul_imm(b, nir_channel(b, coeffs, ROGUE_SMP_COEFF_VFRAC),
+                              255.0f / 256.0f);
+
+   p.sample_coeffs = false;
+   p.sample_raw = true;
+   nir_def *raw = &pco_emit_nir_smp(b, &p)->def;
+   nir_def *d = nir_vec4(b,
+                         nir_channel(b, raw, 0),
+                         nir_channel(b, raw, 4),
+                         nir_channel(b, raw, 8),
+                         nir_channel(b, raw, 12));
+   nir_def *c = native_shadow_compare(b, nir_replicate(b, ref, 4), d, func);
+   nir_def *c0 = native_shadow_lerp(b, nir_channel(b, c, 0), nir_channel(b, c, 1), uf);
+   if (use_1d)
+      return c0;
+   nir_def *c1 = native_shadow_lerp(b, nir_channel(b, c, 2), nir_channel(b, c, 3), uf);
+   return native_shadow_lerp(b, c0, c1, vf);
+}
+
+static nir_def *
+lower_native_shadow_pcf(nir_builder *b,
+                        const nir_tex_instr *tex,
+                        const pco_smp_params *params,
+                        nir_def *point_smp,
+                        nir_def *linear_smp,
+                        nir_def *comparator)
+{
+   const uint32_t flags = tex->backend_flags;
+   const enum compare_func func =
+      (flags & PCO_TEX_SHADOW_FUNC_MASK) >> PCO_TEX_SHADOW_FUNC_SHIFT;
+   if (func == COMPARE_FUNC_NEVER || func == COMPARE_FUNC_ALWAYS) {
+      nir_def *v = nir_imm_float(b, func == COMPARE_FUNC_ALWAYS ? 1.0f : 0.0f);
+      return nir_replicate(b, v, tex->def.num_components);
+   }
+
+   const bool min_lin = flags & PCO_TEX_SHADOW_PCF_MIN_LINEAR;
+   const bool mag_lin = flags & PCO_TEX_SHADOW_PCF_MAG_LINEAR;
+   const bool mip_lin = flags & PCO_TEX_SHADOW_PCF_MIP_LINEAR;
+   const bool mipmap = flags & PCO_TEX_SHADOW_PCF_MIPMAP;
+   const bool use_1d = tex->sampler_dim == GLSL_SAMPLER_DIM_1D;
+   nir_def *ref = (flags & PCO_TEX_SHADOW_PCF_FLOAT) ? comparator : nir_fsat(b, comparator);
+
+   nir_def *word0 = nir_channel(b, linear_smp, 0);
+   nir_def *word1 = nir_channel(b, linear_smp, 1);
+   nir_def *fixed_bias = nir_iadd_imm(b, nir_iand_imm(b, word0, 0x1fff), -4095);
+   nir_def *min_fixed = nir_iand_imm(b, nir_ushr_imm(b, word0, 13), 0x3ff);
+   nir_def *max_fixed = nir_ior(b, nir_ushr_imm(b, word0, 23),
+                                nir_ishl_imm(b, nir_iand_imm(b, word1, 1), 9));
+   nir_def *bias = nir_fmul_imm(b, nir_i2f32(b, fixed_bias), 1.0f / 256.0f);
+   nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, min_fixed), 1.0f / 64.0f);
+   nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, max_fixed), 1.0f / 64.0f);
+
+   pco_smp_params lvl_base = *params;
+   if (lvl_base.proj) {
+      nir_def *proj = nir_replicate(b, lvl_base.proj, lvl_base.coords->num_components);
+      lvl_base.coords = nir_fdiv(b, lvl_base.coords, proj);
+      lvl_base.proj = NULL;
+   }
+
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *res;
+   if (!mipmap && min_lin == mag_lin) {
+      res = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                       zero, bias, ref, func, min_lin, use_1d);
+   } else {
+      nir_def *lod_pre;
+      if (params->lod_replace) {
+         lod_pre = nir_fadd(b, params->lod_replace, bias);
+      } else {
+         pco_smp_params footprint = *params;
+         footprint.smp_state = linear_smp;
+         footprint.sample_coeffs = true;
+         footprint.sample_raw = false;
+         footprint.sample_components = 0;
+         nir_def *fc = &pco_emit_nir_smp(b, &footprint)->def;
+         nir_def *whole = nir_channel(b, fc, ROGUE_SMP_COEFF_LOD_DVAL_PRE_CLAMP);
+         nir_def *frac = nir_channel(b, fc, ROGUE_SMP_COEFF_TFRAC_PRE_CLAMP);
+         whole = nir_fadd_imm(b, nir_fround_even(b, nir_fmul_imm(b, whole, 255.0f)), -128.0f);
+         frac = nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, frac, 255.0f)),
+                             1.0f / 256.0f);
+         lod_pre = nir_fadd(b, whole, frac);
+      }
+
+      nir_def *lod = nir_fclamp(b, lod_pre, min_lod, max_lod);
+      const float crossover =
+         (flags & PCO_TEX_SHADOW_PCF_LEGACY_CROSSOVER) ? 0.5f : 0.0f;
+      nir_def *is_mag = nir_fge(b, nir_imm_float(b, crossover),
+                                nir_fmax(b, lod_pre, min_lod));
+
+      if (!mipmap) {
+         nir_def *s_mag = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                     zero, bias, ref, func, mag_lin, use_1d);
+         nir_def *s_min = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                     zero, bias, ref, func, min_lin, use_1d);
+         res = nir_bcsel(b, is_mag, s_mag, s_min);
+      } else if (!mip_lin) {
+         nir_def *d = nir_fmax(b,
+                               nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1.0f),
+                               zero);
+         if (min_lin == mag_lin) {
+            res = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                             d, bias, ref, func, min_lin, use_1d);
+         } else {
+            nir_def *s_mag = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                        d, bias, ref, func, mag_lin, use_1d);
+            nir_def *s_min = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                        d, bias, ref, func, min_lin, use_1d);
+            res = nir_bcsel(b, is_mag, s_mag, s_min);
+         }
+      } else {
+         nir_def *d0 = nir_ffloor(b, lod);
+         nir_def *tf = nir_fsub(b, lod, d0);
+         nir_def *d1 = nir_fadd_imm(b, d0, 1.0f);
+         nir_def *s0 = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                  d0, bias, ref, func, min_lin, use_1d);
+         nir_def *s1 = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                  d1, bias, ref, func, min_lin, use_1d);
+         nir_def *min_res = nir_bcsel(b, nir_flt(b, zero, tf),
+                                      native_shadow_lerp(b, s0, s1, tf), s0);
+         if (mag_lin == min_lin) {
+            res = nir_bcsel(b, is_mag, s0, min_res);
+         } else {
+            nir_def *mag_res = native_shadow_sample_level(b, &lvl_base, point_smp, linear_smp,
+                                                          d0, bias, ref, func, mag_lin, use_1d);
+            res = nir_bcsel(b, is_mag, mag_res, min_res);
+         }
+      }
+   }
+
+   return nir_replicate(b, res, tex->def.num_components);
+}
+
+static nir_def *
 lower_native_biased_mip_filter(nir_builder *b,
                                pco_smp_params *params,
                                bool implicit_lod)
@@ -972,6 +1164,21 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_texop_txl: {
       params.sample_components = tex->def.num_components;
       if (data->common.native_texture_fetch &&
+          (tex->backend_flags & PCO_TEX_SHADOW_PCF_MASK)) {
+         nir_def *point_smp = NULL;
+         if (!(tex->backend_flags & PCO_TEX_SHADOW_PCF_MIN_LINEAR) ||
+             !(tex->backend_flags & PCO_TEX_SHADOW_PCF_MAG_LINEAR)) {
+            point_smp = nir_load_smp_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               smp_elem,
+                                               .desc_set = smp_desc_set,
+                                               .binding = smp_binding,
+                                               .flags = 0);
+         }
+         result = lower_native_shadow_pcf(b, tex, &params, point_smp, smp_state, comparator);
+         break;
+      }
+      if (data->common.native_texture_fetch &&
           !(tex->backend_flags & PCO_TEX_ZERO_LOD_BIAS) &&
           ((tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT) ||
            (tex->op == nir_texop_txl && b->shader->info.stage == MESA_SHADER_VERTEX)) &&
@@ -1022,7 +1229,7 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
       UNREACHABLE("");
    }
 
-   if (tex->is_shadow) {
+   if (tex->is_shadow && !(tex->backend_flags & PCO_TEX_SHADOW_PCF_MASK)) {
       nir_def *compare_op =
          nir_load_smp_meta_pco(b,
                                1,

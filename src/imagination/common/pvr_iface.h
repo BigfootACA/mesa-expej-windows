@@ -303,6 +303,67 @@ enum pvr_xfb_vertex_count_ref_id {
    PVR_XFB_VERTEX_COUNT_REF_ID_OUTPUT_COUNT_BUFFER_ST_SRC0,
 };
 
+/* PDSC draw indirect count guard patch IDs */
+enum pvr_draw_indirect_count_patch_id {
+   /** Patch ID for count dword select within the 16-byte aligned load */
+   PVR_DRAW_INDIRECT_COUNT_PATCH_ID_COUNT_DWORD_SELECT,
+
+   /** Patch ID for draw index + 1 (64-bit) compared against draw count */
+   PVR_DRAW_INDIRECT_COUNT_PATCH_ID_DRAW_INDEX_PLUS_1,
+
+   /** Patch ID for count buffer load source 0 */
+   PVR_DRAW_INDIRECT_COUNT_PATCH_ID_COUNT_LD_SRC0,
+
+   /** Patch ID for zeroing index/instance count store source 0 */
+   PVR_DRAW_INDIRECT_COUNT_PATCH_ID_ZERO_ST_SRC0,
+
+   /** Patch ID for flushing the updated VDM block load source 0 */
+   PVR_DRAW_INDIRECT_COUNT_PATCH_ID_FLUSH_LD_SRC0,
+};
+
+/* PDSC draw indirect count guard reference IDs */
+enum pvr_draw_indirect_count_ref_id {
+   /** Ref ID for count buffer load destination */
+   PVR_DRAW_INDIRECT_COUNT_REF_ID_COUNT_LD_DEST,
+
+   /** Ref ID for zero store source */
+   PVR_DRAW_INDIRECT_COUNT_REF_ID_ZERO_ST_SRC0,
+
+   /** Ref ID for flush load destination */
+   PVR_DRAW_INDIRECT_COUNT_REF_ID_FLUSH_LD_DEST,
+};
+
+/* PDSC O(1) GPU-looping draw indirect count patch IDs */
+enum pvr_draw_indirect_loop_patch_id {
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_COUNT_LD_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_STATE_LD_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_STATE_ST_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_STATE_FLUSH_LD_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_COUNT_DWORD_SELECT,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_MAX_DRAW_COUNT,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_ARG_BASE,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_ARG_STRIDE,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_ARG_LD_FLAGS,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_ARG_LD_FLAGS_C2,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_IDX_BASE,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_IDX_STRIDE,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_IDX_HEADER,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_VDM_RET_WORD,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_VDM_ST_DRAW_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_VDM_ST_RET_SRC0,
+   PVR_DRAW_INDIRECT_LOOP_PATCH_ID_VDM_FLUSH_LD_SRC0,
+};
+
+/* PDSC O(1) GPU-looping draw indirect count reference IDs */
+enum pvr_draw_indirect_loop_ref_id {
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_COUNT_LD_DEST,
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_ARG_LD_DEST,
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_STATE_LD_DEST,
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_STATE_ST_SRC,
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_VDM_OUT_SRC,
+   PVR_DRAW_INDIRECT_LOOP_REF_ID_FLUSH_LD_DEST,
+};
+
 /* PDSC XFB query begin patch IDs */
 enum pvr_xfb_query_begin_patch_id {
    /** Patch ID for query availability store source 0 */

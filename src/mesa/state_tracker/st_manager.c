@@ -223,6 +223,7 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
    uint width, height;
    unsigned i;
    bool changed = false;
+   bool props_changed = false;
    int32_t new_stamp;
 
    new_stamp = p_atomic_read(&stfb->drawable->stamp);
@@ -268,6 +269,19 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
       }
 
       u_surface_default_template(&surf_tmpl, textures[i]);
+      if (!rb->texture ||
+          rb->Width != pipe_surface_width(&surf_tmpl) ||
+          rb->Height != pipe_surface_height(&surf_tmpl) ||
+          rb->surface.format != surf_tmpl.format ||
+          rb->surface.nr_samples != surf_tmpl.nr_samples ||
+          rb->surface.first_layer != surf_tmpl.first_layer ||
+          rb->surface.last_layer != surf_tmpl.last_layer ||
+          rb->surface.level != surf_tmpl.level ||
+          rb->texture->format != textures[i]->format ||
+          rb->texture->nr_samples != textures[i]->nr_samples ||
+          rb->texture->nr_storage_samples != textures[i]->nr_storage_samples ||
+          rb->texture->target != textures[i]->target)
+         props_changed = true;
       st_set_ws_renderbuffer_surface(rb, &surf_tmpl);
 
       changed = true;
@@ -278,15 +292,33 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
       pipe_resource_reference(&textures[i], NULL);
    }
 
-   changed |= resolve != stfb->resolve;
+   if (resolve != stfb->resolve) {
+      changed = true;
+      props_changed = true;
+   }
    /* ref is removed here */
    pipe_resource_reference(&stfb->resolve, NULL);
    /* ref is taken here */
    stfb->resolve = resolve;
 
+   if (width != stfb->Width || height != stfb->Height)
+      props_changed = true;
+
    if (changed) {
+      int32_t old_stamp = stfb->stamp;
       ++stfb->stamp;
-      _mesa_resize_framebuffer(st->ctx, stfb, width, height);
+      if (props_changed) {
+         _mesa_resize_framebuffer(st->ctx, stfb, width, height);
+      } else {
+         /* Pure swapchain buffer rotation with identical size, format, samples
+          * and layers: keep stfb->stamp bumped for any other bound context,
+          * while letting this context bind the new surface without triggering
+          * redundant _NEW_BUFFERS / rasterizer / blend / DSA re-validation. */
+         if (stfb == st->ctx->DrawBuffer && st->draw_stamp == old_stamp)
+            st->draw_stamp = stfb->stamp;
+         if (stfb == st->ctx->ReadBuffer && st->read_stamp == old_stamp)
+            st->read_stamp = stfb->stamp;
+      }
    }
 }
 

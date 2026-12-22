@@ -244,6 +244,10 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
        pdevice->formats.formats[format].bind != 0) {
+      if (util_format_description(format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+          !PVR_HAS_FEATURE(&pdevice->dev_info, astc)) {
+         return NULL;
+      }
       return &pdevice->formats.formats[format];
    }
 
@@ -254,54 +258,12 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    return NULL;
 }
 
-VkFormat pvr_bc_emul_backing_format(VkFormat vk_format)
-{
-   switch (vk_format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-      return VK_FORMAT_R8G8B8A8_UNORM;
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      return VK_FORMAT_R8G8B8A8_SRGB;
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-      return VK_FORMAT_R8_UNORM;
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-      return VK_FORMAT_R8_SNORM;
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-      return VK_FORMAT_R8G8_UNORM;
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-      return VK_FORMAT_R8G8_SNORM;
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-      return VK_FORMAT_R16G16B16A16_SFLOAT;
-   default:
-      return VK_FORMAT_UNDEFINED;
-   }
-}
-
 static VkFormatFeatureFlags2
 pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
                                VkImageTiling vk_tiling)
 {
    VkFormatFeatureFlags2 flags = 0;
-
-   if (pvr_bc_emul_backing_format(vk_format) != VK_FORMAT_UNDEFINED) {
-      if (vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
-         return VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
-                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
-      }
-      return 0;
-   }
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)

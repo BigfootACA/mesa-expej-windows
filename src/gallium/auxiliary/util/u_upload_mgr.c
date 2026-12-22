@@ -54,6 +54,8 @@ struct u_upload_mgr {
    unsigned buffer_size; /* Same as buffer->width0. */
    unsigned offset; /* Aligned offset to the upload buffer, pointing
                      * at the first unused byte. */
+   unsigned flush_offset; /* End of the range already flushed for non-coherent
+                           * persistent mappings. */
 };
 
 
@@ -107,6 +109,8 @@ u_upload_clone(struct pipe_context *pipe, struct u_upload_mgr *upload)
                                                  upload->flags);
    if (!upload->map_persistent && result->map_persistent)
       u_upload_disable_persistent(result);
+   else if (upload->map_persistent && !(upload->map_flags & PIPE_MAP_COHERENT))
+      u_upload_disable_coherent(result);
 
    return result;
 }
@@ -119,17 +123,38 @@ u_upload_disable_persistent(struct u_upload_mgr *upload)
    upload->map_flags |= PIPE_MAP_FLUSH_EXPLICIT;
 }
 
+void
+u_upload_disable_coherent(struct u_upload_mgr *upload)
+{
+   if (upload->map_persistent) {
+      upload->map_flags &= ~PIPE_MAP_COHERENT;
+      upload->map_flags |= PIPE_MAP_FLUSH_EXPLICIT;
+   }
+}
+
 static void
 upload_unmap_internal(struct u_upload_mgr *upload, bool destroying)
 {
-   if ((!destroying && upload->map_persistent) || !upload->transfer)
+   if (!upload->transfer)
       return;
 
-   struct pipe_box *box = &upload->transfer->box;
+   if (upload->map_persistent) {
+      if (!(upload->map_flags & PIPE_MAP_COHERENT) &&
+          upload->offset > upload->flush_offset) {
+         pipe_buffer_flush_mapped_range(upload->pipe, upload->transfer,
+                                        upload->flush_offset,
+                                        upload->offset - upload->flush_offset);
+         upload->flush_offset = upload->offset;
+      }
+      if (!destroying)
+         return;
+   } else {
+      struct pipe_box *box = &upload->transfer->box;
 
-   if (!upload->map_persistent && (int) upload->offset > box->x) {
-      pipe_buffer_flush_mapped_range(upload->pipe, upload->transfer,
-                                     box->x, upload->offset - box->x);
+      if ((int) upload->offset > box->x) {
+         pipe_buffer_flush_mapped_range(upload->pipe, upload->transfer,
+                                        box->x, upload->offset - box->x);
+      }
    }
 
    pipe_buffer_unmap(upload->pipe, upload->transfer);
@@ -192,8 +217,9 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
    buffer.array_size = 1;
 
    if (upload->map_persistent) {
-      buffer.flags |= PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
-                      PIPE_RESOURCE_FLAG_MAP_COHERENT;
+      buffer.flags |= PIPE_RESOURCE_FLAG_MAP_PERSISTENT;
+      if (upload->map_flags & PIPE_MAP_COHERENT)
+         buffer.flags |= PIPE_RESOURCE_FLAG_MAP_COHERENT;
    }
 
    upload->buffer = screen->resource_create(screen, &buffer);
@@ -212,6 +238,7 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
 
    upload->buffer_size = size;
    upload->offset = 0;
+   upload->flush_offset = 0;
    return size;
 }
 

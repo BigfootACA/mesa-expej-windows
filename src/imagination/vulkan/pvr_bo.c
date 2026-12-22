@@ -382,8 +382,13 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
          device->csb_bo_cache.hits++;
          pvr_bo->ref_count = 1;
          simple_mtx_unlock(&device->csb_bo_cache.mutex);
-         /* Preserve newly allocated storage, including parser guard bytes. */
-         memset(pvr_bo->bo->map, 0, pvr_bo->bo->size);
+         /* Zero only the previously written stream bytes plus guard padding. */
+         const uint32_t zero_bytes =
+            MIN2((uint32_t)pvr_bo->bo->size,
+                 ALIGN_POT(pvr_bo->csb_dirty_bytes + 64U, 64U));
+         if (zero_bytes)
+            memset(pvr_bo->bo->map, 0, zero_bytes);
+         pvr_bo->csb_dirty_bytes = 0;
          *pvr_bo_out = pvr_bo;
          return VK_SUCCESS;
       }
@@ -398,6 +403,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    }
 
    pvr_bo->ref_count = 1;
+   pvr_bo->csb_dirty_bytes = 0;
    pvr_bo->cache_csb = cache_csb;
 
    result = device->ws->ops->buffer_create(device->ws,
@@ -581,7 +587,9 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 {
    pvr_bo_free(allocator->device, allocator->bo);
-   pvr_bo_free(allocator->device, allocator->bo_cached);
+   for (uint32_t i = 0; i < allocator->bo_cached_count; i++)
+      pvr_bo_free(allocator->device, allocator->bo_cached[i]);
+   allocator->bo_cached_count = 0;
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -665,15 +673,20 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
 
    alloc_size = MAX2(aligned_size, ALIGN_POT(allocator->default_size, align));
 
-   if (allocator->bo_cached) {
-      struct pvr_winsys_bo *bo_cached = allocator->bo_cached->bo;
-
-      if (alloc_size <= bo_cached->size)
-         allocator->bo = allocator->bo_cached;
-      else
-         pvr_bo_free(allocator->device, allocator->bo_cached);
-
-      allocator->bo_cached = NULL;
+   if (allocator->bo_cached_count) {
+      int best = -1;
+      for (uint32_t i = 0; i < allocator->bo_cached_count; i++) {
+         struct pvr_bo *cand = allocator->bo_cached[i];
+         if (cand->bo->size >= alloc_size &&
+             (best < 0 || cand->bo->size < allocator->bo_cached[best]->bo->size))
+            best = (int)i;
+      }
+      if (best >= 0) {
+         allocator->bo = allocator->bo_cached[best];
+         allocator->bo_cached[best] =
+            allocator->bo_cached[--allocator->bo_cached_count];
+         allocator->bo_cached[allocator->bo_cached_count] = NULL;
+      }
    }
 
    if (!allocator->bo) {
@@ -722,8 +735,12 @@ void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
    simple_mtx_lock(&suballoc_bo->allocator->mtx);
 
    if (p_atomic_read(&suballoc_bo->bo->ref_count) == 1 &&
-       !suballoc_bo->allocator->bo_cached) {
-      suballoc_bo->allocator->bo_cached = suballoc_bo->bo;
+       suballoc_bo->allocator->bo_cached_count <
+          PVR_SUBALLOCATOR_MAX_CACHED_BOS &&
+       suballoc_bo->bo->bo->size <=
+          (uint64_t)suballoc_bo->allocator->default_size * 4U) {
+      suballoc_bo->allocator->bo_cached[suballoc_bo->allocator->bo_cached_count++] =
+         suballoc_bo->bo;
    } else {
       pvr_bo_free(suballoc_bo->allocator->device, suballoc_bo->bo);
    }

@@ -34,6 +34,16 @@
 #define PCO_TEX_USE_LINEAR_SAMPLER (1u << 0)
 /* The bound sampler is known to have no LOD bias. */
 #define PCO_TEX_ZERO_LOD_BIAS (1u << 1)
+/* Lower native GL filtered shadow sampling to compare-then-filter PCF. */
+#define PCO_TEX_SHADOW_PCF_MIN_LINEAR (1u << 2)
+#define PCO_TEX_SHADOW_PCF_MAG_LINEAR (1u << 3)
+#define PCO_TEX_SHADOW_PCF_MIP_LINEAR (1u << 4)
+#define PCO_TEX_SHADOW_PCF_MIPMAP     (1u << 5)
+#define PCO_TEX_SHADOW_PCF_MASK       (0xfu << 2)
+#define PCO_TEX_SHADOW_FUNC_SHIFT     6
+#define PCO_TEX_SHADOW_FUNC_MASK      (0x7u << PCO_TEX_SHADOW_FUNC_SHIFT)
+#define PCO_TEX_SHADOW_PCF_FLOAT      (1u << 9)
+#define PCO_TEX_SHADOW_PCF_LEGACY_CROSSOVER (1u << 10)
 
 /* Standard raster sample locations, with x in the low nibble and y in the
  * high nibble of each sample byte. Coordinates are in sixteenths of a pixel.
@@ -101,6 +111,11 @@ enum pco_front_face_op {
    PCO_FRONT_FACE_OP_FALSE,
 };
 
+enum pco_packed_u8_blend {
+   PCO_PACKED_U8_BLEND_NONE = 0,
+   PCO_PACKED_U8_BLEND_SRC_ALPHA,
+};
+
 /** PCO fragment shader-specific data. */
 typedef struct _pco_fs_data {
    /** Varyings/input mappings. */
@@ -141,10 +156,24 @@ typedef struct _pco_fs_data {
    uint16_t rasterization_samples;
    bool frag_coord_pixel_center;
    bool native_iterated_sampling;
+   bool allow_iterated_sampling;
    bool native_packed_color_blend;
+   enum pco_packed_u8_blend packed_u8_blend;
    bool native_pixel_merge_safe;
    bool native_checked_rgba_blend;
+   bool f16_unorm8_outputs;
+   bool dual_phase_blend; /** Phase 0 runs at instance rate, transitions via PHAS.IMM to phase 1. */
+   bool is_phase1_blend; /** Phase 1 blend epilogue running at full sample rate. */
+   unsigned phase1_offset; /** Byte offset of phase 1 code inside shader->binary. */
+   unsigned phase1_temps; /** Total temps used by phase 1 (including common temps). */
+   unsigned phase1_commontmp; /** Common temps passed from phase 0 to phase 1. */
+   pco_range phase1_addr; /** Shared register carrying phase 1 USC execution address. */
+   pco_range bg_blend_tex; /** 8-dword texture+sampler state for dynamic opaque-HSR bg blend. */
+   bool rematerialized_sample_coords;
    unsigned uniform_preamble_offset; /** Zero when no fragment preamble. */
+   pco_range uniform_inputs; /** Draw parameters supplied by the native FS DMA. */
+   pco_range uniform_results; /** Common-store words written by the native FS preamble. */
+   unsigned uniform_preamble_temps; /** Temps used by the native FS preamble. */
 
    /* Unspecified state remains dynamic, including non-Vulkan callers. */
    struct {
@@ -181,6 +210,7 @@ typedef struct _pco_fs_data {
       bool color_write_enable;
    } meta_present;
    bool pixel_merge_allowed;
+   bool pixel_merge_needs_lod_free_samplers;
 } pco_fs_data;
 
 /** PCO compute shader-specific data. */
@@ -191,8 +221,14 @@ typedef struct _pco_cs_data {
    unsigned local_mem_dwords;
    unsigned global_shmem_bytes;
    unsigned global_shmem_base;
+   unsigned global_shmem_pool_slots;
+   unsigned barrier_counter_dw;
+   bool has_barrier_counter;
    bool zero_shmem;
    bool zero_global_shmem;
+   uint32_t inst_group_count;
+   uint32_t loop_count;
+   uint64_t work_estimate;
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */

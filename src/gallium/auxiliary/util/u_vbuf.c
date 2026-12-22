@@ -101,6 +101,24 @@
 #include "cso_cache/cso_cache.h"
 #include "cso_cache/cso_hash.h"
 
+#if defined(__aarch64__) && (defined(__linux__) || defined(_WIN32))
+#include <arm_neon.h>
+#ifdef __linux__
+#include <sys/auxv.h>
+#ifndef HWCAP_AES
+#define HWCAP_AES (1 << 3)
+#endif
+#elif defined(_WIN32)
+#include <windows.h>
+#ifndef PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
+#endif
+#endif
+#define U_VBUF_ARM64_AES 1
+#else
+#define U_VBUF_ARM64_AES 0
+#endif
+
 struct u_vbuf_elements {
    unsigned count;
    struct pipe_vertex_element ve[PIPE_MAX_ATTRIBS];
@@ -163,7 +181,9 @@ struct u_vbuf_client_cache {
       unsigned observed_size, sample[3], cooldown;
       unsigned retry_delay, skip;
       bool pending;
+      bool has_digest;
       unsigned offset, size;
+      uint8_t digest[64];
       uint8_t *snapshot;
       struct pipe_resource *buffer;
    } slots[PIPE_MAX_ATTRIBS];
@@ -722,7 +742,8 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
                        const struct pipe_draw_start_count_bias *draw,
                        int start_vertex, unsigned num_vertices,
                        int min_index, bool unroll_indices,
-                       uint32_t misaligned, struct pipe_resource **releasebuf)
+                       uint32_t misaligned, unsigned *release_count,
+                       struct pipe_resource **releasebufs)
 {
    unsigned mask[VB_NUM] = {0};
    struct translate_key key[VB_NUM];
@@ -836,12 +857,15 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
    for (type = 0; type < VB_NUM; type++) {
       if (key[type].nr_elements) {
          enum pipe_error err;
+         struct pipe_resource *rel = NULL;
          if (!mgr->caps.attrib_element_unaligned)
             key[type].output_stride = align(key[type].output_stride, min_alignment[type]);
          err = u_vbuf_translate_buffers(mgr, &key[type], info, draw,
                                         mask[type], mgr->fallback_vbs[type],
                                         start[type], num[type], min_index,
-                                        unroll_indices && type == VB_VERTEX, releasebuf);
+                                        unroll_indices && type == VB_VERTEX, &rel);
+         if (rel)
+            releasebufs[(*release_count)++] = rel;
          if (err != PIPE_OK)
             return false;
       }
@@ -1171,8 +1195,104 @@ get_upload_offset_size(struct u_vbuf *mgr,
 }
 
 
+#if U_VBUF_ARM64_AES
+static bool
+u_vbuf_has_hw_aes(void)
+{
+   static int cached = -1;
+   int val = p_atomic_read_relaxed(&cached);
+   if (unlikely(val < 0)) {
+#ifdef _WIN32
+      val = IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+      val = (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+#endif
+      p_atomic_set(&cached, val);
+   }
+   return val != 0;
+}
+
+/* Sequential 4-lane fused ARMv8 AES-512 every-byte digest for client vertex
+ * arrays. Strictly forward loads without software prefetch maximize hardware
+ * stream-prefetcher bandwidth across ARMv8 cores. */
+__attribute__((target("+crypto")))
+static void
+u_vbuf_aes512_digest(const uint8_t *data, unsigned size, uint8_t out[64])
+{
+   static const uint64_t iv[8] = {
+      0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
+      0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+      0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+      0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull,
+   };
+   const uint64x2_t len_v = vdupq_n_u64((uint64_t)size);
+   uint8x16_t s0 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(&iv[0]), len_v));
+   uint8x16_t s1 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(&iv[2]), len_v));
+   uint8x16_t s2 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(&iv[4]), len_v));
+   uint8x16_t s3 = vreinterpretq_u8_u64(veorq_u64(vld1q_u64(&iv[6]), len_v));
+
+   const uint8_t *p = data;
+   unsigned rem = size;
+   while (rem >= 128) {
+      s0 = vaesmcq_u8(vaeseq_u8(s0, vld1q_u8(p)));
+      s1 = vaesmcq_u8(vaeseq_u8(s1, vld1q_u8(p + 16)));
+      s2 = vaesmcq_u8(vaeseq_u8(s2, vld1q_u8(p + 32)));
+      s3 = vaesmcq_u8(vaeseq_u8(s3, vld1q_u8(p + 48)));
+      s0 = vaesmcq_u8(vaeseq_u8(s0, vld1q_u8(p + 64)));
+      s1 = vaesmcq_u8(vaeseq_u8(s1, vld1q_u8(p + 80)));
+      s2 = vaesmcq_u8(vaeseq_u8(s2, vld1q_u8(p + 96)));
+      s3 = vaesmcq_u8(vaeseq_u8(s3, vld1q_u8(p + 112)));
+      p += 128;
+      rem -= 128;
+   }
+   if (rem >= 64) {
+      s0 = vaesmcq_u8(vaeseq_u8(s0, vld1q_u8(p)));
+      s1 = vaesmcq_u8(vaeseq_u8(s1, vld1q_u8(p + 16)));
+      s2 = vaesmcq_u8(vaeseq_u8(s2, vld1q_u8(p + 32)));
+      s3 = vaesmcq_u8(vaeseq_u8(s3, vld1q_u8(p + 48)));
+      p += 64;
+      rem -= 64;
+   }
+   if (rem >= 16) {
+      s0 = vaesmcq_u8(vaeseq_u8(s0, vld1q_u8(p)));
+      p += 16;
+      rem -= 16;
+   }
+   if (rem >= 16) {
+      s1 = vaesmcq_u8(vaeseq_u8(s1, vld1q_u8(p)));
+      p += 16;
+      rem -= 16;
+   }
+   if (rem >= 16) {
+      s2 = vaesmcq_u8(vaeseq_u8(s2, vld1q_u8(p)));
+      p += 16;
+      rem -= 16;
+   }
+   uint8_t tail[16] = {0};
+   if (rem)
+      memcpy(tail, p, rem);
+   tail[rem] = 0x80;
+   s3 = vaesmcq_u8(vaeseq_u8(s3, vld1q_u8(tail)));
+
+   for (unsigned r = 0; r < 4; r++) {
+      uint8x16_t t0 = vaesmcq_u8(vaeseq_u8(s0, s1));
+      uint8x16_t t1 = vaesmcq_u8(vaeseq_u8(s1, s2));
+      uint8x16_t t2 = vaesmcq_u8(vaeseq_u8(s2, s3));
+      uint8x16_t t3 = vaesmcq_u8(vaeseq_u8(s3, s0));
+      s0 = veorq_u8(t0, s2);
+      s1 = veorq_u8(t1, s3);
+      s2 = veorq_u8(t2, s0);
+      s3 = veorq_u8(t3, s1);
+   }
+   vst1q_u8(out, s0);
+   vst1q_u8(out + 16, s1);
+   vst1q_u8(out + 32, s2);
+   vst1q_u8(out + 48, s3);
+}
+#endif
+
 /* Client pointers carry no generation or invalidation notification. Samples
- * only decide whether to spend time on a snapshot; reuse always compares
+ * only decide whether to spend time on a snapshot; reuse always verifies
  * every byte. A previously submitted immutable buffer is never modified. */
 static bool
 u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *data,
@@ -1198,16 +1318,42 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
       return false;
    }
 
+#if U_VBUF_ARM64_AES
+   const bool use_digest = u_vbuf_has_hw_aes();
+#else
+   const bool use_digest = false;
+#endif
+   uint8_t cur_digest[64];
+   bool have_cur_digest = false;
    bool same_range = slot->buffer && slot->size == size && slot->offset == offset;
-   if (same_range && memcmp(slot->snapshot, data, size)) {
-      /* The quick samples missed an edit. Use the CPU copy as a candidate
-       * until its contents repeat. Previously submitted storage stays intact.
-       * Space out full scans while interior bytes keep changing. */
-      memcpy(slot->snapshot, data, size);
-      slot->pending = true;
-      slot->retry_delay = MIN2(2 * slot->retry_delay + 1, 63);
-      slot->skip = slot->retry_delay;
-      return false;
+   if (same_range) {
+      bool changed;
+#if U_VBUF_ARM64_AES
+      if (use_digest && slot->has_digest) {
+         u_vbuf_aes512_digest(data, size, cur_digest);
+         have_cur_digest = true;
+         changed = memcmp(slot->digest, cur_digest, sizeof(cur_digest)) != 0;
+      } else
+#endif
+      {
+         changed = !slot->snapshot || memcmp(slot->snapshot, data, size) != 0;
+      }
+      if (changed) {
+         /* The quick samples missed an edit. Keep the candidate until its
+          * contents repeat. Previously submitted storage stays intact.
+          * Space out full scans while interior bytes keep changing. */
+         if (have_cur_digest) {
+            memcpy(slot->digest, cur_digest, sizeof(cur_digest));
+         } else if (slot->snapshot) {
+            memcpy(slot->snapshot, data, size);
+         } else {
+            return false;
+         }
+         slot->pending = true;
+         slot->retry_delay = MIN2(2 * slot->retry_delay + 1, 63);
+         slot->skip = slot->retry_delay;
+         return false;
+      }
    }
 
    if (!same_range || slot->pending) {
@@ -1219,9 +1365,12 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
       unsigned remaining = cache->allocated - slot->size - slot->offset;
       if (remaining + size + offset > max_cache)
          return false;
-      uint8_t *snapshot = MALLOC(size);
-      if (!snapshot)
-         return false;
+      uint8_t *snapshot = NULL;
+      if (!use_digest) {
+         snapshot = MALLOC(size);
+         if (!snapshot)
+            return false;
+      }
       struct pipe_resource *next = pipe_buffer_create(mgr->pipe->screen, PIPE_BIND_VERTEX_BUFFER,
                                                       PIPE_USAGE_IMMUTABLE, offset + size);
       struct pipe_transfer *transfer;
@@ -1232,12 +1381,27 @@ u_vbuf_match_client_array(struct u_vbuf *mgr, unsigned index, const uint8_t *dat
          FREE(snapshot);
          return false;
       }
-      memcpy(snapshot, data, size);
-      memcpy(map + offset, snapshot, size);
+#if U_VBUF_ARM64_AES
+      if (use_digest) {
+         if (!have_cur_digest)
+            u_vbuf_aes512_digest(data, size, cur_digest);
+         memcpy(map + offset, data, size);
+      } else
+#endif
+      {
+         memcpy(snapshot, data, size);
+         memcpy(map + offset, snapshot, size);
+      }
       pipe_buffer_unmap(mgr->pipe, transfer);
       pipe_resource_reference(&slot->buffer, NULL);
       FREE(slot->snapshot);
       slot->snapshot = snapshot;
+      if (use_digest) {
+         memcpy(slot->digest, cur_digest, sizeof(cur_digest));
+         slot->has_digest = true;
+      } else {
+         slot->has_digest = false;
+      }
       slot->buffer = next;
       slot->size = size;
       slot->offset = offset;
@@ -1276,7 +1440,7 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
    unsigned nr_velems = ve->count;
    const struct pipe_vertex_element *velems =
          mgr->using_translate ? mgr->fallback_velems.velems : ve->ve;
-   unsigned rcount = 0;
+   unsigned rcount = *release_count;
 
    /* Faster path when no vertex attribs are interleaved. */
    if ((ve->interleaved_vb_mask & mgr->user_vb_mask) == 0) {
@@ -1295,11 +1459,12 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
          const uint8_t *ptr = mgr->vertex_buffer[index].buffer.user;
 
          u_vbuf_upload_client_array(mgr, index, ptr, offset, size, &releasebufs[rcount]);
-         if (!real_vb->buffer.resource)
-            return PIPE_ERROR_OUT_OF_MEMORY;
-
          if (releasebufs[rcount])
             rcount++;
+         if (!real_vb->buffer.resource) {
+            *release_count = rcount;
+            return PIPE_ERROR_OUT_OF_MEMORY;
+         }
 
       }
       *release_count = rcount;
@@ -1355,11 +1520,12 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
       ptr = mgr->vertex_buffer[i].buffer.user;
 
       u_vbuf_upload_client_array(mgr, i, ptr, start, end - start, &releasebufs[rcount]);
-      if (!real_vb->buffer.resource)
-         return PIPE_ERROR_OUT_OF_MEMORY;
-
       if (releasebufs[rcount])
          rcount++;
+      if (!real_vb->buffer.resource) {
+         *release_count = rcount;
+         return PIPE_ERROR_OUT_OF_MEMORY;
+      }
 
    }
 
@@ -1565,8 +1731,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
    uint32_t user_vb_mask = mgr->user_vb_mask & used_vb_mask;
    unsigned fixed_restart_index = info->index_size ? util_prim_restart_index_from_size(info->index_size) : 0;
-   struct pipe_resource *releasebuf = NULL;
-   struct pipe_resource *releasebufs[PIPE_MAX_ATTRIBS];
+   struct pipe_resource *releasebufs[VB_NUM + PIPE_MAX_ATTRIBS];
    unsigned release_count = 0;
 
    uint32_t misaligned = 0;
@@ -1817,7 +1982,8 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
           mgr->ve->incompatible_elem_mask) {
          if (!u_vbuf_translate_begin(mgr, &new_info, &new_draw,
                                      start_vertex, num_vertices,
-                                     min_index, unroll_indices, misaligned, &releasebuf)) {
+                                     min_index, unroll_indices, misaligned,
+                                     &release_count, releasebufs)) {
             debug_warn_once("u_vbuf_translate_begin() failed");
             goto out;
          }
@@ -1885,6 +2051,9 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
          pipe->draw_vbo(pipe, &new_info, drawid_offset, indirect, &new_draw, 1);
       if (info->increment_draw_id)
          drawid_offset++;
+      for (unsigned i = 0; i < release_count; i++)
+         pipe_resource_release(pipe, releasebufs[i]);
+      release_count = 0;
    }
 
    if (mgr->using_translate) {
@@ -1892,7 +2061,6 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    }
 
 out:
-   pipe_resource_release(pipe, releasebuf);
    for (unsigned i = 0; i < release_count; i++)
       pipe_resource_release(pipe, releasebufs[i]);
 }

@@ -328,6 +328,7 @@ typedef struct _pco_if {
    pco_func *parent_func; /** Parent function. */
    pco_ref cond; /** If condition. */
    bool pred_exec; /** Whether this if construct uses predicated execution. */
+   bool is_uniform; /** All active instances take the same branch. */
    bool dont_flatten; /** Prefer a branch over issuing both predicated arms. */
    struct list_head prologue; /** List of pco_cf_nodes for if prologue. */
    struct list_head then_body; /** List of pco_cf_nodes for if body. */
@@ -345,6 +346,7 @@ typedef struct _pco_loop {
    struct list_head body; /** List of pco_cf_nodes for loop body. */
    struct list_head interlogue; /** List of pco_cf_nodes for loop interlogue. */
    struct list_head epilogue; /** List of pco_cf_nodes for loop epilogue. */
+   bool is_uniform; /** All active instances execute the same iterations. */
    unsigned index; /** Loop index. */
 } pco_loop;
 
@@ -1610,7 +1612,7 @@ static inline pco_igrp *pco_next_igrp(pco_igrp *igrp)
    if (igrp != pco_last_igrp(igrp->parent_block))
       return list_entry(igrp->link.next, pco_igrp, link);
 
-   pco_block *block = pco_next_block(igrp->parent_block);
+   pco_block *block = pco_next_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_first_igrp(block);
 }
 
@@ -1629,7 +1631,7 @@ static inline pco_igrp *pco_prev_igrp(pco_igrp *igrp)
    if (igrp != pco_first_igrp(igrp->parent_block))
       return list_entry(igrp->link.prev, pco_igrp, link);
 
-   pco_block *block = pco_prev_block(igrp->parent_block);
+   pco_block *block = pco_prev_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_last_igrp(block);
 }
 
@@ -1812,6 +1814,7 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
 
 /* PCO IR passes. */
 bool pco_const_imms(pco_shader *shader);
+bool pco_has_const_reg(uint32_t imm);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
@@ -1838,8 +1841,9 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned base,
-                                      unsigned usc_slots);
+                                      unsigned usc_slots, unsigned pool_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
+bool pco_nir_lower_subgroup_cross_lane(nir_shader *shader);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);

@@ -226,6 +226,13 @@ OM_SCHEDSWAP = op_mod_enum('schedswap', [
 OM_F16 = op_mod('f16', BaseType.bool)
 OM_TILED = op_mod('tiled', BaseType.bool)
 OM_FREEP = op_mod('freep', BaseType.bool)
+OM_PHAS_END = op_mod('phas_end', BaseType.bool)
+OM_PHASE_RATE = op_mod_enum('phase_rate', [
+   'inst',
+   'smp_sel',
+   'smp_full',
+])
+OM_PHAS_COMMONTMP = op_mod('phas_commontmp', BaseType.uint)
 OM_SM = op_mod('sm', BaseType.bool)
 OM_SAVMSK_MODE = op_mod_enum('savmsk_mode', [
    'vm',
@@ -300,6 +307,7 @@ OM_PERSP = op_mod_enum('persp', [
    ('iter_mul', ''),
    ('iter_mul_store', 'storew'),
    ('mul_stored', 'usew'),
+   ('none', 'nopersp'),
 ])
 OM_SCHED = op_mod_enum('sched', [
    ('none', ''),
@@ -442,6 +450,7 @@ O_DEPTHF = hw_op('depthf', OM_ALU_RPT1, 0, 2)
 O_SAVMSK = hw_op('savmsk', OM_ALU_RPT1 + [OM_SAVMSK_MODE], 2)
 
 O_EMITPIX = hw_op('emitpix', OM_ALU_RPT1 + [OM_FREEP], 0, 2)
+O_PHAS_IMM = hw_op('phas.imm', OM_ALU_RPT1 + [OM_PHAS_END, OM_PHASE_RATE, OM_PHAS_COMMONTMP], 0, 1)
 
 ## Bitwise.
 O_MOVI32 = hw_op('movi32', OM_ALU, 1, 1)
@@ -493,12 +502,15 @@ O_MUTEX = hw_op('mutex', [OM_MUTEX_OP], 0, 1)
 O_SCMP = hw_op('scmp', OM_ALU + [OM_TST_OP_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_SCMP_COMPLEMENTS = hw_op('scmp.complements', OM_ALU + [OM_TST_OP_MAIN], 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP = hw_op('bcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_PCMP = hw_op('pcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP_P0 = pseudo_op('bcmp.p0', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 2, 2, [], O_BCMP.src_mods)
 O_BCSEL = hw_op('bcsel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 # Exact BCMP predicate with a bit-zero select arm; three live 32-bit values.
 O_BCMP_ZSEL_TRUE = hw_op('bcmp.zsel.true', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], []])
 O_BCMP_ZSEL_FALSE = hw_op('bcmp.zsel.false', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], []])
 O_CSEL = hw_op('csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_ISNAN_CSEL = hw_op('isnan.csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_FADD_CSEL = hw_op('fadd.csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 4, [], [[RM_ABS, RM_NEG], [RM_ABS], [RM_ABS, RM_NEG], []])
 O_PSEL = hw_op('psel', OM_ALU, 1, 3)
 O_PSEL_TRIG = hw_op('psel_trig', OM_ALU, 1, 3)
 O_FSIGN = hw_op('fsign', OM_ALU, 1, 1)
@@ -557,6 +569,12 @@ O_FMUL_ZSEL_TRUE = pseudo_op('fmul.zsel.true', [OM_TST_OP_MAIN], 1, 4, [], O_FMU
 O_FMUL_ZSEL_FALSE = pseudo_op('fmul.zsel.false', [OM_TST_OP_MAIN], 1, 4, [], O_FMUL.src_mods + [[], []])
 O_FMAD_ZSEL_TRUE = pseudo_op('fmad.zsel.true', [OM_TST_OP_MAIN], 1, 5, [], O_FMAD.src_mods + [[], []])
 O_FMAD_ZSEL_FALSE = pseudo_op('fmad.zsel.false', [OM_TST_OP_MAIN], 1, 5, [], O_FMAD.src_mods + [[], []])
+
+# Scalar arithmetic as the non-zero arm of an F32 zero-test select (p0_p2, P1 free).
+O_FADD_ZSEL_VAL_TRUE = pseudo_op('fadd.zsel.val.true', [], 1, 3, [], O_FADD.src_mods + [[]])
+O_FADD_ZSEL_VAL_FALSE = pseudo_op('fadd.zsel.val.false', [], 1, 3, [], O_FADD.src_mods + [[]])
+O_FMUL_ZSEL_VAL_TRUE = pseudo_op('fmul.zsel.val.true', [], 1, 3, [], O_FMUL.src_mods + [[]])
+O_FMUL_ZSEL_VAL_FALSE = pseudo_op('fmul.zsel.val.false', [], 1, 3, [], O_FMUL.src_mods + [[]])
 
 # Adjacent arithmetic plus F32 MIN/MAX; KEEP also preserves the raw result.
 O_FADD_MINMAX_LEFT = pseudo_op('fadd.minmax.left', [OM_TST_OP_MAIN], 1, 3, [], O_FADD.src_mods + [[]])

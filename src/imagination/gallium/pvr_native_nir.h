@@ -26,6 +26,8 @@ nir_shader *pvr_native_inline_vertex_inputs(const nir_shader *vertex,
 struct pvr_native_constant_stage {
    uint32_t words[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
    bool known[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
+   uint16_t alias[PVR_NATIVE_VERTEX_CONSTANT_DWORDS];
+   bool has_alias;
 };
 
 struct pvr_native_varying_constants {
@@ -40,7 +42,9 @@ struct pvr_native_specialization {
    struct pvr_native_varying_constants *varyings;
 };
 
-pco_shader *pvr_native_compile_color_load(pco_ctx *ctx, enum pipe_format format, bool volume);
+pco_shader *pvr_native_compile_color_load(pco_ctx *ctx, enum pipe_format format, bool volume,
+                                          bool f16_unorm8);
+pco_shader *pvr_native_compile_clear_background(pco_ctx *ctx, unsigned dwords);
 pco_shader *pvr_native_compile_mrt_load(pco_ctx *ctx, const struct pvr_native_color_layout *layout,
                                         unsigned volume_mask);
 pco_shader *pvr_native_compile_mrt_eot(pco_ctx *ctx, const struct pvr_device_info *info,
@@ -67,6 +71,24 @@ struct pvr_native_sampler_modes {
 
 enum {
    PVR_NATIVE_GS_OUTPUT_BYTES = 2304,
+   PVR_NATIVE_UBO_PROMOTE_RANGES = 32,
+   PVR_NATIVE_UBO_PROMOTE_MAX_DWORDS = 128,
+   PVR_NATIVE_UBO_FROM_FRAG = 0x80u,
+};
+
+struct pvr_native_ubo_promote_range {
+   uint8_t binding;
+   uint16_t src_dword;
+   uint8_t dst_dword;
+   uint8_t count;
+};
+
+struct pvr_native_ubo_promote {
+   uint8_t range_count;
+   uint16_t total_dwords;
+   uint32_t binding_mask;
+   uint32_t frag_binding_mask;
+   struct pvr_native_ubo_promote_range ranges[PVR_NATIVE_UBO_PROMOTE_RANGES];
 };
 
 struct pvr_native_shader_resources {
@@ -74,6 +96,7 @@ struct pvr_native_shader_resources {
    struct pvr_native_texture_usage textures;
    struct pvr_native_texture_usage arrays, gathers;
    uint32_t vertex_ubos, geometry_ubos, fragment_ubos;
+   struct pvr_native_ubo_promote vertex_ubo_promote, fragment_ubo_promote;
    uint32_t geometry_textures, geometry_arrays, geometry_gathers;
    unsigned geometry_texture_base, geometry_array_base, geometry_gather_base;
    unsigned geometry_vertices;
@@ -82,11 +105,23 @@ struct pvr_native_shader_resources {
    uint32_t vertex_images[PVR_NATIVE_IMAGES], fragment_images[PVR_NATIVE_IMAGES];
 };
 
+enum {
+   PVR_NATIVE_SHADOW_FLOAT = BITFIELD_BIT(15),
+   PVR_NATIVE_SHADOW_MIN_LINEAR = BITFIELD_BIT(16),
+   PVR_NATIVE_SHADOW_MAG_LINEAR = BITFIELD_BIT(17),
+   PVR_NATIVE_SHADOW_MIP_LINEAR = BITFIELD_BIT(18),
+   PVR_NATIVE_SHADOW_MIPMAP = BITFIELD_BIT(19),
+   PVR_NATIVE_SHADOW_LEGACY_CROSSOVER = BITFIELD_BIT(20),
+   PVR_NATIVE_SHADOW_FILTER_MASK = PVR_NATIVE_SHADOW_MIN_LINEAR |
+                                   PVR_NATIVE_SHADOW_MAG_LINEAR |
+                                   PVR_NATIVE_SHADOW_MIP_LINEAR,
+};
+
 struct pvr_native_shadow_state {
    uint32_t scalar_rgb;
-   uint16_t vertex[PVR_NATIVE_SAMPLERS];
-   uint16_t geometry[PVR_NATIVE_SAMPLERS];
-   uint16_t fragment[PVR_NATIVE_SAMPLERS];
+   uint32_t vertex[PVR_NATIVE_SAMPLERS];
+   uint32_t geometry[PVR_NATIVE_SAMPLERS];
+   uint32_t fragment[PVR_NATIVE_SAMPLERS];
 };
 
 unsigned pvr_native_geometry_vertex_limit(const nir_shader *shader);
@@ -110,7 +145,8 @@ pvr_native_geometry_segment_vertices(const nir_shader *shader, unsigned limit)
 void pvr_native_lower_explicit_lod_crossover(nir_shader *shader, uint32_t samplers);
 bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                                  const nir_shader *geometry, const nir_shader *fragment,
-                                 bool geometry_query, bool ordered_xfb, bool layered, bool depth_clamp,
+                                 bool geometry_query, bool ordered_xfb, bool layered,
+                                 bool depth_clamp, bool default_depth_range,
                              const enum pipe_format attributes[VERT_ATTRIB_MAX],
                              unsigned vertex_constant_dwords, unsigned fragment_constant_dwords,
                              const struct pipe_blend_state *blend,
@@ -122,7 +158,7 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                              bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
                              const struct pipe_poly_stipple *stipple,
                              const struct pvr_native_specialization *specialization,
-                             bool preload_literals,
+                             bool preload_literals, bool promote_ubos,
                              void *mem_ctx, pco_shader **vs, pco_shader **gs, pco_shader **fs,
                              struct pvr_native_shader_resources *resources);
 
@@ -136,17 +172,19 @@ bool pvr_native_compile_pair(pco_ctx *ctx, const nir_shader *vertex,
                              struct pvr_native_sampler_modes sampler_modes,
                              uint32_t single_level_filter,
                              const struct pvr_native_shadow_state *shadow,
-                             bool clip_halfz, bool points, bool flip_point_coord, float fixed_point_size,
+                             bool clip_halfz, bool default_depth_range,
+                             bool points, bool flip_point_coord, float fixed_point_size,
                              const struct pipe_poly_stipple *stipple,
                              const struct pvr_native_specialization *specialization,
-                             bool preload_literals,
+                             bool preload_literals, bool promote_ubos,
                              void *mem_ctx, pco_shader **vs, pco_shader **fs,
                              struct pvr_native_shader_resources *resources);
 
 enum { PVR_NATIVE_COMPUTE_BUFFER_DWORDS = 4 * (PVR_NATIVE_UBO_COUNT + 2 + PVR_NATIVE_SSBO_COUNT),
        PVR_NATIVE_COMPUTE_SHARED_DWORDS = PVR_NATIVE_COMPUTE_BUFFER_DWORDS +
           PVR_NATIVE_IMAGE_DWORDS * PVR_NATIVE_IMAGES + 4 + 3 +
-          PVR_NATIVE_SAMPLERS * (PVR_NATIVE_TEXTURE_STATE_DWORDS + PVR_NATIVE_SAMPLER_STATE_DWORDS + 3) + 3 + 3 };
+          PVR_NATIVE_COMPUTE_SAMPLERS * (PVR_NATIVE_TEXTURE_STATE_DWORDS + PVR_NATIVE_SAMPLER_STATE_DWORDS + 3) +
+          3 + 3 + PVR_NATIVE_SPILL_DWORDS };
 
 struct pvr_native_compute_resources {
    uint32_t ubo[PVR_NATIVE_UBO_COUNT + 1];

@@ -238,9 +238,14 @@ validate_uniform_parameters(GLint location, GLsizei count,
     */
    struct gl_uniform_storage *uni = NULL;
    if (location >= 0) {
-      struct range_entry *e =
-         util_range_remap(location, shProg->UniformRemapTable);
-      uni = e ? (struct gl_uniform_storage *)e->ptr : NULL;
+      const struct range_remap *rm = shProg->UniformRemapTable;
+      if (likely((unsigned)location < rm->sorted_array_length &&
+                 rm->sorted_array[location].start == (unsigned)location)) {
+         uni = (struct gl_uniform_storage *)rm->sorted_array[location].ptr;
+      } else {
+         struct range_entry *e = util_range_remap(location, rm);
+         uni = e ? (struct gl_uniform_storage *)e->ptr : NULL;
+      }
    }
 
    if (!uni) {

@@ -124,6 +124,15 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
             if (!other_has_mod)
                continue;
 
+            /* Do not move existing source modifiers into a slot that cannot encode them. */
+            if ((other_src->neg && !pco_instr_src_has_neg(instr, match_src_index)) ||
+                (other_src->abs && !pco_instr_src_has_abs(instr, match_src_index)) ||
+                (other_src->flr && !pco_instr_src_has_flr(instr, match_src_index)) ||
+                (match_src->neg && !pco_instr_src_has_neg(instr, other_src_index)) ||
+                (match_src->abs && !pco_instr_src_has_abs(instr, other_src_index)) ||
+                (match_src->flr && !pco_instr_src_has_flr(instr, other_src_index)))
+               continue;
+
             /* Swap the sources. */
             pco_ref tmp = *match_src;
             *match_src = *other_src;
@@ -163,6 +172,99 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
    return progress;
 }
 
+/* Fold remaining live single-use fneg moves backwards into FMAD/FMUL producers
+ * when their consumers cannot absorb .neg (e.g. VEC feeding SMP/PCK/UVSW).
+ * IEEE-754 exact: -(fma(a, b, c)) == fma(-a, b, -c), -(a * b) == (-a) * b.
+ */
+static inline bool pco_opt_fold_neg_into_producers(pco_shader *shader,
+                                                   struct pco_opt_ctx *ctx)
+{
+   bool progress = false;
+   if (!util_dynarray_num_elements(&ctx->mods, pco_instr *))
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+      pco_instr **defs = rzalloc_array(NULL, pco_instr *, func->next_ssa);
+      uint8_t *uses = rzalloc_array(defs, uint8_t, func->next_ssa);
+
+      pco_foreach_ssa_if_in_func (pif, func) {
+         if (pif->cond.val < func->next_ssa)
+            uses[pif->cond.val] = MIN2(uses[pif->cond.val] + 1, 2);
+      }
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            if (pdest->val < func->next_ssa)
+               defs[pdest->val] = instr;
+         }
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (psrc->val < func->next_ssa)
+               uses[psrc->val] = MIN2(uses[psrc->val] + 1, 2);
+         }
+         pco_foreach_phi_src_in_instr (phi_src, instr) {
+            if (pco_ref_is_ssa(phi_src->ref) && phi_src->ref.val < func->next_ssa)
+               uses[phi_src->ref.val] = MIN2(uses[phi_src->ref.val] + 1, 2);
+         }
+      }
+
+      util_dynarray_foreach (&ctx->mods, pco_instr *, pmod) {
+         pco_instr *mod = *pmod;
+         if (!mod || mod->parent_func != func || mod->op != PCO_OP_MOV ||
+             mod->num_dests != 1 || mod->num_srcs != 1 ||
+             !pco_ref_is_ssa(mod->dest[0]) || !pco_ref_is_ssa(mod->src[0]) ||
+             mod->dest[0].val >= func->next_ssa || mod->src[0].val >= func->next_ssa ||
+             !uses[mod->dest[0].val] || uses[mod->src[0].val] != 1)
+            continue;
+
+         pco_ref sr = mod->src[0];
+         if (!sr.neg || sr.abs || sr.flr || sr.oneminus || sr.clamp || sr.elem ||
+             pco_ref_get_bits(sr) != 32 || !pco_ref_is_scalar(sr))
+            continue;
+         bool mod_has_op_mods = false;
+         u_foreach_bit64 (m, pco_op_info[mod->op].mods) {
+            if (pco_instr_mod_is_set(mod, m))
+               mod_has_op_mods = true;
+         }
+         if (mod_has_op_mods)
+            continue;
+
+         pco_instr *prod = defs[sr.val];
+         if (!prod || prod->num_dests != 1 ||
+             (prod->op != PCO_OP_FMAD && prod->op != PCO_OP_FMUL) ||
+             (pco_instr_has_mod(prod, PCO_OP_MOD_EXEC_CND) &&
+              pco_instr_mod_is_set(prod, PCO_OP_MOD_EXEC_CND)))
+            continue;
+
+         if (prod->op == PCO_OP_FMAD && prod->num_srcs == 3 &&
+             !pco_instr_get_sat(prod) && !pco_instr_get_lp(prod) &&
+             !pco_ref_is_imm(prod->src[0]) && !pco_ref_is_imm(prod->src[2]) &&
+             pco_instr_src_has_neg(prod, 0) && pco_instr_src_has_neg(prod, 2) &&
+             !prod->src[0].flr && !prod->src[0].oneminus && !prod->src[0].clamp &&
+             !prod->src[2].flr && !prod->src[2].oneminus && !prod->src[2].clamp) {
+            prod->src[0].neg = !prod->src[0].neg;
+            prod->src[2].neg = !prod->src[2].neg;
+            mod->src[0].neg = false;
+            *pmod = NULL;
+            progress = true;
+         } else if (prod->op == PCO_OP_FMUL && prod->num_srcs == 2 &&
+                    !pco_instr_get_sat(prod) &&
+                    !pco_ref_is_imm(prod->src[0]) &&
+                    pco_instr_src_has_neg(prod, 0) &&
+                    !prod->src[0].flr && !prod->src[0].oneminus && !prod->src[0].clamp) {
+            prod->src[0].neg = !prod->src[0].neg;
+            mod->src[0].neg = false;
+            *pmod = NULL;
+            progress = true;
+         }
+      }
+
+      ralloc_free(defs);
+   }
+
+   return progress;
+}
+
 /**
  * \brief Lowers modifiers to hardware instructions.
  *
@@ -177,6 +279,8 @@ static inline bool pco_opt_lower_mods(pco_shader *shader,
 
    util_dynarray_foreach (&ctx->mods, pco_instr *, pmod) {
       pco_instr *mod = *pmod;
+      if (!mod)
+         continue;
 
       pco_builder b =
          pco_builder_create(mod->parent_func, pco_cursor_before_instr(mod));
@@ -329,6 +433,13 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
                                       sizeof(*multi_uses),
                                       BITSET_WORDS(func->next_ssa));
 
+      /* An SSA value used as an if condition must not have its defining
+       * instruction's destination rewritten away to a single instruction user.
+       */
+      pco_foreach_ssa_if_in_func (pif, func) {
+         BITSET_SET(multi_uses, pif->cond.val);
+      }
+
       pco_foreach_instr_in_func_safe_rev (instr, func) {
          pco_foreach_instr_src_ssa (psrc, instr) {
             if (BITSET_TEST(multi_uses, psrc->val) || uses[psrc->val].instr) {
@@ -405,17 +516,18 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
 
    if (pco_ref_is_reg(*from) && pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
-      /* A normalized RGBA8 unpack also reads one packed word when it
-       * produces four channels. Forward only to the adjacent unpack and
-       * carry the pixel-read ordering check along with the operand.
+      /* A packed tile-color unpack reads one PIXOUT dword and produces 2 (F16)
+       * or 4 (U8888) channels. Forward safely within the same block as long as
+       * no intervening instruction writes PIXOUT or has side effects, and carry
+       * the pixel-read ordering check (.olchk) onto the unpack.
        */
       const pco_shader *shader = move->parent_func->parent_shader;
       u_foreach_bit64 (mod, pco_op_info[move->op].mods) {
          if (mod != PCO_OP_MOD_OLCHK && pco_instr_mod_is_set(move, mod))
             return false;
       }
-      if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.native_iterated_sampling ||
-          to_instr->op != PCO_OP_UNPCK || pco_next_instr(move) != to_instr ||
+      if (shader->stage != MESA_SHADER_FRAGMENT || !shader->data.fs.allow_iterated_sampling ||
+          to_instr->op != PCO_OP_UNPCK ||
           move->parent_block != to_instr->parent_block ||
           !pco_instr_has_default_exec(to_instr) || pco_instr_get_atom(to_instr) ||
           pco_ref_get_bits(*from) != 32 || !pco_ref_is_scalar(*from) ||
@@ -423,8 +535,33 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
          return false;
 
       unsigned repeat = pco_instr_get_rpt(to_instr);
-      return repeat == 1 || (repeat == 4 && pco_instr_get_pck_fmt(to_instr) == PCO_PCK_FMT_U8888 &&
-                             pco_instr_get_scale(to_instr));
+      enum pco_pck_fmt fmt = pco_instr_get_pck_fmt(to_instr);
+      bool fmt_ok = repeat == 1 ||
+                    (repeat == 2 && fmt == PCO_PCK_FMT_F16F16 &&
+                     !pco_instr_get_scale(to_instr) && !pco_instr_get_roundzero(to_instr)) ||
+                    (repeat == 4 && fmt == PCO_PCK_FMT_U8888 &&
+                     pco_instr_get_scale(to_instr));
+      if (!fmt_ok)
+         return false;
+
+      unsigned steps = 0;
+      bool reached = false;
+      for (pco_instr *cur = pco_next_instr(move); cur && steps < 8;
+           cur = pco_next_instr(cur), ++steps) {
+         if (cur == to_instr) {
+            reached = true;
+            break;
+         }
+         if (cur->op != PCO_OP_MOV && cur->op != PCO_OP_UNPCK &&
+             cur->op != PCO_OP_COMP && cur->op != PCO_OP_VEC)
+            return false;
+         pco_foreach_instr_dest (pdest, cur) {
+            if (pco_ref_is_reg(*pdest) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_PIXOUT)
+               return false;
+         }
+      }
+      return reached;
    }
 
    return true;
@@ -556,6 +693,14 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
       if (!replacements)
          continue;
 
+      BITSET_WORD *if_conds =
+         rzalloc_array_size(replacements,
+                            sizeof(*if_conds),
+                            BITSET_WORDS(func->next_ssa));
+      pco_foreach_ssa_if_in_func (pif, func) {
+         BITSET_SET(if_conds, pif->cond.val);
+      }
+
       pco_foreach_instr_in_func_safe (instr, func) {
          pco_foreach_instr_src_ssa (src, instr) {
             pco_ref replacement = replacements[src->val];
@@ -581,6 +726,8 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
 
          pco_ref dest = instr->dest[0];
          assert(pco_ref_is_ssa(dest));
+         if (BITSET_TEST(if_conds, dest.val))
+            continue;
 
          unsigned offset = pco_ref_get_imm(instr->src[1]);
 
@@ -730,7 +877,7 @@ static bool pco_opt_packed_pixout(pco_shader *shader)
 
    bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
-      if (!has_simple_ssa_uses(func))
+      if (!func->next_ssa)
          continue;
 
       pco_instr **writes = rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
@@ -742,6 +889,11 @@ static bool pco_opt_packed_pixout(pco_shader *shader)
 
          pco_foreach_instr_src_ssa (psrc, instr)
             uses[psrc->val] = MIN2(uses[psrc->val] + 1, 2);
+
+         pco_foreach_phi_src_in_instr (phi_src, instr) {
+            if (pco_ref_is_ssa(phi_src->ref))
+               uses[phi_src->ref.val] = MIN2(uses[phi_src->ref.val] + 1, 2);
+         }
       }
 
       pco_foreach_instr_in_func_safe (mov, func) {
@@ -1008,6 +1160,17 @@ static bool compare_zero_motion_instr(pco_instr *instr)
    unsigned sources;
    switch (instr->op) {
    case PCO_OP_BCSEL: sources = 3; break;
+   case PCO_OP_CSEL:
+   case PCO_OP_ISNAN_CSEL:
+      sources = 3;
+      allowed = BITFIELD64_BIT(PCO_OP_MOD_TST_OP_MAIN) |
+                BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN);
+      break;
+   case PCO_OP_FADD_CSEL:
+      sources = 4;
+      allowed = BITFIELD64_BIT(PCO_OP_MOD_TST_OP_MAIN) |
+                BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN);
+      break;
    case PCO_OP_MIN:
    case PCO_OP_MAX:
       sources = 2;
@@ -1145,6 +1308,11 @@ static bool pair_complementary_scmp(pco_instr *inverse, struct compare_zero_info
                                                 .tst_op_main = test);
          info[other->dest[0].val].def = pair;
          info[inverse->dest[0].val].def = pair;
+         for (unsigned k = 0; k < 2; ++k) {
+            if (pco_ref_is_ssa(other->src[k]) &&
+                info[other->src[k].val].uses < UINT_MAX)
+               --info[other->src[k].val].uses;
+         }
          pco_instr_delete(other);
          pco_instr_delete(inverse);
          return true;
@@ -1209,6 +1377,11 @@ static bool pair_scalar_extrema(pco_instr *first, struct compare_zero_info *info
                                    .tst_type_main = type);
       info[lo->dest[0].val].def = pair;
       info[hi->dest[0].val].def = pair;
+      for (unsigned k = 0; k < 2; ++k) {
+         if (pco_ref_is_ssa(first->src[k]) &&
+             info[first->src[k].val].uses < UINT_MAX)
+            --info[first->src[k].val].uses;
+      }
       pco_instr_delete(first);
       pco_instr_delete(next);
       return true;
@@ -1216,28 +1389,400 @@ static bool pair_scalar_extrema(pco_instr *first, struct compare_zero_info *info
    return false;
 }
 
-static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and)
+/* Rogue float constants with finite normal magnitude in [2^-100, 2^100],
+ * either special constant registers or read-only fs_literal shared registers.
+ * Subtracting such a constant from any FP32 value cannot underflow a non-equal
+ * difference to zero (even under FTZ) or turn an infinity into NaN, preserving
+ * exact ordering against zero across all 2^32 FP32 bit patterns (including NaN
+ * and +/-inf).
+ */
+static bool pco_const_is_normal_f32(const pco_shader *shader, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) ||
+       pco_ref_get_bits(ref) != 32 || pco_ref_get_chans(ref) != 1 ||
+       ref.flr || ref.oneminus || ref.clamp || ref.elem)
+      return false;
+   enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   if (cls == PCO_REG_CLASS_CONST) {
+      unsigned idx = pco_ref_get_reg_index(ref);
+      return (idx >= 64 && idx <= 95) || (idx >= 128 && idx <= 140) ||
+             idx == 145 || idx == 146 || (idx >= 149 && idx <= 159);
+   }
+   if (cls == PCO_REG_CLASS_SHARED && shader->stage == MESA_SHADER_FRAGMENT) {
+      const pco_common_data *common = &shader->data.common;
+      unsigned idx = pco_ref_get_reg_index(ref);
+      if (idx < common->fs_literals.start ||
+          idx - common->fs_literals.start >= common->fs_literals.count)
+         return false;
+      uint32_t mag = common->fs_literal_values[idx - common->fs_literals.start] & 0x7fffffff;
+      return mag >= 0x0d800000 && mag <= 0x71800000;
+   }
+   return false;
+}
+
+static bool try_fold_compare_csel_one(pco_block *block, pco_instr *user,
+                                      pco_instr *cmp,
+                                      struct compare_zero_info *info,
+                                      bool dry_run)
+{
+   pco_shader *shader = block->parent_func->parent_shader;
+   pco_ref mask = user->src[0];
+   pco_ref tv = user->src[1], fv = user->src[2];
+   if (!pco_ref_is_ssa(mask) || !compare_zero_value(mask, false) ||
+       !compare_zero_value(tv, false) || !compare_zero_value(fv, false))
+      return false;
+   struct compare_zero_info *input = &info[mask.val];
+   struct compare_zero_info *output = &info[user->dest[0].val];
+   if (!cmp || !compare_zero_bcmp(cmp) || cmp->parent_block != block ||
+       !pco_refs_are_equal(cmp->dest[0], mask, true) ||
+       input->epoch != output->epoch || input->position >= output->position ||
+       pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_F32)
+      return false;
+
+   enum pco_tst_op_main op = pco_instr_get_tst_op_main(cmp);
+
+   /* Case 0: self-comparison (isnan: x != x, or !isnan: x == x) -> 1-IG ISNAN_CSEL. */
+   if ((op == PCO_TST_OP_MAIN_NOTEQUAL || op == PCO_TST_OP_MAIN_EQUAL) &&
+       pco_refs_are_equal(cmp->src[0], cmp->src[1], true)) {
+      pco_ref x = cmp->src[0];
+      if (!pco_ref_has_mods_set(x) &&
+          compare_zero_route(x, PCO_IO_S1) &&
+          compare_zero_route(tv, PCO_IO_S0) &&
+          compare_zero_route(fv, PCO_IO_S3)) {
+         if (dry_run)
+            return true;
+         user->op = PCO_OP_ISNAN_CSEL;
+         user->src[0] = x;
+         user->src[1] = tv;
+         user->src[2] = fv;
+         memcpy(user->mod, cmp->mod, sizeof(user->mod));
+         return true;
+      }
+      return false;
+   }
+
+   if (op == PCO_TST_OP_MAIN_NOTEQUAL)
+      return false;
+
+   /* Case 0.5: direct min/max select from F32 < or > comparison on arbitrary
+    * operands (including uniforms/shareds) -> 1-IG PCO_OP_MIN / PCO_OP_MAX.
+    * Hardware O_MIN(a,b) / O_MAX(a,b) execute (a < b) ? a : b / (a > b) ? a : b,
+    * which is IEEE-754 bit-exact including NaN and signed zeroes. */
+   if (op == PCO_TST_OP_MAIN_LESS || op == PCO_TST_OP_MAIN_GREATER) {
+      bool direct = pco_refs_are_equal(cmp->src[0], tv, true) &&
+                    pco_refs_are_equal(cmp->src[1], fv, true);
+      bool swapped = !direct &&
+                     pco_refs_are_equal(cmp->src[1], tv, true) &&
+                     pco_refs_are_equal(cmp->src[0], fv, true);
+      if ((direct || swapped) &&
+          compare_zero_route(tv, PCO_IO_S0) &&
+          compare_zero_route(fv, PCO_IO_S3)) {
+         if (dry_run)
+            return true;
+         bool is_min = (op == PCO_TST_OP_MAIN_LESS) ? direct : swapped;
+         pco_builder b = pco_builder_create(block->parent_func, pco_cursor_before_instr(user));
+         pco_instr *fused = is_min ?
+            pco_min(&b, user->dest[0], tv, fv, .tst_type_main = PCO_TST_TYPE_MAIN_F32) :
+            pco_max(&b, user->dest[0], tv, fv, .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+         info[user->dest[0].val].def = fused;
+         pco_instr_delete(user);
+         return true;
+      }
+   }
+
+   /* Case 1: direct zero comparison -> 1-IG PCO_OP_CSEL(dest, x, tv, fv),
+    * or 1-IG PCO_OP_FADD_CSEL(-x, 0, tv, fv) for x < 0 / x <= 0. */
+   bool rhs_zero = pco_refs_are_equal(cmp->src[1], pco_zero, true);
+   bool lhs_zero = !rhs_zero && pco_refs_are_equal(cmp->src[0], pco_zero, true);
+   if (rhs_zero || lhs_zero) {
+      pco_ref x = rhs_zero ? cmp->src[0] : cmp->src[1];
+      enum pco_tst_op_main zop = _PCO_TST_OP_MAIN_COUNT;
+      bool neg_zero = false;
+      if (op == PCO_TST_OP_MAIN_EQUAL)
+         zop = PCO_TST_OP_MAIN_ZERO;
+      else if ((rhs_zero && op == PCO_TST_OP_MAIN_GREATER) ||
+               (lhs_zero && op == PCO_TST_OP_MAIN_LESS))
+         zop = PCO_TST_OP_MAIN_GZERO;
+      else if ((rhs_zero && op == PCO_TST_OP_MAIN_GEQUAL) ||
+               (lhs_zero && op == PCO_TST_OP_MAIN_LEQUAL))
+         zop = PCO_TST_OP_MAIN_GEZERO;
+      else if ((rhs_zero && op == PCO_TST_OP_MAIN_LESS) ||
+               (lhs_zero && op == PCO_TST_OP_MAIN_GREATER)) {
+         zop = PCO_TST_OP_MAIN_GZERO;
+         neg_zero = true;
+      } else if ((rhs_zero && op == PCO_TST_OP_MAIN_LEQUAL) ||
+                 (lhs_zero && op == PCO_TST_OP_MAIN_GEQUAL)) {
+         zop = PCO_TST_OP_MAIN_GEZERO;
+         neg_zero = true;
+      }
+
+      if (zop != _PCO_TST_OP_MAIN_COUNT && !neg_zero && !pco_ref_has_mods_set(x) &&
+          compare_zero_route(x, PCO_IO_S1) &&
+          compare_zero_route(tv, PCO_IO_S0) &&
+          compare_zero_route(fv, PCO_IO_S3)) {
+         if (dry_run)
+            return true;
+         user->op = PCO_OP_CSEL;
+         user->src[0] = x;
+         user->src[1] = tv;
+         user->src[2] = fv;
+         memcpy(user->mod, cmp->mod, sizeof(user->mod));
+         pco_instr_set_tst_op_main(user, zop);
+         return true;
+      }
+      if (zop != _PCO_TST_OP_MAIN_COUNT && neg_zero && !pco_ref_has_mods_set(x)) {
+         pco_ref fa = x;
+         fa.neg = true;
+         if (compare_zero_route(fa, PCO_IO_S0) &&
+             compare_zero_route(pco_zero, PCO_IO_S1) &&
+             compare_zero_route(tv, PCO_IO_S3) &&
+             compare_zero_route(fv, PCO_IO_S4)) {
+            if (dry_run)
+               return true;
+            pco_builder b = pco_builder_create(block->parent_func, pco_cursor_before_instr(user));
+            pco_instr *fused = pco_fadd_csel(&b, user->dest[0], fa, pco_zero, tv, fv,
+                                             .tst_op_main = zop,
+                                             .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+            info[user->dest[0].val].def = fused;
+            pco_instr_delete(user);
+            return true;
+         }
+      }
+   }
+
+   /* Case 2: comparison against finite normal constant -> 1-IG FADD_CSEL. */
+   bool rhs_const = pco_const_is_normal_f32(shader, cmp->src[1]);
+   bool lhs_const = !rhs_const && pco_const_is_normal_f32(shader, cmp->src[0]);
+   if (!rhs_const && !lhs_const)
+      return false;
+
+   pco_ref x = rhs_const ? cmp->src[0] : cmp->src[1];
+   pco_ref c = rhs_const ? cmp->src[1] : cmp->src[0];
+   enum pco_tst_op_main eff = op;
+   if (lhs_const) {
+      switch (op) {
+      case PCO_TST_OP_MAIN_GREATER: eff = PCO_TST_OP_MAIN_LESS; break;
+      case PCO_TST_OP_MAIN_GEQUAL:  eff = PCO_TST_OP_MAIN_LEQUAL; break;
+      case PCO_TST_OP_MAIN_LESS:    eff = PCO_TST_OP_MAIN_GREATER; break;
+      case PCO_TST_OP_MAIN_LEQUAL:  eff = PCO_TST_OP_MAIN_GEQUAL; break;
+      default: break;
+      }
+   }
+
+   /* O_FADD only supports .neg on src[0] (s0neg), never on src[1]. Place the
+    * negated operand in fa (s0) and the non-negated operand in fb (s1). */
+   pco_ref fa, fb;
+   enum pco_tst_op_main zop;
+   switch (eff) {
+   case PCO_TST_OP_MAIN_EQUAL:
+      fa = c; fa.neg = !fa.neg;
+      fb = x;
+      zop = PCO_TST_OP_MAIN_ZERO;
+      break;
+   case PCO_TST_OP_MAIN_GREATER:
+      fa = c; fa.neg = !fa.neg;
+      fb = x;
+      zop = PCO_TST_OP_MAIN_GZERO;
+      break;
+   case PCO_TST_OP_MAIN_GEQUAL:
+      fa = c; fa.neg = !fa.neg;
+      fb = x;
+      zop = PCO_TST_OP_MAIN_GEZERO;
+      break;
+   case PCO_TST_OP_MAIN_LESS:
+      fa = x; fa.neg = !fa.neg;
+      fb = c;
+      zop = PCO_TST_OP_MAIN_GZERO;
+      break;
+   case PCO_TST_OP_MAIN_LEQUAL:
+      fa = x; fa.neg = !fa.neg;
+      fb = c;
+      zop = PCO_TST_OP_MAIN_GEZERO;
+      break;
+   default:
+      return false;
+   }
+
+   if (fb.neg ||
+       !compare_zero_route(fa, PCO_IO_S0) || !compare_zero_route(fb, PCO_IO_S1) ||
+       !compare_zero_route(tv, PCO_IO_S3) || !compare_zero_route(fv, PCO_IO_S4))
+      return false;
+
+   if (dry_run)
+      return true;
+   pco_builder b = pco_builder_create(block->parent_func, pco_cursor_before_instr(user));
+   pco_instr *fused = pco_fadd_csel(&b, user->dest[0], fa, fb, tv, fv,
+                                    .tst_op_main = zop,
+                                    .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+   info[user->dest[0].val].def = fused;
+   pco_instr_delete(user);
+   return true;
+}
+
+static bool try_fold_compare_csel(pco_block *block, pco_instr *user,
+                                  struct compare_zero_info *info)
+{
+   pco_ref mask = user->src[0];
+   if (!pco_ref_is_ssa(mask) || info[mask.val].uses != 1)
+      return false;
+   pco_instr *cmp = info[mask.val].def;
+   if (!try_fold_compare_csel_one(block, user, cmp, info, false))
+      return false;
+   info[mask.val].def = NULL;
+   info[mask.val].uses = 0;
+   pco_instr_delete(cmp);
+   return true;
+}
+
+/* Fold a multi-use BCMP (with at most 1 SSA operand so register pressure never
+ * increases) when every single use in the block is a foldable BCSEL.
+ */
+static bool fold_multi_use_bcmp_selects(pco_block *block,
+                                        struct compare_zero_info *info)
+{
+   bool progress = false;
+   /* Compute next after folding users[0..found-1], because
+    * try_fold_compare_csel_one() deletes and replaces user instructions
+    * (including a user immediately following cmp).
+    */
+   for (pco_instr *cmp = pco_first_instr(block);
+        cmp && cmp->parent_block == block;) {
+      if (!compare_zero_bcmp(cmp)) {
+         cmp = pco_next_instr(cmp);
+         continue;
+      }
+      pco_ref mask = cmp->dest[0];
+      if (!pco_ref_is_ssa(mask) || !compare_zero_value(mask, false) ||
+          info[mask.val].def != cmp) {
+         cmp = pco_next_instr(cmp);
+         continue;
+      }
+      unsigned uses = info[mask.val].uses;
+      if (uses < 2 || uses > 4) {
+         cmp = pco_next_instr(cmp);
+         continue;
+      }
+      unsigned ssa_inputs = (unsigned)pco_ref_is_ssa(cmp->src[0]) +
+                            (unsigned)pco_ref_is_ssa(cmp->src[1]);
+      if (ssa_inputs > 1) {
+         cmp = pco_next_instr(cmp);
+         continue;
+      }
+
+      pco_instr *users[4];
+      bool zero_fold[4];
+      bool zero_true_arr[4];
+      unsigned found = 0;
+      bool all_ok = true;
+      for (pco_instr *u = pco_next_instr(cmp);
+           u && u->parent_block == block && all_ok;
+           u = pco_next_instr(u)) {
+         unsigned ref_count = 0;
+         pco_foreach_instr_src_ssa (src, u) {
+            if (src->val == mask.val)
+               ++ref_count;
+         }
+         if (!ref_count)
+            continue;
+         if (ref_count != 1 || found >= uses || u->op != PCO_OP_BCSEL ||
+             !compare_zero_motion_instr(u) ||
+             !pco_refs_are_equal(u->src[0], mask, true)) {
+            all_ok = false;
+            break;
+         }
+         bool a = pco_refs_are_equal(u->src[1], pco_zero, true);
+         bool b = pco_refs_are_equal(u->src[2], pco_zero, true);
+         if (a != b) {
+            pco_ref other = u->src[a ? 2 : 1];
+            struct compare_zero_info *output = &info[u->dest[0].val];
+            if (!compare_zero_value(other, false) ||
+                compare_zero_preserve_alu_select(u, other) ||
+                info[mask.val].epoch != output->epoch ||
+                info[mask.val].position >= output->position ||
+                !compare_zero_route(cmp->src[0], PCO_IO_S0) ||
+                !compare_zero_route(cmp->src[1], PCO_IO_S3) ||
+                !compare_zero_route(other, PCO_IO_S1)) {
+               all_ok = false;
+               break;
+            }
+            zero_fold[found] = true;
+            zero_true_arr[found] = a;
+         } else if (!a) {
+            if (!try_fold_compare_csel_one(block, u, cmp, info, true)) {
+               all_ok = false;
+               break;
+            }
+            zero_fold[found] = false;
+            zero_true_arr[found] = false;
+         } else {
+            all_ok = false;
+            break;
+         }
+         users[found++] = u;
+      }
+      if (!all_ok || found != uses) {
+         cmp = pco_next_instr(cmp);
+         continue;
+      }
+
+      for (unsigned k = 0; k < found; ++k) {
+         pco_instr *u = users[k];
+         if (zero_fold[k]) {
+            pco_ref other = u->src[zero_true_arr[k] ? 2 : 1];
+            u->op = zero_true_arr[k] ? PCO_OP_BCMP_ZSEL_TRUE : PCO_OP_BCMP_ZSEL_FALSE;
+            u->num_srcs = 3;
+            u->src[0] = cmp->src[0];
+            u->src[1] = cmp->src[1];
+            u->src[2] = other;
+            memcpy(u->mod, cmp->mod, sizeof(u->mod));
+         } else {
+            bool folded = try_fold_compare_csel_one(block, u, cmp, info, false);
+            assert(folded);
+            (void)folded;
+         }
+      }
+      pco_instr *next = pco_next_instr(cmp);
+      for (unsigned s = 0; s < 2; ++s) {
+         if (pco_ref_is_ssa(cmp->src[s])) {
+            unsigned *u = &info[cmp->src[s].val].uses;
+            *u = *u > UINT_MAX - (found - 1) ? UINT_MAX : *u + (found - 1);
+         }
+      }
+      info[mask.val].def = NULL;
+      info[mask.val].uses = 0;
+      pco_instr_delete(cmp);
+      cmp = next;
+      progress = true;
+   }
+   return progress;
+}
+
+static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and,
+                                              struct compare_zero_info *info,
+                                              struct util_dynarray *block_defs)
 {
    pco_func *func = block->parent_func;
    pco_shader *shader = func->parent_shader;
-   if (shader->is_internal || shader->stage != MESA_SHADER_FRAGMENT ||
-       shader->data.common.spilled_temps ||
-       (shader->nir && shader->nir->info.float_controls_execution_mode) ||
-       !list_is_singular(&shader->funcs) ||
-       func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
-       !list_is_singular(&func->body) ||
-       pco_cf_node_head(&func->body) != &block->cf_node ||
-       !has_simple_ssa_uses(func) || shader_writes_shared_regs(shader))
+   const bool pair_frag = shader->stage == MESA_SHADER_FRAGMENT &&
+                          shader->data.common.native_texture_fetch;
+   bool has_candidate = false;
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr->op == PCO_OP_BCSEL ||
+          (include_and && instr->op == PCO_OP_LOGICAL) ||
+          (pair_frag && (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX))) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
       return false;
 
-   struct compare_zero_info *info =
-      rzalloc_array(NULL, struct compare_zero_info, func->next_ssa);
-   if (!info)
-      return false;
    unsigned epoch = 0, position = 0;
    bool progress = false;
-   /* One linear census; source use counts include every source slot. Reject
-    * malformed IDs/duplicate definitions before any instruction is changed.
+   util_dynarray_clear(block_defs);
+   /* info[val].uses was counted once across the whole function; populate only
+    * definitions scoped to this block and clear them on exit. Reject duplicate
+    * definitions before any instruction is changed.
     */
    pco_foreach_instr_in_block (instr, block) {
       if (epoch == UINT_MAX || position == UINT_MAX)
@@ -1251,15 +1796,12 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
          info[dest->val].def = instr;
          info[dest->val].epoch = epoch;
          info[dest->val].position = position;
-      }
-      pco_foreach_instr_src_ssa (src, instr) {
-         if (src->val >= func->next_ssa)
-            goto done;
-         info[src->val].uses = MIN2(info[src->val].uses + 1, 2);
+         unsigned id = dest->val;
+         util_dynarray_append(block_defs, id);
       }
    }
 
-   pco_foreach_instr_in_block (user, block) {
+   pco_foreach_instr_in_block_safe (user, block) {
       if (!compare_zero_motion_instr(user))
          continue;
       pco_ref mask = pco_ref_null(), other = pco_ref_null();
@@ -1269,8 +1811,11 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
             progress |= bypass_complemented_compare(user, info);
          bool a = pco_refs_are_equal(user->src[1], pco_zero, true);
          bool b = pco_refs_are_equal(user->src[2], pco_zero, true);
-         if (a == b)
+         if (a == b) {
+            if (!a)
+               progress |= try_fold_compare_csel(block, user, info);
             continue;
+         }
          mask = user->src[0];
          other = user->src[a ? 2 : 1];
          zero_true = a;
@@ -1324,29 +1869,309 @@ static bool fold_compare_zero_select_in_block(pco_block *block, bool include_and
       pco_instr_delete(cmp);
       progress = true;
    }
-   if (shader->data.common.native_texture_fetch) {
-      for (unsigned id = 0; id < func->next_ssa; id++) {
-         if (info[id].def && info[id].def->op == PCO_OP_BCMP_ZSEL_TRUE)
-            progress |= pair_complementary_scmp(info[id].def, info);
+   progress |= fold_multi_use_bcmp_selects(block, info);
+   if (pair_frag) {
+      util_dynarray_foreach (block_defs, unsigned, pid) {
+         pco_instr *def = info[*pid].def;
+         if (def && def->op == PCO_OP_BCMP_ZSEL_TRUE)
+            progress |= pair_complementary_scmp(def, info);
       }
-      for (unsigned id = 0; id < func->next_ssa; id++) {
-         pco_instr *def = info[id].def;
+      util_dynarray_foreach (block_defs, unsigned, pid) {
+         pco_instr *def = info[*pid].def;
          if (def && (def->op == PCO_OP_MIN || def->op == PCO_OP_MAX))
             progress |= pair_scalar_extrema(def, info);
       }
    }
 done:
-   ralloc_free(info);
+   util_dynarray_foreach (block_defs, unsigned, pid)
+      info[*pid].def = NULL;
+   return progress;
+}
+
+static bool minmax_nan_plain_op(const pco_instr *instr, uint64_t allowed_mods)
+{
+   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32 ||
+       pco_ref_get_chans(instr->dest[0]) != 1 ||
+       pco_ref_has_mods_set(instr->dest[0]))
+      return false;
+   u_foreach_bit64 (mod, pco_op_info[instr->op].mods) {
+      if (!(allowed_mods & (UINT64_C(1) << mod)) && pco_instr_mod_is_set(instr, mod))
+         return false;
+   }
+   return true;
+}
+
+static bool minmax_nan_pure_operand(pco_ref ref, bool writes_shared)
+{
+   if (pco_ref_get_bits(ref) != 32 || pco_ref_get_chans(ref) != 1 ||
+       pco_ref_is_idx_reg(ref))
+      return false;
+   if (pco_ref_is_ssa(ref))
+      return true;
+   if (!pco_ref_is_reg(ref))
+      return false;
+   enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   return cls == PCO_REG_CLASS_CONST ||
+          (!writes_shared && cls == PCO_REG_CLASS_SHARED);
+}
+
+static bool minmax_nan_is_isnan_cmp(const pco_instr *cmp, pco_ref *out_val,
+                                    bool writes_shared)
+{
+   const uint64_t cmp_mods = BITFIELD64_BIT(PCO_OP_MOD_TST_OP_MAIN) |
+                             BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN);
+   if (!cmp || cmp->op != PCO_OP_BCMP || cmp->num_srcs != 2 ||
+       !minmax_nan_plain_op(cmp, cmp_mods) ||
+       pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_F32 ||
+       pco_instr_get_tst_op_main(cmp) != PCO_TST_OP_MAIN_NOTEQUAL ||
+       !pco_refs_are_equal(cmp->src[0], cmp->src[1], true) ||
+       !minmax_nan_pure_operand(cmp->src[0], writes_shared))
+      return false;
+   *out_val = cmp->src[0];
+   return true;
+}
+
+static bool minmax_nan_is_extrema(const pco_instr *ext, bool writes_shared)
+{
+   if (!ext || (ext->op != PCO_OP_MIN && ext->op != PCO_OP_MAX) ||
+       ext->num_srcs != 2 ||
+       !minmax_nan_plain_op(ext, BITFIELD64_BIT(PCO_OP_MOD_TST_TYPE_MAIN)) ||
+       pco_instr_get_tst_type_main(ext) != PCO_TST_TYPE_MAIN_F32)
+      return false;
+   return minmax_nan_pure_operand(ext->src[0], writes_shared) &&
+          minmax_nan_pure_operand(ext->src[1], writes_shared);
+}
+
+/* Hardware O_MIN(a, c) / O_MAX(a, c) execute (a < c) ? a : c / (a > c) ? a : c.
+ * Whenever a is NaN, the hardware comparison is unordered (false) and MOVC
+ * returns c bit-for-bit. Thus bcsel(isnan(a), c, min/max(a, c)) is identical
+ * to min/max(a, c), and bcsel(isnan(a), c, bcsel(isnan(c), a, min/max(a, c)))
+ * is identical to bcsel(isnan(c), a, min/max(a, c)) for strict IEEE-754
+ * minNum/maxNum semantics (including signed-zero tie handling outside).
+ */
+static bool pco_opt_prune_redundant_minmax_nan(pco_shader *shader)
+{
+   bool progress = false;
+   bool writes_shared = shader_writes_shared_regs(shader);
+   bool denorm_preserve =
+      shader->nir &&
+      nir_is_denorm_preserve(shader->nir->info.float_controls_execution_mode, 32);
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+      pco_instr **defs = rzalloc_array(NULL, pco_instr *, func->next_ssa);
+      unsigned *uses = rzalloc_array(NULL, unsigned, func->next_ssa);
+      pco_ref *repl = rzalloc_array(NULL, pco_ref, func->next_ssa);
+      if (!defs || !uses || !repl) {
+         ralloc_free(defs);
+         ralloc_free(uses);
+         ralloc_free(repl);
+         continue;
+      }
+
+      bool valid = true;
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (dest, instr) {
+            if (dest->val >= func->next_ssa || defs[dest->val]) {
+               valid = false;
+               break;
+            }
+            defs[dest->val] = instr;
+         }
+         if (!valid)
+            break;
+         pco_foreach_instr_src_ssa (src, instr) {
+            if (src->val >= func->next_ssa) {
+               valid = false;
+               break;
+            }
+            if (uses[src->val] < UINT_MAX)
+               ++uses[src->val];
+         }
+         if (!valid)
+            break;
+      }
+      if (!valid) {
+         ralloc_free(defs);
+         ralloc_free(uses);
+         ralloc_free(repl);
+         continue;
+      }
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr) {
+            pco_ref cur = *src;
+            bool changed = false;
+            while (pco_ref_is_ssa(cur) && !pco_ref_is_null(repl[cur.val])) {
+               pco_ref next = repl[cur.val];
+               if (cur.flr)
+                  next = pco_ref_flr(next);
+               else if (cur.abs)
+                  next = pco_ref_abs(next);
+               next.neg ^= cur.neg;
+               cur = next;
+               changed = true;
+            }
+            if (changed) {
+               *src = cur;
+               progress = true;
+            }
+         }
+
+         if (instr->op != PCO_OP_BCSEL || instr->num_srcs != 3 ||
+             !minmax_nan_plain_op(instr, 0))
+            continue;
+
+         pco_ref cond = instr->src[0];
+         pco_ref tv = instr->src[1];
+         pco_ref fv = instr->src[2];
+         if (!pco_ref_is_ssa(cond) || pco_ref_has_mods_set(cond) ||
+             !pco_ref_is_ssa(fv) || pco_ref_has_mods_set(fv) ||
+             !minmax_nan_pure_operand(tv, writes_shared))
+            continue;
+
+         pco_instr *cmp = defs[cond.val];
+         pco_instr *fdef = defs[fv.val];
+         pco_ref u;
+         if (!cmp || !fdef ||
+             cmp->parent_block != instr->parent_block ||
+             fdef->parent_block != instr->parent_block ||
+             !minmax_nan_is_isnan_cmp(cmp, &u, writes_shared))
+            continue;
+
+         bool redundant = false;
+         if (minmax_nan_is_extrema(fdef, writes_shared)) {
+            /* Case 1: bcsel(isnan(u), tv, min/max(u, tv)) === min/max(u, tv). */
+            if (pco_refs_are_equal(fdef->src[0], u, true) &&
+                pco_refs_are_equal(fdef->src[1], tv, true)) {
+               redundant = true;
+            } else if (!denorm_preserve && uses[fv.val] == 1 &&
+                       pco_refs_are_equal(fdef->src[1], u, true) &&
+                       pco_refs_are_equal(fdef->src[0], tv, true) &&
+                       pco_const_is_normal_f32(shader, tv) &&
+                       compare_zero_route(tv, PCO_IO_S3) &&
+                       compare_zero_route(u, PCO_IO_S0)) {
+               /* Single-use min/max(finite_normal_const, u) guarded by
+                * isnan(u) -> const: swap operands so hardware returns const
+                * on unordered u directly without needing any NaN select.
+                */
+               SWAP(fdef->src[0], fdef->src[1]);
+               redundant = true;
+            }
+         } else if (fdef->op == PCO_OP_BCSEL && fdef->num_srcs == 3 &&
+                    minmax_nan_plain_op(fdef, 0) &&
+                    pco_ref_is_ssa(fdef->src[0]) && !pco_ref_has_mods_set(fdef->src[0]) &&
+                    pco_ref_is_ssa(fdef->src[2]) && !pco_ref_has_mods_set(fdef->src[2])) {
+            /* Case 2: bcsel(isnan(u), v, bcsel(isnan(v), u, min/max(u, v))). */
+            pco_instr *cmp2 = defs[fdef->src[0].val];
+            pco_instr *ext = defs[fdef->src[2].val];
+            pco_ref v;
+            if (cmp2 && ext &&
+                cmp2->parent_block == instr->parent_block &&
+                ext->parent_block == instr->parent_block &&
+                minmax_nan_is_isnan_cmp(cmp2, &v, writes_shared) &&
+                minmax_nan_is_extrema(ext, writes_shared) &&
+                pco_refs_are_equal(ext->src[0], u, true) &&
+                pco_refs_are_equal(ext->src[1], v, true) &&
+                pco_refs_are_equal(fdef->src[1], u, true) &&
+                pco_refs_are_equal(tv, v, true)) {
+               redundant = true;
+            }
+         }
+
+         if (redundant) {
+            repl[instr->dest[0].val] = fv;
+            progress = true;
+         }
+      }
+
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond) && !pco_ref_is_null(repl[pif->cond.val])) {
+            pco_ref cur = pif->cond;
+            while (pco_ref_is_ssa(cur) && !pco_ref_is_null(repl[cur.val]))
+               cur = repl[cur.val];
+            pif->cond = cur;
+            progress = true;
+         }
+      }
+
+      ralloc_free(defs);
+      ralloc_free(uses);
+      ralloc_free(repl);
+   }
+
    return progress;
 }
 
 static bool pco_opt_fold_compare_zero_selects(pco_shader *shader)
 {
-   bool progress = false;
-   pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_block_in_func (block, func)
-         progress |= fold_compare_zero_select_in_block(block, true);
+   if (shader->is_internal ||
+       (shader->stage != MESA_SHADER_FRAGMENT &&
+        shader->stage != MESA_SHADER_VERTEX) ||
+       shader->data.common.spilled_temps ||
+       (shader->nir && shader->nir->info.float_controls_execution_mode) ||
+       !list_is_singular(&shader->funcs))
+      return false;
+
+   pco_func *func = list_first_entry(&shader->funcs, pco_func, link);
+   if (func->type != PCO_FUNC_TYPE_ENTRYPOINT || func->num_params ||
+       !func->next_ssa || shader_writes_shared_regs(shader))
+      return false;
+
+   struct compare_zero_info *info =
+      rzalloc_array(NULL, struct compare_zero_info, func->next_ssa);
+   if (!info)
+      return false;
+
+   bool valid = true;
+   pco_foreach_instr_in_func (instr, func) {
+      if (!pco_op_info[instr->op].has_target_cf_node &&
+          !list_is_empty(&instr->phi_srcs)) {
+         valid = false;
+         break;
+      }
+      pco_foreach_instr_dest_ssa (dest, instr) {
+         if (dest->val >= func->next_ssa) {
+            valid = false;
+            break;
+         }
+      }
+      if (!valid)
+         break;
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val >= func->next_ssa) {
+            valid = false;
+            break;
+         }
+         if (info[src->val].uses < UINT_MAX)
+            ++info[src->val].uses;
+      }
+      if (!valid)
+         break;
    }
+   if (valid && !list_is_singular(&func->body)) {
+      pco_foreach_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond)) {
+            if (pif->cond.val >= func->next_ssa) {
+               valid = false;
+               break;
+            }
+            if (info[pif->cond.val].uses < UINT_MAX)
+               ++info[pif->cond.val].uses;
+         }
+      }
+   }
+
+   bool progress = false;
+   if (valid) {
+      struct util_dynarray block_defs = UTIL_DYNARRAY_INIT;
+      pco_foreach_block_in_func (block, func)
+         progress |= fold_compare_zero_select_in_block(block, true, info, &block_defs);
+      util_dynarray_fini(&block_defs);
+   }
+   ralloc_free(info);
    return progress;
 }
 
@@ -1363,7 +2188,13 @@ bool pco_opt(pco_shader *shader)
 
    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_back_prop);
-   PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   for (unsigned iter = 0; iter < 8; ++iter) {
+      bool fwd_progress = false;
+      PCO_PASS(fwd_progress, shader, pco_opt_fwd_prop);
+      progress |= fwd_progress;
+      if (!fwd_progress)
+         break;
+   }
 
    bool sat_progress = false;
    PCO_PASS(sat_progress, shader, pco_opt_fold_ditr_sat);
@@ -1381,8 +2212,16 @@ bool pco_opt(pco_shader *shader)
 
    PCO_PASS(progress, shader, pco_opt_prop_hw_comps);
 
+   if (pco_opt_fold_neg_into_producers(shader, &ctx)) {
+      progress = true;
+      PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   }
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_packed_pixout);
+   if (pco_opt_prune_redundant_minmax_nan(shader)) {
+      progress = true;
+      PCO_PASS(progress, shader, pco_dce);
+   }
    PCO_PASS(progress, shader, pco_opt_fold_compare_zero_selects);
    ralloc_free(ctx.mem_ctx);
    return progress;

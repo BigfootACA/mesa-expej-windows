@@ -1565,7 +1565,8 @@ static int bo_create(struct drm_pvr_ioctl_create_bo_args *args)
    const bool bypass = (args->flags & DRM_PVR_BO_BYPASS_DEVICE_CACHE) != 0;
    /* A cached CPU mapping: the owner calls pvr_native_os_sync_map() around
     * its CPU accesses (sunxi_gpu_uapi.h, SUNXI_GPU_BO_FLAG_CPU_CACHED). */
-   bo->cached = !bypass && (args->flags & PVR_NATIVE_BO_CPU_CACHED) != 0;
+   bo->cached = !bypass &&
+                (args->flags & (PVR_NATIVE_BO_CPU_CACHED | DRM_PVR_BO_CPU_CACHED)) != 0;
    uint64_t phys = 0;
    /* For the display engine: one run of pages, below 4 GiB (its primary
     * plane has only ever been given such addresses). A kernel driver before

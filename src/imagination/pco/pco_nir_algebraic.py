@@ -31,7 +31,7 @@ def lowered_fround_even(src):
    res = ('fcopysign_pco', result_temp, src)
    return res
 
-lower_algebraic.append((('fround_even', a), lowered_fround_even(a)))
+lower_algebraic.append((('fround_even', 'a@32'), lowered_fround_even(a)))
 
 # For negative operands, find the highest zero bit of the original value.
 # Form the complement with a sign mask so no signed conditional select is needed.
@@ -101,6 +101,18 @@ lower_scmp = [
 ]
 
 lower_algebraic_late.extend(lower_scmp)
+
+# Fuse 32-bit integer multiply-add into a single USC imadd32 instruction, and
+# fold narrow-then-widen integer conversions so trans_int_conv avoids a
+# redundant mask before sign-extension shifts.
+lower_algebraic_late.extend([
+   (('iadd', ('imul(is_used_once)', 'a@32', 'b@32'), 'c@32'),
+    ('imad', 'a', 'b', 'c')),
+   (('i2i32', ('i2i16', 'a@32')), ('ishr', ('ishl', 'a', 16), 16)),
+   (('i2i32', ('i2i8', 'a@32')), ('ishr', ('ishl', 'a', 24), 24)),
+   (('u2u32', ('u2u16', 'a@32')), ('iand', 'a', 0xffff)),
+   (('u2u32', ('u2u8', 'a@32')), ('iand', 'a', 0xff)),
+])
 
 # TODO: core-specific info.
 params=[]

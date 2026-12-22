@@ -34,6 +34,7 @@ struct pvr_descriptor_set_layout_binding {
    uint32_t stage_flags; /** Which stages can use this binding. */
 
    uint32_t descriptor_count;
+   uint32_t first_desc_idx;
    uint32_t immutable_sampler_count;
    struct pvr_sampler **immutable_samplers;
 
@@ -107,6 +108,8 @@ struct pvr_descriptor_set {
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
+   uint64_t lod_dep_mask;
+   bool lod_dep_overflow;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
