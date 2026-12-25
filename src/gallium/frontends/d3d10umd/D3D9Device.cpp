@@ -356,6 +356,61 @@ D3D9ShareEscape(D3D9Device *dev, uint32_t op, uint64_t token,
    return hr;
 }
 
+extern "C" struct pipe_resource *pvr_native_gpu_target_import(struct pipe_screen *screen,
+                                                              const struct pipe_resource *templ, uint64_t token,
+                                                              unsigned stride);
+extern "C" bool pvr_native_gpu_target_copy(struct pipe_context *ctx, struct pipe_resource *resource, unsigned dst_x, unsigned dst_y,
+                                           struct pipe_resource *target, uint64_t *seq);
+
+extern "C" bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *resource);
+
+/* GPU-written presents, as SunxiGpuDstAcquire (Resource.cpp): import the OS surface r was last presented to. */
+static void
+D3D9GpuDstAcquire(D3D9Device *dev, D3D9Resource *r)
+{
+   pipe_resource_reference(&r->gpu_dst, NULL);
+   r->gpu_dst_id = 0;
+   if (r->gpu_dst_fail >= 4)
+      return;
+   SUNXI_WDDM_SHARE_ESC esc;
+   memset(&esc, 0, sizeof(esc));
+   esc.magic = SUNXI_WDDM_SHARE_ESC_MAGIC;
+   esc.version = SUNXI_WDDM_SHARE_ESC_VERSION;
+   esc.op = SUNXI_WDDM_SHARE_ESC_GPUDST;
+   esc.payload_bytes = (uint32_t)(sizeof(esc) - 6u * sizeof(uint32_t));
+   esc.share_token = r->share_token;
+   D3DDDICB_ESCAPE cb;
+   memset(&cb, 0, sizeof(cb));
+   cb.hDevice = dev->hRTDevice;
+   cb.pPrivateDriverData = &esc;
+   cb.PrivateDriverDataSize = sizeof(esc);
+   const HRESULT hr = dev->callbacks.pfnEscapeCb(dev->adapter->hRTAdapter, &cb);
+   const uint32_t dx = esc.reserved & 0xFFFFu, dy = esc.reserved >> 16, dw = esc.row_bytes / 4u;
+   if (SUCCEEDED(hr) && !esc.status && esc.user_ptr && esc.generation &&
+       (uint64_t)dx + r->res->width0 <= dw && (uint64_t)dy + r->res->height0 <= esc.height) {
+      struct pipe_resource templ;
+      memset(&templ, 0, sizeof(templ));
+      templ.target = PIPE_TEXTURE_2D;
+      templ.format = esc.payload_bytes == (uint32_t)D3DDDIFMT_X8R8G8B8 ? PIPE_FORMAT_B8G8R8X8_UNORM :
+                                                                          PIPE_FORMAT_B8G8R8A8_UNORM;
+      templ.width0 = dw;
+      templ.height0 = esc.height;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.bind = PIPE_BIND_RENDER_TARGET;
+      templ.usage = PIPE_USAGE_DEFAULT;
+      r->gpu_dst = pvr_native_gpu_target_import(dev->pipe->screen, &templ, esc.user_ptr, esc.pitch);
+   }
+   if (!r->gpu_dst) {
+      r->gpu_dst_fail++;
+      return;
+   }
+   r->gpu_dst_id = esc.generation;
+   r->gpu_dst_fail = 0;
+   r->gpu_dst_x = dx;
+   r->gpu_dst_y = dy;
+}
+
 /* Publish/sync a D3D9 surface to KMD before pfnPresentCb (zero-copy BO or share store). */
 static void
 D3D9SyncResourceToWddm(D3D9Device *dev, D3D9Resource *r)
@@ -374,9 +429,33 @@ D3D9SyncResourceToWddm(D3D9Device *dev, D3D9Resource *r)
             return;
          }
       } else {
+         /* The GPU puts the frame into the OS surface after drawing it; the
+          * kernel driver then only waits for that (pitch 2, no copy). */
+         uint64_t copy_seq = 0;
+         const bool gpu_wrote = r->gpu_dst &&
+            pvr_native_gpu_target_copy(dev->pipe, r->res, r->gpu_dst_x, r->gpu_dst_y, r->gpu_dst, &copy_seq);
+         if (r->gpu_dst && !gpu_wrote) {
+            pipe_resource_reference(&r->gpu_dst, NULL);
+            r->gpu_dst_id = 0;
+            r->gpu_dst_fail = 4;
+         }
+         /* The kernel driver copies the frame later: the next one goes into the other pages of this buffer, once
+          * their own copy is done (as SunxiZeroCopyBltPresent). Without a second set of pages the GPU is waited
+          * for here and the present copies at once. */
+         bool piped = true;
+         if (!gpu_wrote) {
+            D3D9ShareEscape(dev, SUNXI_WDDM_SHARE_ESC_WAITCOPY, r->share_token, NULL, 0, 0, 0, NULL);
+            piped = pvr_native_share_rotate(dev->pipe, r->res);
+            if (!piped)
+               pvr_native_share_present(dev->pipe, r->res);
+         }
          uint32_t reply = 0;
-         D3D9ShareEscape(dev, SUNXI_WDDM_SHARE_ESC_QUERY, r->share_token,
-                         (const void *)(uintptr_t)seq, 1u, 0, 0, &reply);
+         const HRESULT hr = D3D9ShareEscape(dev, SUNXI_WDDM_SHARE_ESC_QUERY, r->share_token,
+                                            piped ? (const void *)(uintptr_t)(gpu_wrote ? copy_seq : seq) : NULL,
+                                            gpu_wrote ? 2u : piped ? 1u : 0u, 0, gpu_wrote ? r->gpu_dst_id : 0u, &reply);
+         /* A target to write from the next frame on (new, moved or gone). */
+         if (SUCCEEDED(hr) && piped && (reply & SUNXI_WDDM_SHARE_REPLY_GPU_DST))
+            D3D9GpuDstAcquire(dev, r);
          return;
       }
    }
@@ -764,9 +843,9 @@ SyncRasterizer(D3D9Device *dev)
       r.offset_tri = 1;
       r.offset_line = 1;
       r.offset_point = 1;
-      r.offset_units = depth_bias * (float)(1 << 24);
+      r.offset_units = depth_bias;   /* In units of depth. */
       r.offset_scale = slope_bias;
-      r.offset_units_unscaled = 0;
+      r.offset_units_unscaled = 1;
    }
    cso_set_rasterizer(dev->cso, &r);
 }
@@ -2329,6 +2408,10 @@ D3D9SetDepthStencil(HANDLE hDevice, CONST D3DDDIARG_SETDEPTHSTENCIL *pData)
    return S_OK;
 }
 
+extern "C" bool pvr_native_clear_rect(struct pipe_context *ctx, struct pipe_resource *resource, unsigned level, unsigned layer,
+                                      unsigned format, const union pipe_color_union *color,
+                                      unsigned x, unsigned y, unsigned width, unsigned height);
+
 static void
 D3D9ClearSurfaceColor(D3D9Device *dev, D3D9Resource *dst, UINT subres,
                       const union pipe_color_union *color,
@@ -2384,7 +2467,11 @@ D3D9ClearSurfaceColor(D3D9Device *dev, D3D9Resource *dst, UINT subres,
       return;
    }
 
-   /* Sub-rect fallback when driver lacks clear_render_target (e.g. pvr_native) */
+   if (dev->adapter->is_pvr_native &&
+       pvr_native_clear_rect(dev->pipe, dst->res, level, layer, fmt, color, x, y, w, h))
+      return;
+
+   /* Compressed or multisampled images (pvr_native). */
    struct pipe_box box;
    box.x = (int)x; box.y = (int)y; box.z = (int)layer;
    box.width = (int)w; box.height = (int)h; box.depth = 1;
@@ -2560,6 +2647,9 @@ CreateResourceCommon(D3D9Device *dev, D3DDDIARG_CREATERESOURCE *pData)
    r->surf_count = pData->SurfCount;
    r->samples = (UINT)pData->MultisampleType > 1 ? (UINT)pData->MultisampleType : 1u;
    r->fvf = pData->Fvf;
+   /* GPU-written presents only for a swap chain whose buffers are discarded: with D3DSWAPEFFECT_COPY a present can
+    * show a part of the buffer, which only the kernel driver sees; the GPU would have put all of it into the window. */
+   r->gpu_dst_fail = flags.DiscardRenderTarget ? 0 : 4;
    r->is_buffer = (flags.VertexBuffer || flags.IndexBuffer);
    r->is_cube = (flags.CubeMap != 0);
    r->is_volume = (flags.Volume != 0);
@@ -2672,9 +2762,21 @@ CreateResourceCommon(D3D9Device *dev, D3DDDIARG_CREATERESOURCE *pData)
       if (dev->adapter->is_pvr_native && presentable && templ.target == PIPE_TEXTURE_2D &&
           templ.last_level == 0 && templ.nr_samples <= 1 &&
           util_format_get_blocksize(pf) == 4 && !util_format_is_depth_or_stencil(pf)) {
-         if (flags.SharedResource || flags.Primary)
+         /* A back buffer (a render target that is no texture) has to be plain rows: a
+          * twiddled one cannot be offered, and each present read it back with the CPU. */
+         if (flags.SharedResource || flags.Primary || !flags.Texture)
             templ.bind |= PIPE_BIND_SHARED;
          templ.flags |= D3D9_RESOURCE_FLAG_ENGINE;
+      }
+
+      /* The GPU side of a system memory surface (GetRenderTargetData, UpdateSurface): only copies
+       * and the CPU touch it. Plain rows in a cached mapping, as a D3D11 staging texture: read
+       * through a write-combined one a 1080p frame took 50 ms. */
+      if (s0.pSysMem && dev->adapter->is_pvr_native && templ.target == PIPE_TEXTURE_2D && !templ.last_level &&
+          templ.nr_samples <= 1 && !flags.Texture && !presentable && !util_format_is_depth_or_stencil(pf) &&
+          !util_format_is_compressed(pf)) {
+         templ.usage = PIPE_USAGE_STAGING;
+         templ.bind |= PIPE_BIND_LINEAR;
       }
    }
 
@@ -3041,6 +3143,7 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE hResource)
    }
    pipe_sampler_view_reference(&r->sview, NULL);
    pipe_sampler_view_reference(&r->sview_srgb, NULL);
+   pipe_resource_reference(&r->gpu_dst, NULL);
    pipe_resource_reference(&r->res, NULL);
 
    if (r->hAllocation && dev->callbacks.pfnDeallocateCb) {
@@ -3111,12 +3214,20 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
       } else {
          u_box_1d(0, r->width, &box);
       }
+      /* D3DLOCK_DISCARD gives up the whole buffer, whatever range is locked: map all of it, so that the driver can
+       * hand out new storage instead of waiting for the GPU or keeping a second copy (as the D3D11 front end). */
+      const UINT lock_offset = (UINT)box.x;
+      const bool discard_all = pData->Flags.Discard && !pData->Flags.ReadOnly && !pData->Flags.NoOverwrite;
+      if (discard_all) {
+         usage = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+         u_box_1d(0, r->width, &box);
+      }
       struct pipe_transfer *xfer = nullptr;
       void *ptr = dev->pipe->buffer_map(dev->pipe, r->res, 0, usage, &box, &xfer);
       if (!ptr || !xfer)
          return E_FAIL;
       r->transfers[sub] = xfer;
-      pData->pSurfData = ptr;
+      pData->pSurfData = discard_all ? static_cast<uint8_t *>(ptr) + lock_offset : ptr;
       pData->Pitch = r->width;
       pData->SlicePitch = r->width;
       return S_OK;
@@ -3626,7 +3737,9 @@ D3D9Present(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pData)
    if (src)
       D3D9SyncResourceToWddm(dev, src);
 
-   if (dst && dst->res && src && src->res && !dst->wddm_primary) {
+   /* A surface of the kernel's (token bit 63: a window's redirection surface, which the runtime opens when GDI is
+    * accelerated) is written by the present itself, below; only an application's surface is filled here. */
+   if (dst && dst->res && src && src->res && !dst->wddm_primary && !(dst->share_token >> 63)) {
       struct pipe_box box;
       u_box_2d(0, 0, MIN2(src->width, dst->width), MIN2(src->height, dst->height), &box);
       dev->pipe->resource_copy_region(dev->pipe, dst->res, 0, 0, 0, 0, src->res, 0, &box);

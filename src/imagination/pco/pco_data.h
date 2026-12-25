@@ -246,6 +246,12 @@ enum pco_image_meta {
 /* Two-dimensional integer views reuse the buffer-only size word. A positive
  * value is a byte pitch; a negative value encodes the tiled square's side. */
 #define PCO_IMAGE_META_2D_LAYOUT PCO_IMAGE_META_BUFFER_ELEMS
+/* The same word of a volume image in the native driver: the first slice of the
+ * view and, from bit 16, their number. */
+#define PCO_IMAGE_META_3D_WINDOW PCO_IMAGE_META_BUFFER_ELEMS
+/* And of a texel buffer there: the number of texels, and where they start. */
+#define PCO_IMAGE_META_BUFFER_START_SHIFT 28
+#define PCO_IMAGE_META_BUFFER_COUNT_MASK ((1u << PCO_IMAGE_META_BUFFER_START_SHIFT) - 1)
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {

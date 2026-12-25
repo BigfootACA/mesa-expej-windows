@@ -60,6 +60,7 @@ wddm_submit_with_syncs(struct pvr_wddm_winsys *wddm_ws,
    if (!pvr_wddm_sync_collect_fences(sync1, wddm_ws, fences, &count,
                                      SUNXI_GPU_SUBMIT_MAX_WAITS, &max_fence))
       overflow = true;
+   const uint32_t geom_wait_count = count;
    if (!pvr_wddm_sync_collect_fences(sync2, wddm_ws, fences, &count,
                                      SUNXI_GPU_SUBMIT_MAX_WAITS, &max_fence))
       overflow = true;
@@ -68,6 +69,13 @@ wddm_submit_with_syncs(struct pvr_wddm_winsys *wddm_ws,
       (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_WAIT_LIST) != 0u;
    const bool has_completed =
       (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED) != 0u;
+   const bool has_wait_on_frag =
+      (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_WAIT_ON_FRAG) != 0u;
+   if (has_wait_on_frag && !overflow && geom_wait_count == 0u && count > 0u &&
+       (sub->flags & SUNXI_GPU_SUBMIT_FLAG_COMBINED_GEOM_FRAG) &&
+       (count == 1u || has_wait_list)) {
+      sub->flags |= SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG;
+   }
    uint64_t completed = 0ULL;
    int32_t st;
 
@@ -1070,8 +1078,12 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
    sub.cmd_bytes = (uint32_t)sizeof(geom_cmd);
 
    const void *frag_ptr = NULL;
+   const bool has_geom_fence =
+      (wddm_ws->dev_query.hdr.reserved & SUNXI_GPU_DEV_CAP_GEOM_FENCE) != 0u;
    if (submit_info->has_fragment_job) {
       sub.flags |= SUNXI_GPU_SUBMIT_FLAG_COMBINED_GEOM_FRAG;
+      if (has_geom_fence && signal_sync_geom)
+         sub.flags |= SUNXI_GPU_SUBMIT_FLAG_GEOM_FENCE;
       sub.frag_bytes = (uint32_t)sizeof(frag_cmd);
       frag_ptr = &frag_cmd;
    }
@@ -1096,8 +1108,13 @@ VkResult PVR_PER_ARCH(wddm_winsys_render_submit)(
                        (uint32_t)st);
    }
 
+   const uint64_t geom_fence =
+      ((sub.flags & SUNXI_GPU_SUBMIT_FLAG_GEOM_FENCE) &&
+       sig_fence > 1ULL && !(sig_fence & SUNXI_VIDSCH_FENCE_TAG))
+         ? (sig_fence - 1ULL)
+         : sig_fence;
    if (signal_sync_geom)
-      pvr_wddm_sync_set_fence(signal_sync_geom, wddm_ws, sig_fence);
+      pvr_wddm_sync_set_fence(signal_sync_geom, wddm_ws, geom_fence);
    if (signal_sync_frag)
       pvr_wddm_sync_set_fence(signal_sync_frag, wddm_ws, sig_fence);
 

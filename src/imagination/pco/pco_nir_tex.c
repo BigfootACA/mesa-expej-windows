@@ -55,6 +55,24 @@ static inline nir_def *get_src_def(nir_tex_instr *tex,
  * \param[in] tex_state Texture state words.
  * \return The replacement/lowered def.
  */
+/* A texel buffer's size word in the native driver: the number of texels, and
+ * in the top four bits how many texels the view starts after the address in
+ * the descriptor, which has to be a multiple of 16 bytes. */
+static nir_def *buffer_elems(nir_builder *b, const pco_data *data, nir_def *meta)
+{
+   nir_def *word = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
+   return data->common.native_texture_fetch ?
+      nir_iand_imm(b, word, PCO_IMAGE_META_BUFFER_COUNT_MASK) : word;
+}
+
+static nir_def *buffer_texel(nir_builder *b, const pco_data *data, nir_def *meta, nir_def *texel)
+{
+   if (!data->common.native_texture_fetch)
+      return texel;
+   nir_def *word = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
+   return nir_iadd(b, texel, nir_ushr_imm(b, word, PCO_IMAGE_META_BUFFER_START_SHIFT));
+}
+
 static nir_def *lower_tex_query_basic(nir_builder *b,
                                       nir_tex_instr *tex,
                                       nir_def *tex_state,
@@ -75,7 +93,7 @@ static nir_def *lower_tex_query_basic(nir_builder *b,
          assert(tex->def.num_components == 1);
          assert(!tex->is_array);
 
-         return nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+         return buffer_elems(b, data, tex_meta);
       }
 
       nir_def *num_comps = nir_imm_int(b, tex->def.num_components);
@@ -511,11 +529,11 @@ load_smp_state_dominating(nir_builder *b, nir_def *elem, unsigned desc_set,
 }
 
 static nir_def *
-fetch_in_bounds(nir_builder *b, nir_tex_instr *tex, nir_def *state, nir_def *meta)
+fetch_in_bounds(nir_builder *b, const pco_data *data, nir_tex_instr *tex, nir_def *state, nir_def *meta)
 {
    nir_def *coords = get_src_def(tex, nir_tex_src_coord);
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
-      return nir_ult(b, coords, nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      return nir_ult(b, coords, buffer_elems(b, data, meta));
 
    nir_def *lod = get_src_def(tex, nir_tex_src_lod);
    nir_def *valid = nir_imm_true(b);
@@ -909,7 +927,7 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
    if (data->common.robust_image_access &&
        (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)) {
       oob = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
-      fetch_if = nir_push_if(b, fetch_in_bounds(b, tex, tex_state, tex_meta));
+      fetch_if = nir_push_if(b, fetch_in_bounds(b, data, tex, tex_state, tex_meta));
       data->common.uses.usclib = true;
    }
 
@@ -954,10 +972,11 @@ static nir_def *lower_tex(nir_builder *b, nir_instr *instr, void *cb_data)
 
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       params.sampler_dim = tex->sampler_dim;
+      nir_def *texel = buffer_texel(b, data, tex_meta, tex_srcs[nir_tex_src_coord]);
       tex_srcs[nir_tex_src_coord] =
          nir_vec2(b,
-                  nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
-                  nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
+                  nir_umod_imm(b, texel, 8192),
+                  nir_udiv_imm(b, texel, 8192));
    } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
@@ -1354,12 +1373,12 @@ static nir_def *native_image_bound(nir_builder *b, nir_def *meta)
    return nir_ine_imm(b, nir_iand_imm(b, info, PCO_IMAGE_META_NATIVE_BOUND), 0);
 }
 
-static nir_def *native_image_coord_in_bounds(nir_builder *b,
+static nir_def *native_image_coord_in_bounds(nir_builder *b, const pco_data *data,
                                             enum glsl_sampler_dim dim, bool is_array,
                                             nir_def *coords, nir_def *tex_state, nir_def *tex_meta)
 {
    if (dim == GLSL_SAMPLER_DIM_BUF)
-      return nir_ult(b, coords, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      return nir_ult(b, coords, buffer_elems(b, data, tex_meta));
 
    unsigned components = coords->num_components;
    unsigned size_components = dim == GLSL_SAMPLER_DIM_CUBE && !is_array ? 2 : components;
@@ -1445,7 +1464,7 @@ static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data
                                                    .desc_set = desc_set,
                                                    .binding = binding);
 
-         return nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+         return buffer_elems(b, data, tex_meta);
       }
 
       nir_def *tex_state = nir_load_tex_state_pco(b,
@@ -1686,9 +1705,11 @@ static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data
           * image space before calculating a tiled offset. */
          nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
                                               .desc_set = desc_set, .binding = binding);
-         nir_def *valid = native_image_coord_in_bounds(b, image_dim, is_array,
+         nir_def *valid = native_image_coord_in_bounds(b, data, image_dim, is_array,
                                                        coords, tex_state, meta);
          nir_push_if(b, valid);
+         if (image_dim == GLSL_SAMPLER_DIM_BUF)
+            coords = buffer_texel(b, data, meta, coords);
       }
 
       if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
@@ -1829,10 +1850,12 @@ static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data
       /* Check API coordinates before translating buffer and cube images. */
       meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
                                   .desc_set = desc_set, .binding = binding);
-      nir_def *valid = native_image_coord_in_bounds(b, image_dim, is_array,
+      nir_def *valid = native_image_coord_in_bounds(b, data, image_dim, is_array,
                                                     coords, tex_state, meta);
       data->common.uses.usclib = true;
       nir_push_if(b, valid);
+      if (image_dim == GLSL_SAMPLER_DIM_BUF)
+         coords = buffer_texel(b, data, meta, coords);
       bool buffer = image_dim == GLSL_SAMPLER_DIM_BUF;
       if ((intr->intrinsic == nir_intrinsic_image_deref_load ||
            intr->intrinsic == nir_intrinsic_image_deref_store) && !ia &&
@@ -2031,10 +2054,38 @@ static nir_def *lower_image_view(nir_builder *b, nir_instr *instr, void *cb_data
    return load ? value : NIR_LOWER_INSTR_PROGRESS_REPLACE;
 }
 
+/* The view of a volume image has a window of slices: the first one and their
+ * number, sixteen bits each, in the word that holds the layout of 2D images. */
+static nir_def *lower_volume_image(nir_builder *b, nir_instr *instr, void *cb_data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   nir_def *resource = intr->src[0].ssa;
+   nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT,
+      nir_channel(b, resource, 2),
+      .desc_set = nir_scalar_as_uint(nir_scalar_resolved(resource, 0)),
+      .binding = nir_scalar_as_uint(nir_scalar_resolved(resource, 1)));
+   nir_def *window = nir_channel(b, meta, PCO_IMAGE_META_3D_WINDOW);
+   nir_def *slices = nir_ushr_imm(b, window, 16);
+   if (intr->intrinsic == nir_intrinsic_image_deref_size)
+      return nir_vector_insert_imm(b, lower_image_view(b, instr, cb_data, NULL), slices, 2);
+
+   /* A slice outside the window becomes one outside the image. */
+   nir_def *coords = intr->src[1].ssa;
+   nir_def *z = nir_channel(b, coords, 2);
+   z = nir_bcsel(b, nir_ult(b, z, slices), nir_iadd(b, z, nir_iand_imm(b, window, 0xffff)),
+                 nir_imm_int(b, -1));
+   nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coords, z, 2));
+   return lower_image_view(b, instr, cb_data, NULL);
+}
+
 static nir_def *lower_image(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    struct state *state = cb_data;
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (state->data->common.native_texture_fetch &&
+       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_3D &&
+       intr->intrinsic != nir_intrinsic_image_deref_samples)
+      return lower_volume_image(b, instr, cb_data);
    if (!state->data->common.native_texture_fetch ||
        nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_2D ||
        nir_intrinsic_image_array(intr) ||

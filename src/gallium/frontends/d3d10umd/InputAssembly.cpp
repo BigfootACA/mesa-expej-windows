@@ -292,6 +292,7 @@ CreateElementLayout(
    unsigned num_elements = pCreateElementLayout->NumElements;
    SunxiDrawLog("CreateElementLayout %p n=%u\n", (void *)pElementLayout, num_elements);
    unsigned max_elements = 0;
+   uint32_t used = 0;
    for (unsigned i = 0; i < num_elements; i++) {
       const D3D10DDIARG_INPUT_ELEMENT_DESC* pVertexElement =
             &pCreateElementLayout->pVertexElements[i];
@@ -324,11 +325,23 @@ CreateElementLayout(
       }
 
       max_elements = MAX2(max_elements, pVertexElement->InputRegister + 1);
+      used |= 1u << pVertexElement->InputRegister;
    }
 
-   /* XXX: What do we do when there's a gap? */
-   if (max_elements != num_elements) {
-      DebugPrintf("%s: gap\n", __func__);
+   /* The registers between hold system values (SV_VertexID before the first
+    * element) or what the shader does not read. The driver takes no gaps: read
+    * any word of the first element there. Until 1.0.0.762 the draws were
+    * dropped. */
+   for (unsigned reg = 0; reg < max_elements; reg++) {
+      if (used & (1u << reg))
+         continue;
+      const struct pipe_vertex_element *first =
+         &pElementLayout->state.velems[pCreateElementLayout->pVertexElements[0].InputRegister];
+      struct pipe_vertex_element *ve = &pElementLayout->state.velems[reg];
+      ve->src_offset = first->src_offset & ~3u;
+      ve->vertex_buffer_index = first->vertex_buffer_index;
+      ve->instance_divisor = first->instance_divisor;
+      ve->src_format = PIPE_FORMAT_R32_FLOAT;
    }
 
    pElementLayout->state.count = max_elements;

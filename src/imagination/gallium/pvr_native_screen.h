@@ -13,6 +13,9 @@ struct renderonly;
 /* Internal Gallium bring-up for linear RGBA8 clears, maps and triangle lists. */
 struct pipe_screen *pvr_native_create_screen(int fd);
 struct pipe_screen *pvr_native_create_screen_renderonly(int fd, struct renderonly *ro);
+/* Vertex numbers without the first and base vertex of the draw, and strips that keep
+ * the leading vertex of each triangle first in the input of a geometry shader. */
+void pvr_native_set_direct3d(struct pipe_screen *screen);
 
 /* Read the GPU address of a native tessellation buffer. */
 uint64_t pvr_native_tess_buffer_address(struct pipe_context *ctx, struct pipe_resource *buffer);

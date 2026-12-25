@@ -1709,7 +1709,9 @@ static inline bool pco_should_print_nir(nir_shader *nir)
    if (nir->info.internal && !PCO_DEBUG_PRINT(INTERNAL))
       return false;
 
-   if (nir->info.stage == MESA_SHADER_VERTEX && !PCO_DEBUG_PRINT(VS))
+   /* VS: every stage before the rasterizer. */
+   if (nir->info.stage != MESA_SHADER_FRAGMENT && nir->info.stage != MESA_SHADER_COMPUTE &&
+       !PCO_DEBUG_PRINT(VS))
       return false;
    else if (nir->info.stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
@@ -1724,7 +1726,9 @@ static inline bool pco_should_print_shader(pco_shader *shader)
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
       return false;
 
-   if (shader->stage == MESA_SHADER_VERTEX && !PCO_DEBUG_PRINT(VS))
+   /* VS: every stage before the rasterizer. */
+   if (shader->stage != MESA_SHADER_FRAGMENT && shader->stage != MESA_SHADER_COMPUTE &&
+       !PCO_DEBUG_PRINT(VS))
       return false;
    else if (shader->stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
@@ -1742,7 +1746,9 @@ static inline bool pco_should_print_shader_pass(pco_shader *shader)
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
       return false;
 
-   if (shader->stage == MESA_SHADER_VERTEX && !PCO_DEBUG_PRINT(VS))
+   /* VS: every stage before the rasterizer. */
+   if (shader->stage != MESA_SHADER_FRAGMENT && shader->stage != MESA_SHADER_COMPUTE &&
+       !PCO_DEBUG_PRINT(VS))
       return false;
    else if (shader->stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
@@ -1760,7 +1766,9 @@ static inline bool pco_should_print_binary(pco_shader *shader)
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
       return false;
 
-   if (shader->stage == MESA_SHADER_VERTEX && !PCO_DEBUG_PRINT(VS))
+   /* VS: every stage before the rasterizer. */
+   if (shader->stage != MESA_SHADER_FRAGMENT && shader->stage != MESA_SHADER_COMPUTE &&
+       !PCO_DEBUG_PRINT(VS))
       return false;
    else if (shader->stage == MESA_SHADER_FRAGMENT && !PCO_DEBUG_PRINT(FS))
       return false;
@@ -1822,6 +1830,9 @@ bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
 bool pco_end(pco_shader *shader);
 bool pco_group_instrs(pco_shader *shader);
+/* Set by a driver with a pass of its own right before the grouping. (Not the
+ * linker's --wrap: it misses the calls of ARM64EC code, whose names differ.) */
+extern void (*pco_before_group_instrs)(pco_shader *shader);
 bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);

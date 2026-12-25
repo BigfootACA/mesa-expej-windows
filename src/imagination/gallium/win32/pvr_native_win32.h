@@ -87,6 +87,7 @@ int pvr_native_os_munmap(void *addr, size_t length);
  * before the GPU uses it, and after the GPU wrote it and before reading it. */
 #define PVR_NATIVE_BO_CPU_CACHED (1ull << 63)
 void pvr_native_os_sync_map(void *addr);
+void pvr_native_os_sync_map_range(void *addr, uint64_t offset, uint64_t size);
 /* DRM_IOCTL_PVR_CREATE_BO flag, Windows only: one physically contiguous run
  * of pages below 4 GiB, for a primary the display engine scans out of the
  * buffer itself (it has no IOMMU). Creation fails if there is no such run. */
@@ -96,6 +97,10 @@ void pvr_native_os_sync_map(void *addr);
 #define PVR_NATIVE_BO_ENGINE (1ull << 61)
 #define PVR_NATIVE_BO_VE_INPUT (1ull << 60) /* physical, below 4 GiB */
 #define PVR_NATIVE_BO_TFBC_16X4 (1ull << 59) /* metadata: SUNXI_GPU_BO_FLAG_TFBC_16X4 */
+/* Pages of the kernel driver, not of VidMm, whose pages may move: the kernel
+ * driver never gives VidMm pages to an engine, so a decoder could not write
+ * into them (each picture was decoded elsewhere and copied by the CPU). */
+#define PVR_NATIVE_BO_DRIVER_PAGES (1ull << 58)
 #define PVR_NATIVE_IMPORT_FLAG_TFBC_16X4 (1u << 8) /* matches SUNXI_GPU_BO_FLAG_TFBC_16X4 */
 /* The primary named key (the d3d10umd frontend picks it) is shown from this
  * buffer from its next flip on; handle 0 takes that away. Returns 0, or 1 if
@@ -109,7 +114,8 @@ int pvr_native_os_scanout_bind_ex(uint64_t key, uint32_t handle, uint32_t width,
                                   uint32_t pitch, uint32_t flags);
 bool pvr_native_os_tfbd_supported(void);
 bool pvr_native_os_share_fence_supported(void);
-void pvr_native_os_add_wait_seq(uint64_t seq);
+/* The next job submitted through fd waits for the kernel driver's fence seq. */
+void pvr_native_os_add_wait_seq(int fd, uint64_t seq);
 /* Zero-copy surfaces (sunxi_gpu_uapi.h "Shared surfaces"). Export: offer this
  * process's buffer under a surface's share token. Import: a new buffer handle
  * (GEM-closed like any other) on the pages offered under token; GPU-only, it
@@ -117,6 +123,8 @@ void pvr_native_os_add_wait_seq(uint64_t seq);
 int pvr_native_os_share_export(uint32_t handle, uint64_t token);
 /* True when C:\ProgramData\sunxi\<name> exists (a switch for all processes). */
 bool pvr_native_os_switch(const char *name);
+/* Windows equivalent of Linux uclamp_min: disable EcoQoS throttling and prefer big cores. */
+void pvr_native_os_boost_thread(bool driver_thread);
 int pvr_native_os_share_import(uint64_t token, uint32_t *handle, uint64_t *size, uint32_t *out_flags);
 int pvr_native_os_shared_token(uint32_t global_share, uint64_t *token, uint32_t *pitch);
 void pvr_native_os_addr_report(const char *tag, const void *addr);
@@ -152,10 +160,16 @@ uint64_t pvr_native_os_sync_seq(uint32_t handle);
 #define PVR_NATIVE_RESOURCE_FLAG_VE_INPUT (1 << 15)
 /* Primary on disp0 (UI0) eligible for DE352 TFBD compressed 16x4 scanout. */
 #define PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD (1 << 16)
+/* Pictures the video engine decodes into: PVR_NATIVE_BO_DRIVER_PAGES. */
+#define PVR_NATIVE_RESOURCE_FLAG_DRIVER_PAGES (1 << 17)
+/* A buffer that is only mapped and copied, never bound (a Direct3D staging buffer). */
+#define PVR_NATIVE_RESOURCE_FLAG_COPY_ONLY (1 << 18)
 struct pipe_context;
+union pipe_color_union;
 struct pipe_resource;
 struct pipe_screen;
 bool pvr_native_owns_screen(const struct pipe_screen *screen);
+void pvr_native_add_wait_seq(struct pipe_screen *screen, uint64_t seq);
 /* Is this image in storage the display engine can show? */
 bool pvr_native_scanout_capable(const struct pipe_resource *resource);
 bool pvr_native_scanout_present(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t key);
@@ -168,11 +182,19 @@ int pvr_native_scanout_release(uint64_t key);
  * The frontend repeats these declarations: it does not include this file. */
 bool pvr_native_share_export(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token);
 bool pvr_native_share_present(struct pipe_context *ctx, struct pipe_resource *resource);
+bool pvr_native_share_exported(struct pipe_resource *resource, uint64_t token);
 bool pvr_native_share_flush(struct pipe_context *ctx, struct pipe_resource *resource, uint64_t token, uint64_t *seq);
 bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *resource);
 void pvr_native_share_set_explicit(struct pipe_resource *resource);
 bool pvr_native_draw_copy(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src);
 bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *dst, struct pipe_resource *src);
+bool pvr_native_importable(const struct pipe_resource *templ);
+/* No sampler reads levels of the resource finer than lod. */
+void pvr_native_set_min_lod(struct pipe_context *ctx, struct pipe_resource *resource, float lod);
+/* Clear a rectangle on the GPU; false: not possible for this image, nothing was done. */
+bool pvr_native_clear_rect(struct pipe_context *ctx, struct pipe_resource *resource, unsigned level, unsigned layer,
+                           unsigned format, const union pipe_color_union *color,
+                           unsigned x, unsigned y, unsigned width, unsigned height);
 struct pipe_resource *pvr_native_share_import(struct pipe_screen *screen, const struct pipe_resource *templ,
                                               uint64_t token, unsigned stride);
 /* GPU-written presents (kernel driver SUNXI_WDDM_SHARE_ESC_GPUDST). */

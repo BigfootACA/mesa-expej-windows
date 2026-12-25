@@ -52,6 +52,9 @@ void pvr_native_os_dll_detach(void);
 extern struct pipe_screen *
 d3d10_create_screen(void);
 
+typedef void (__cdecl *sunxi_signal_handler)(int);
+static sunxi_signal_handler sunxi_previous_sigabrt;
+
 static void
 sunxi_sigabrt_handler(int sig)
 {
@@ -78,6 +81,9 @@ sunxi_sigabrt_handler(int sig)
                (unsigned)i, modName[0] ? modName : "?", (unsigned long long)rva, frames[i]);
       sunxi_trace_write(line);
    }
+   /* The C runtime is shared with the application: its own handler, too. */
+   if (sunxi_previous_sigabrt != SIG_DFL && sunxi_previous_sigabrt != SIG_IGN && sunxi_previous_sigabrt != SIG_ERR)
+      sunxi_previous_sigabrt(sig);
 }
 
 BOOL WINAPI
@@ -85,11 +91,17 @@ DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
    (void)hinstDLL;
    if (fdwReason == DLL_PROCESS_ATTACH) {
-      signal(SIGABRT, sunxi_sigabrt_handler);
+      sunxi_previous_sigabrt = signal(SIGABRT, sunxi_sigabrt_handler);
    } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == NULL) {
 #ifdef GALLIUM_POWERVR
       pvr_native_os_dll_detach();
 #endif
+      /* Nothing of the process may point into this module any more. */
+      const sunxi_signal_handler current = signal(SIGABRT, SIG_DFL);
+      const sunxi_signal_handler next = current == sunxi_sigabrt_handler ? sunxi_previous_sigabrt : current;
+      if (next != SIG_DFL && next != SIG_ERR)
+         signal(SIGABRT, next);
+      sunxi_trace_shutdown();
    }
    return TRUE;
 }
@@ -137,6 +149,7 @@ d3d10_create_screen(void)
       int fd = pvr_native_os_open();
       if (fd >= 0) {
          screen = pvr_native_create_screen(fd);
+         pvr_native_set_direct3d(screen);
          pvr_native_os_close(fd);
       }
       char msg[256];

@@ -17906,6 +17906,8 @@ static void split_repeated_end_igrp(pco_func *func, pco_igrp **last_igrp,
    *last_igrp = nop_igrp;
 }
 
+void (*pco_before_group_instrs)(pco_shader *shader);
+
 bool pco_group_instrs(pco_shader *shader)
 {
    pco_builder b;

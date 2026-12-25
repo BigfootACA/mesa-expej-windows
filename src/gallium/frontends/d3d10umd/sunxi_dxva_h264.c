@@ -1374,7 +1374,14 @@ int sunxi_dxva_h264_decode(sunxi_dxva_h264 *dec,
       const unsigned used = (pp->UsedForReferenceFlags >> (2u * i)) & 3u;
       if (e->bPicEntry == 0xFF || used == 0u)
          continue;
-      if (e->Index7Bits >= surface_count || e->Index7Bits == cur) {
+      if (e->Index7Bits == cur) {
+         /* The decoder MFT's stand-in for a reference it does not have (it
+          * started at an I picture that is no IDR). An I slice needs none;
+          * a slice that does is refused by BuildRefLists. */
+         Log(dec, "reference %u is the current picture %u: left out\n", i, cur);
+         continue;
+      }
+      if (e->Index7Bits >= surface_count) {
          Log(dec, "reference %u: picture index %u (current %u, %u surfaces)\n", i, (unsigned)e->Index7Bits, cur,
              surface_count);
          return SUNXI_DXVA_ERR;

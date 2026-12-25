@@ -3,7 +3,7 @@
 #ifndef PVR_NATIVE_VIEW_CULL_H
 #define PVR_NATIVE_VIEW_CULL_H
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define NATIVE_CULL_NEON 1
 #else

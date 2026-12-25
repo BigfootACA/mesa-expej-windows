@@ -41,6 +41,7 @@
 #include "Shader.h"
 #include "State.h"
 #include "Format.h"
+#include "SharedScreen.h"
 
 #include "Debug.h"
 
@@ -208,10 +209,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    Device *pDevice = CastDevice(pCreateData->hDrvDevice);
    memset(pDevice, 0, sizeof *pDevice);
 
-   struct pipe_screen *screen = pAdapter ? pAdapter->screen : NULL;
+   struct pipe_screen *own_screen = SunxiAcquireDeviceScreen(pAdapter ? pAdapter->screen : NULL);
+   struct pipe_screen *screen = own_screen ? own_screen : pAdapter ? pAdapter->screen : NULL;
    if (!screen || !screen->context_create) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: screen=%p\n",
                   GetCurrentProcessId(), screen);
+      SunxiReleaseDeviceScreen(own_screen);
       return E_OUTOFMEMORY;
    }
 
@@ -228,10 +231,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    if (!pipe) {
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: context_create returned NULL (screen=%s)\n",
                   GetCurrentProcessId(), screen->get_name ? screen->get_name(screen) : "(null)");
+      SunxiReleaseDeviceScreen(own_screen);
       return E_OUTOFMEMORY;
    }
 
    pDevice->pipe = pipe;
+   pDevice->own_screen = own_screen;
    if (pipe->set_device_reset_callback) {
       /* Learn about a lost Vulkan device (see SunxiDeviceLost in State.h). */
       struct pipe_device_reset_callback cb = {};
@@ -249,7 +254,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       DebugPrintf("SUNXI_UMD[pid=%lu]: CreateDevice FAILED: cso_create_context returned NULL\n",
                   GetCurrentProcessId());
       pipe->destroy(pipe);
-      pDevice->pipe = NULL;
+      memset(pDevice, 0, sizeof *pDevice);
+      SunxiReleaseDeviceScreen(own_screen);
       return E_OUTOFMEMORY;
    }
 
@@ -263,10 +269,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       cso_destroy_context(pDevice->cso);
       pipe->destroy(pipe);
       memset(pDevice, 0, sizeof *pDevice);
+      SunxiReleaseDeviceScreen(own_screen);
       return E_OUTOFMEMORY;
    }
 
    pipe->bind_vs_state(pipe, pDevice->empty_vs);
+   pDevice->vs_current = pDevice->empty_vs;
    pipe->bind_fs_state(pipe, pDevice->empty_fs);
    pDevice->fs_current = pDevice->empty_fs;
    pDevice->nir_shaders = !(screen->shader_caps[MESA_SHADER_FRAGMENT].supported_irs &
@@ -542,6 +550,7 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
 
    pipe->bind_fs_state(pipe, NULL);
    pipe->bind_vs_state(pipe, NULL);
+   pDevice->vs_current = NULL;
 #if SUPPORT_D3D11
    SunxiVideoDestroyDevice(pDevice);   /* the video processor's shaders and states */
 #endif
@@ -573,12 +582,14 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
       if (pDevice->max_samplers[stage])
          pipe->bind_sampler_states(pipe, stage, 0, pDevice->max_samplers[stage], no_samplers);
    }
+   DestroyNullResources(pDevice);
    if (pDevice->default_sampler)
       pipe->delete_sampler_state(pipe, pDevice->default_sampler);
 
    pipe->destroy(pipe);
 
    SunxiTrackDestroy(pDevice);
+   SunxiModesetRelease(pDevice);
    if (pDevice->has_wddm_context && pDevice->hContext &&
        pDevice->KTCallbacks.pfnDestroyContextCb) {
       D3DDDICB_DESTROYCONTEXT dctx;
@@ -588,6 +599,8 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
       pDevice->hContext = NULL;
       pDevice->has_wddm_context = false;
    }
+   SunxiReleaseDeviceScreen(pDevice->own_screen);
+   pDevice->own_screen = NULL;
 }
 
 
@@ -959,6 +972,17 @@ SunxiDxgiTypeless(unsigned f)
    }
 }
 
+/* The format a render target of this format is stored in: A8_UNORM as
+ * R8_UNORM on a screen that cannot draw to it (Device::alpha_targets). */
+static enum pipe_format
+SunxiTargetFormat(struct pipe_screen *screen, enum pipe_format format)
+{
+   return format == PIPE_FORMAT_A8_UNORM &&
+          !screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET) ?
+          PIPE_FORMAT_R8_UNORM : format;
+}
+
+
 /* 1: 4x for the whole family, 0: none. Cached per process. */
 static bool
 SunxiMsaaFamily4x(struct pipe_screen *screen, DXGI_FORMAT Format)
@@ -994,7 +1018,7 @@ SunxiMsaaFamily4x(struct pipe_screen *screen, DXGI_FORMAT Format)
       const unsigned f = n ? members[i] : lo + i;
       if (SunxiDxgiTypeless(f))
          continue;
-      const enum pipe_format pf = FormatTranslate((DXGI_FORMAT)f, false);
+      const enum pipe_format pf = SunxiTargetFormat(screen, FormatTranslate((DXGI_FORMAT)f, false));
       if (pf == PIPE_FORMAT_NONE)
          continue;
       const unsigned bind = util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL
@@ -1064,7 +1088,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       return;
    }
 
-   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+   if (screen->is_format_supported(screen, SunxiTargetFormat(screen, format), PIPE_TEXTURE_2D, 0, 0,
                                    PIPE_BIND_RENDER_TARGET)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
@@ -1073,7 +1097,7 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
    }
 
-   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+   if (screen->is_format_supported(screen, SunxiTargetFormat(screen, format), PIPE_TEXTURE_2D, 0, 0,
                                    PIPE_BIND_SAMPLER_VIEW)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
 

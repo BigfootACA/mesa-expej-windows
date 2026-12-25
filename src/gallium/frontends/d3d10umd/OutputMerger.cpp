@@ -39,6 +39,7 @@
 #include "Debug.h"
 #include "Format.h"
 
+#include "util/box.h"
 #include "util/u_framebuffer.h"
 #include "util/format/u_format.h"
 
@@ -97,7 +98,10 @@ CreateRenderTargetView(
    switch (pCreateRenderTargetView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
       LOG_UNSUPPORTED("Render target view into buffer!");
-      SetError(hDevice, E_NOTIMPL);
+      /* Not a removed device, as any other error code would be. */
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: no render target view of a buffer\n", GetCurrentProcessId());
+      pipe_resource_reference(&desc.texture, NULL);
+      SetError(hDevice, E_OUTOFMEMORY);
       return;
    case D3D10DDIRESOURCE_TEXTURE1D:
       ASSERT(pCreateRenderTargetView->Tex1D.ArraySize != (UINT)-1);
@@ -131,8 +135,25 @@ CreateRenderTargetView(
       return;
    }
 
+   Resource *owner = CastResource(pCreateRenderTargetView->hDrvResource);
+   pRTView->nv12_first = pRTView->nv12_last = 0;
+   if (owner && owner->nv12) {
+      /* R8 / R8G8 (P010: R16 / R16G16): one plane, drawn into through its own view. */
+      owner->dec_full_wait = true;
+      SunxiDecodeWait(owner, -1);
+      pRTView->nv12_first = desc.first_layer;
+      pRTView->nv12_last = desc.last_layer;
+      desc.first_layer = desc.last_layer = 0;
+      struct pipe_resource *image = SunxiViewImage(owner, desc.format, pRTView->nv12_first);
+      if (image)
+         pipe_resource_reference(&desc.texture, image);
+   }
+   /* An A8_UNORM image is stored as R8_UNORM (Resource.cpp CreateResource). */
+   pRTView->alpha = desc.format == PIPE_FORMAT_A8_UNORM && resource && resource->format == PIPE_FORMAT_R8_UNORM;
+   if (pRTView->alpha)
+      desc.format = PIPE_FORMAT_R8_UNORM;
    pRTView->surface = desc;
-   pRTView->owner_resource = CastResource(pCreateRenderTargetView->hDrvResource);
+   pRTView->owner_resource = owner;
 }
 
 
@@ -288,6 +309,91 @@ SunxiRtvCleared(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTarg
 }
 
 
+/*
+ * Clear a render target view of an NV12 / P010 resource. The native driver
+ * keeps such a resource in one linear R8 / R16 texture and clears a render
+ * target lazily, which the texture would not learn from a view of a plane,
+ * so the plane the view's format names (R8 / R16 luma, R8G8 /
+ * R16G16 chroma) is written by the CPU, like UpdateSubresource does. Media
+ * Foundation clears every buffer of an NV12 swap chain to black this way.
+ * A view of another format covers both planes: its colour is taken as RGB
+ * (BT.709, studio range). Rectangles are in texels of the view; NULL: all.
+ */
+static void
+SunxiClearNv12View(Device *pDevice, RenderTargetView *rtv, const FLOAT color[4],
+                   const D3D10_DDI_RECT *pRects, UINT numRects)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   Resource *owner = rtv->owner_resource;
+   struct pipe_resource *res = owner->resource;
+   const unsigned bpc = owner->nv12_bpc;
+   const unsigned w = res->width0, h = owner->nv12_height;
+   const enum pipe_format luma = bpc == 2u ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM;
+   const enum pipe_format chroma = bpc == 2u ? PIPE_FORMAT_R16G16_UNORM : PIPE_FORMAT_R8G8_UNORM;
+   const enum pipe_format format = rtv->surface.format;
+   const bool whole = format != luma && format != chroma;
+   uint8_t *row = (uint8_t *)malloc((size_t)w * bpc);
+   if (!row)
+      return;
+
+   static volatile LONG s_log;
+   if (InterlockedIncrement(&s_log) <= 4)
+      DebugPrintf("SUNXI_UMD[pid=%lu]: clear of an NV12 view: format %u, %ux%u, color %.3f,%.3f,%.3f,%.3f\n",
+                  GetCurrentProcessId(), (unsigned)format, w, h, color[0], color[1], color[2], color[3]);
+
+   for (unsigned plane = 0; plane < 2u; ++plane) {
+      if (!whole && format != (plane ? chroma : luma))
+         continue;
+      float value[4] = { color[0], color[1], 0.0f, 1.0f };
+      if (whole) {
+         const float r = CLAMP(color[0], 0.0f, 1.0f), g = CLAMP(color[1], 0.0f, 1.0f),
+                     b = CLAMP(color[2], 0.0f, 1.0f);
+         const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+         value[0] = plane ? (128.0f + 224.0f * (b - y) / 1.8556f) / 255.0f : (16.0f + 219.0f * y) / 255.0f;
+         value[1] = (128.0f + 224.0f * (r - y) / 1.5748f) / 255.0f;
+      }
+      uint8_t texel[16] = { 0 };
+      util_format_pack_rgba(plane ? chroma : luma, texel, value, 1);
+      const unsigned size = plane ? 2u * bpc : bpc;   /* bytes of a texel of the plane */
+      const unsigned pw = w >> plane, ph = h >> plane;
+
+      for (UINT r = 0; r < (pRects ? numRects : 1u); ++r) {
+         int x0 = 0, y0 = 0, x1 = (int)pw, y1 = (int)ph;
+         if (pRects) {
+            const int shift = whole ? (int)plane : 0;
+            x0 = MAX2((int)pRects[r].left, 0) >> shift;
+            y0 = MAX2((int)pRects[r].top, 0) >> shift;
+            x1 = MIN2(MAX2((int)pRects[r].right, 0) >> shift, (int)pw);
+            y1 = MIN2(MAX2((int)pRects[r].bottom, 0) >> shift, (int)ph);
+         }
+         if (x1 <= x0 || y1 <= y0)
+            continue;
+         for (unsigned slice = rtv->nv12_first;
+              slice <= rtv->nv12_last && slice < owner->nv12_slices; ++slice) {
+            /* The texture's texels are single samples: two per chroma texel. */
+            struct pipe_box box;
+            u_box_2d(x0 << plane, slice * (h + h / 2) + (plane ? h : 0) + y0,
+                     (x1 - x0) << plane, y1 - y0, &box);
+            struct pipe_transfer *transfer = NULL;
+            uint8_t *map = (uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                                        &box, &transfer);
+            if (!map) {
+               free(row);
+               return;
+            }
+            /* A row in cached memory: the mapping may be write-combined. */
+            for (int x = 0; x < x1 - x0; ++x)
+               memcpy(row + (size_t)x * size, texel, size);
+            for (int y = 0; y < y1 - y0; ++y)
+               memcpy(map + (size_t)y * transfer->stride, row, (size_t)(x1 - x0) * size);
+            pipe->texture_unmap(pipe, transfer);
+         }
+      }
+   }
+   free(row);
+}
+
+
 void APIENTRY
 ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                       D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
@@ -298,6 +404,13 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    SunxiRtvFollowResource(CastRenderTargetView(hRenderTargetView));
+   RenderTargetView *nv12View = CastRenderTargetView(hRenderTargetView);
+   SunxiGdiTakeBack(CastDevice(hDevice), nv12View->owner_resource, true);
+   if (nv12View->owner_resource && nv12View->owner_resource->nv12 && nv12View->surface.texture) {
+      SunxiClearNv12View(CastDevice(hDevice), nv12View, pColorRGBA, NULL, 0);
+      SunxiRtvCleared(hDevice, hRenderTargetView);
+      return;
+   }
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
    SunxiDrawLog("ClearRTV res=%p fmt=%u color=%.3f,%.3f,%.3f,%.3f\n",
@@ -305,6 +418,8 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                 pColorRGBA[0], pColorRGBA[1], pColorRGBA[2], pColorRGBA[3]);
 
    SunxiClearColor(surface->format, pColorRGBA, &clear_color);
+   if (nv12View->alpha)
+      clear_color.f[0] = clear_color.f[3];
 
    if (pipe->clear_render_target)
       pipe->clear_render_target(pipe,
@@ -322,13 +437,18 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
 
 
 #if SUPPORT_D3D11
+extern "C" bool pvr_native_clear_rect(struct pipe_context *ctx, struct pipe_resource *resource, unsigned level, unsigned layer,
+                                      unsigned format, const union pipe_color_union *color,
+                                      unsigned x, unsigned y, unsigned width, unsigned height);
+
 /*
  * ClearView of the D3D11.1 DDI on a render target view: the given
  * rectangles (view coordinates, clipped to the view) of every layer of the
  * view, or the whole view when there are none.
  *
- * A driver with clear_render_target clears each rectangle with it. The
- * PowerVR Gallium driver has none, and its pipe->clear loses the device
+ * A driver with clear_render_target clears each rectangle with it. The PowerVR
+ * Gallium driver has none: pvr_native_clear_rect does it. What that refuses
+ * (compressed or multisampled images) cannot go to pipe->clear, which loses the device
  * when given a scissor for a colour clear (native_clear), so a rectangle
  * that is not the whole view is cleared in a temporary image of the
  * rectangle's size (a whole-view clear, which it does), then copied into
@@ -351,6 +471,11 @@ ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
    }
 
    SunxiRtvFollowResource(rtv);
+   if (rtv->owner_resource && rtv->owner_resource->nv12) {
+      SunxiClearNv12View(CastDevice(hDevice), rtv, color, pRects, NumRects);
+      SunxiRtvCleared(hDevice, hRenderTargetView);
+      return;
+   }
    struct pipe_surface *surface = &rtv->surface;
    const int viewWidth = (int)pipe_surface_width(surface);
    const int viewHeight = (int)pipe_surface_height(surface);
@@ -365,11 +490,14 @@ ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
    }
 
    SunxiFrameTimer frameTimer(SUNXI_FT_BIND);
+   SunxiGdiTakeBack(CastDevice(hDevice), rtv->owner_resource);
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_screen *screen = pipe->screen;
    union pipe_color_union clear_color;
    SunxiClearColor(surface->format, color, &clear_color);
+   if (rtv->alpha)
+      clear_color.f[0] = clear_color.f[3];
 
    bool cleared = false;
    for (UINT r = 0; r < NumRects; ++r) {
@@ -384,6 +512,15 @@ ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice,
 
       if (pipe->clear_render_target) {
          pipe->clear_render_target(pipe, surface, &clear_color, x0, y0, x1 - x0, y1 - y0, true);
+         cleared = true;
+         continue;
+      }
+
+      bool direct = true;
+      for (unsigned layer = surface->first_layer; direct && layer <= surface->last_layer; ++layer)
+         direct = pvr_native_clear_rect(pipe, surface->texture, surface->level, layer, surface->format,
+                                        &clear_color, x0, y0, x1 - x0, y1 - y0);
+      if (direct) {
          cleared = true;
          continue;
       }
@@ -512,6 +649,7 @@ CreateDepthStencilView(
    }
 
    pDSView->surface = desc;
+   pDSView->read_only = 0;   /* CreateDepthStencilView11 */
 }
 
 
@@ -798,6 +936,8 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
 
    pBlendState->sunxi_desc = state;
+   pBlendState->alpha_handle = NULL;
+   pBlendState->alpha_targets = 0;
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 
@@ -858,6 +998,8 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
    }
 
    pBlendState->sunxi_desc = state;
+   pBlendState->alpha_handle = NULL;
+   pBlendState->alpha_targets = 0;
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 
@@ -934,6 +1076,8 @@ CreateBlendStateWithLogicOp(D3D10DDI_HDEVICE hDevice,
    }
 
    pBlendState->sunxi_desc = state;
+   pBlendState->alpha_handle = NULL;
+   pBlendState->alpha_targets = 0;
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
 }
 #endif
@@ -964,6 +1108,67 @@ DestroyBlendState(D3D10DDI_HDEVICE hDevice,           // IN
    if (pDevice->sunxi_blend == pBlendState)
       pDevice->sunxi_blend = NULL;
    pipe->delete_blend_state(pipe, pBlendState->handle);
+   if (pBlendState->alpha_handle)
+      pipe->delete_blend_state(pipe, pBlendState->alpha_handle);
+   pBlendState->alpha_handle = NULL;
+}
+
+
+/* The factor of the alpha equation for a target whose alpha is in red. */
+unsigned
+AlphaFactorInRed(unsigned factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_DST_ALPHA: return PIPE_BLENDFACTOR_DST_COLOR;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA: return PIPE_BLENDFACTOR_INV_DST_COLOR;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE: return PIPE_BLENDFACTOR_ONE;
+   case PIPE_BLENDFACTOR_CONST_COLOR: return PIPE_BLENDFACTOR_CONST_ALPHA;
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR: return PIPE_BLENDFACTOR_INV_CONST_ALPHA;
+   case PIPE_BLENDFACTOR_SRC1_COLOR: return PIPE_BLENDFACTOR_SRC1_ALPHA;
+   case PIPE_BLENDFACTOR_INV_SRC1_COLOR: return PIPE_BLENDFACTOR_INV_SRC1_ALPHA;
+   default: return factor;
+   }
+}
+
+
+/*
+ * Bind the bound blend state, or its variant for the bound A8_UNORM render
+ * targets (Device::alpha_targets).
+ */
+void
+BindBlendState(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   BlendState *blend = pDevice->sunxi_blend;
+   void *state = blend ? blend->handle : NULL;
+   const unsigned targets = pDevice->alpha_targets;
+   void *old = NULL;
+
+   if (blend && targets) {
+      if (blend->alpha_targets != targets) {
+         struct pipe_blend_state desc = blend->sunxi_desc;
+         if (!desc.independent_blend_enable)
+            for (unsigned i = 1; i < ARRAY_SIZE(desc.rt); i++)
+               desc.rt[i] = desc.rt[0];
+         u_foreach_bit(i, targets) {
+            struct pipe_rt_blend_state *rt = &desc.rt[i];
+            rt->rgb_func = rt->alpha_func;
+            rt->rgb_src_factor = AlphaFactorInRed(rt->alpha_src_factor);
+            rt->rgb_dst_factor = AlphaFactorInRed(rt->alpha_dst_factor);
+            rt->colormask = rt->colormask & PIPE_MASK_A ? PIPE_MASK_R : 0;
+         }
+         desc.independent_blend_enable = 1;
+         old = blend->alpha_handle;
+         blend->alpha_handle = pipe->create_blend_state(pipe, &desc);
+         blend->alpha_targets = targets;
+      }
+      if (blend->alpha_handle)
+         state = blend->alpha_handle;
+   }
+
+   pipe->bind_blend_state(pipe, state);
+   if (old)
+      pipe->delete_blend_state(pipe, old);
 }
 
 
@@ -988,10 +1193,9 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    void *state = CastPipeBlendState(hState);
 
-   pipe->bind_blend_state(pipe, state);
-
    Device *pDevice = CastDevice(hDevice);
    pDevice->sunxi_blend = state ? CastBlendState(hState) : NULL;
+   BindBlendState(pDevice);
    memcpy(pDevice->sunxi_blend_color, pBlendFactor, sizeof(pDevice->sunxi_blend_color));
 
    struct pipe_blend_color color;
@@ -1015,6 +1219,35 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    } else {
       SunxiDrawLog("SetBlend NULL samplemask=0x%x\n", SampleMask);
    }
+}
+
+
+/*
+ * The bound depth stencil state, without the writes that the bound view does
+ * not allow (D3D11_DSV_READ_ONLY_DEPTH / _STENCIL: such an image may be
+ * sampled by the same draw).
+ */
+static void
+BindDepthStencilState(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   DepthStencilState *dsa = pDevice->dsa_state;
+   void *state = dsa ? dsa->handle : NULL;
+   const unsigned read_only = pDevice->dsv_read_only & 3u;
+   if (dsa && read_only) {
+      if (!dsa->read_only[read_only]) {
+         struct pipe_depth_stencil_alpha_state desc = dsa->desc;
+         if (read_only & 1u)
+            desc.depth_writemask = 0;
+         if (read_only & 2u)
+            desc.stencil[0].writemask = desc.stencil[1].writemask = 0;
+         dsa->read_only[read_only] = pipe->create_depth_stencil_alpha_state(pipe, &desc);
+      }
+      if (dsa->read_only[read_only])
+         state = dsa->read_only[read_only];
+   }
+   pipe->bind_depth_stencil_alpha_state(pipe, state);
+   pDevice->dsa_current = state;
 }
 
 
@@ -1057,6 +1290,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
    }
 
    pDevice->fb.nr_cbufs = 0;
+   unsigned alpha_targets = 0;
    for (unsigned i = 0; i < RTargets; ++i) {
       RenderTargetView *rtv = CastRenderTargetView(phRenderTargetView[i]);
       SunxiRtvFollowResource(rtv);
@@ -1067,6 +1301,7 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
       if (psurf && psurf->texture) {
          pDevice->fb.nr_cbufs = i + 1;
          pDevice->fb.cbufs[i] = *psurf;
+         alpha_targets |= rtv->alpha ? 1u << i : 0;
       }
    }
 
@@ -1091,6 +1326,17 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,                              // IN
    pDevice->fb.height = height;
 
    pipe->set_framebuffer_state(pipe, &pDevice->fb);
+
+   if (pDevice->alpha_targets != alpha_targets) {
+      pDevice->alpha_targets = alpha_targets;   /* the pixel shader: BindPixelShader, at the draw */
+      BindBlendState(pDevice);
+   }
+
+   const unsigned read_only = zsbuf && zsbuf->texture ? CastDepthStencilView(hDepthStencilView)->read_only : 0;
+   if (pDevice->dsv_read_only != read_only) {
+      pDevice->dsv_read_only = read_only;
+      BindDepthStencilState(pDevice);
+   }
 }
 
 
@@ -1255,6 +1501,8 @@ CreateDepthStencilState(
 #endif
    }
 
+   pDepthStencilState->desc = state;
+   memset(pDepthStencilState->read_only, 0, sizeof pDepthStencilState->read_only);
    pDepthStencilState->handle =
       pipe->create_depth_stencil_alpha_state(pipe, &state);
    SunxiDrawLog("CreateDSA %p depth=%u write=%u func=%u stencil=%u,%u func=%u,%u masks=0x%x,0x%x\n",
@@ -1283,8 +1531,13 @@ DestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,                         // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    DepthStencilState *pDepthStencilState = CastDepthStencilState(hDepthStencilState);
 
-   if (CastDevice(hDevice)->dsa_current == pDepthStencilState->handle)
+   if (CastDevice(hDevice)->dsa_state == pDepthStencilState) {
+      CastDevice(hDevice)->dsa_state = NULL;
       CastDevice(hDevice)->dsa_current = NULL;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(pDepthStencilState->read_only); i++)
+      if (pDepthStencilState->read_only[i])
+         pipe->delete_depth_stencil_alpha_state(pipe, pDepthStencilState->read_only[i]);
    pipe->delete_depth_stencil_alpha_state(pipe, pDepthStencilState->handle);
 }
 
@@ -1313,8 +1566,8 @@ SetDepthStencilState(D3D10DDI_HDEVICE hDevice,           // IN
    psr.ref_value[0] = StencilRef;
    psr.ref_value[1] = StencilRef;
 
-   pipe->bind_depth_stencil_alpha_state(pipe, state);
+   CastDevice(hDevice)->dsa_state = CastDepthStencilState(hState);
+   BindDepthStencilState(CastDevice(hDevice));
    pipe->set_stencil_ref(pipe, psr);
-   CastDevice(hDevice)->dsa_current = state;
    SunxiDrawLog("SetDSA %p ref=%u\n", state, StencilRef);
 }

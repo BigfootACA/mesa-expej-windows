@@ -35,6 +35,7 @@
 #include "util/box.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "util/sunxi_plane_hint.h"
 #include "util/sunxi_trace.h"
 #include "frontend/api.h"
 
@@ -142,8 +143,13 @@ worker(void *param)
          if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
             fb->lost = true;
          BOOL done = FALSE;
-         while (fb->ctx->GetData(fb->copied, &done, sizeof(done), 0) == S_FALSE)
-            SwitchToThread();
+         unsigned spins = 0;
+         while (fb->ctx->GetData(fb->copied, &done, sizeof(done), 0) == S_FALSE) {
+            if (++spins <= 8u)
+               SwitchToThread();
+            else
+               Sleep(1);
+         }
          /* Mailbox pacing: take the next frame after DWM composed this one (the
           * frame latency waitable does not hold back a windowed swap chain). */
          if (interval < 1)
@@ -227,7 +233,9 @@ create_device(Framebuffer *fb)
    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
    IDXGISwapChain1 *swap1 = NULL;
+   sunxi_plane_swap_chain(1);
    hr = factory2->CreateSwapChainForHwnd(fb->dev, fb->hwnd, &desc, NULL, NULL, &swap1);
+   sunxi_plane_swap_chain(0);
    factory2->Release();
    if (FAILED(hr)) {
       log_line("CreateSwapChainForHwnd 0x%08lx\n", (unsigned long)hr);
@@ -360,8 +368,10 @@ fb_resize(struct stw_winsys_framebuffer *pfb, struct pipe_context *ctx, struct p
          return;
       }
    } else if (fb->swap) {
+      sunxi_plane_swap_chain(1);
       fb->swap->ResizeBuffers(2, fb->width, fb->height, DXGI_FORMAT_B8G8R8A8_UNORM,
                               DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+      sunxi_plane_swap_chain(0);
    }
    if (!create_buffers(fb, templ)) {
       release_buffers(fb);

@@ -23,6 +23,8 @@ void sunxi_trace_printf(const char *format, ...)
    __attribute__((format(printf, 1, 2)))
 #endif
    ;
+/* From DllMain, before the module is unloaded: no messages after this. */
+void sunxi_trace_shutdown(void);
 
 #ifdef __cplusplus
 }

@@ -35,6 +35,8 @@ int32_t SunxiWddmDevQuery(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_DEV_QUERY *out);
 int32_t SunxiWddmNopPing(SUNXI_WDDM_ADAPTER *a, SUNXI_GPU_ESC_NOP_PING *out);
 int32_t SunxiWddmDisplayPlanesQuery(SUNXI_WDDM_ADAPTER *a, uint32_t sourceId, SUNXI_GPU_ESC_DISPLAY_PLANES_QUERY *out);
 
+/* SunxiWddmBoCreate flag, not sent to the kernel: no VidMm allocation. */
+#define SUNXI_WDDM_BO_DRIVER_PAGES (1u << 31)
 int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t flags, uint32_t *outHandle, uint64_t *outPhys);
 /* Zero-copy surfaces (sunxi_gpu_uapi.h "Shared surfaces"): offer an own BO under a share token; get a GPU-only alias of one. */
 int32_t SunxiWddmBoExport(SUNXI_WDDM_ADAPTER *a, uint32_t handle, uint64_t shareToken);

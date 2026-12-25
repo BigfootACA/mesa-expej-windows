@@ -154,9 +154,12 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
    Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
+   if (pSrcResource && pSrcResource->nv12)
+      SunxiDecodeWait(pSrcResource, (int)(pPresentData->SrcSubResourceIndex % MAX2(pSrcResource->nv12_slices, 1u)));
 
    SunxiFrameTimePresent();
    LONG64 frameAt = SunxiFrameTicks();
+   SunxiGdiTakeBack(device, pSrcResource);
    device->pipe->flush(device->pipe, NULL, 0);
    SunxiFrameTimeAdd(SUNXI_FT_PRESENT_FLUSH, SunxiFrameTicks() - frameAt);
    frameAt = SunxiFrameTicks();
@@ -252,6 +255,8 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
                      GetCurrentProcessId(), presentCb.hSrcAllocation, presentCb.hDstAllocation,
                      pPresentData->Flags.Value, (unsigned long)hr);
       }
+      if (SUCCEEDED(hr))
+         SunxiModesetPresented(device);
       return hr;
    }
 
@@ -316,7 +321,12 @@ _SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )
       D3DDDICB_SETDISPLAYMODE sdm;
       memset(&sdm, 0, sizeof(sdm));
       sdm.hPrimaryAllocation = pResource->hAllocation;
-      return device->KTCallbacks.pfnSetDisplayModeCb(device->hDevice, &sdm);
+      const HRESULT hr = device->KTCallbacks.pfnSetDisplayModeCb(device->hDevice, &sdm);
+      if (SUCCEEDED(hr)) {
+         device->modeset_alloc = pResource->hAllocation;
+         device->modeset_presents = 0;
+      }
+      return hr;
    }
 
    return S_OK;
@@ -385,7 +395,7 @@ SunxiImagesChanged(Device *pDevice, Resource *const *rs, UINT n, unsigned *numSr
       for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
          ShaderResourceView *v = pDevice->srv_bound[s][i];
          if (v && v->owner_resource && changed(v->owner_resource) && v->handle &&
-             v->handle->texture != v->owner_resource->resource) {
+             v->handle->texture != SunxiViewImage(v->owner_resource, v->handle->format, v->nv12_slice)) {
             SunxiSrvFollowResource(pDevice, v);   /* fixes every slot this view is bound at */
             ++*numSrvs;
          }
@@ -395,7 +405,8 @@ SunxiImagesChanged(Device *pDevice, Resource *const *rs, UINT n, unsigned *numSr
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
       Resource *r = pDevice->rt_resources[i];
       if (r && pDevice->fb.cbufs[i].texture && changed(r)) {
-         pipe_resource_reference(&pDevice->fb.cbufs[i].texture, r->resource);
+         struct pipe_resource *image = SunxiViewImage(r, pDevice->fb.cbufs[i].format, 0);
+         pipe_resource_reference(&pDevice->fb.cbufs[i].texture, image ? image : r->resource);
          *fbChanged = true;
       }
    }
@@ -422,6 +433,8 @@ SunxiResourceReplaceImage(Device *pDevice, Resource *pResource, struct pipe_reso
    }
    struct pipe_resource *old = pResource->resource;
    pResource->resource = image;
+   for (UINT i = 0; pResource->plane && i < pResource->nv12_slices * 2u; ++i)
+      pipe_resource_reference(&pResource->plane[i], NULL);   /* views of the old image */
    unsigned numSrvs = 0;
    bool fbChanged = false;
    Resource *const one[1] = { pResource };
@@ -475,7 +488,8 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
           p->depth0 != r0->depth0 || p->array_size != r0->array_size ||
           p->last_level != r0->last_level || p->nr_samples != r0->nr_samples ||
           p->target != r0->target || p->bind != r0->bind ||
-          r->NumSubResources != rs[0]->NumSubResources)
+          r->NumSubResources != rs[0]->NumSubResources || r->nv12 != rs[0]->nv12 ||
+          r->nv12_slices != rs[0]->nv12_slices || r->nv12_height != rs[0]->nv12_height)
          return false;
       for (UINT s = 0; s < r->NumSubResources; ++s) {
          if (r->transfers && r->transfers[s])
@@ -490,12 +504,15 @@ SunxiRotateBySwap(Device *pDevice, Resource *const *rs, UINT n)
    /* Resource i takes the image of resource i + 1, the last one that of resource 0. */
    struct pipe_resource *firstImage = rs[0]->resource;
    struct pipe_transfer **firstTransfers = rs[0]->transfers;
+   struct pipe_resource **firstPlane = rs[0]->plane;   /* NV12: the plane views belong to the image */
    for (UINT i = 0; i + 1 < n; ++i) {
       rs[i]->resource = rs[i + 1]->resource;
       rs[i]->transfers = rs[i + 1]->transfers;
+      rs[i]->plane = rs[i + 1]->plane;
    }
    rs[n - 1]->resource = firstImage;
    rs[n - 1]->transfers = firstTransfers;
+   rs[n - 1]->plane = firstPlane;
 
    unsigned numSrvs = 0;
    bool fbChanged = false;
@@ -669,6 +686,8 @@ SunxiBlt(DXGI_DDI_ARG_BLT *Blt, const RECT *pSrcRect)
    struct pipe_resource *dst = pDst->resource;
    struct pipe_resource *src = pSrc->resource;
 
+   SunxiGdiTakeBack(device, pSrc);
+   SunxiGdiTakeBack(device, pDst);
    /* A shared source may hold another process's pixels in its allocation. */
    if (device->has_wddm_context && pSrc->wddm_opened && pSrc->hAllocation) {
       SunxiWddmSyncResourceFromAlloc(device, pSrc);
@@ -851,6 +870,12 @@ _PresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pPresent)
    if (!device || !device->pipe)
       return E_INVALIDARG;
 
+   for (UINT i = 0; i < pPresent->PresentPlaneCount; ++i)
+      if (pPresent->pPresentPlanes[i].Enabled && pPresent->pPresentPlanes[i].hResource)
+         SunxiDecodeWait(CastResource(pPresent->pPresentPlanes[i].hResource), -1);
+   for (UINT i = 0; device->sunxi_num_gdi_lent && i < pPresent->PresentPlaneCount; ++i)
+      if (pPresent->pPresentPlanes[i].Enabled && pPresent->pPresentPlanes[i].hResource)
+         SunxiGdiTakeBack(device, CastResource(pPresent->pPresentPlanes[i].hResource));
    device->pipe->flush(device->pipe, NULL, 0);
    if (SunxiDeviceLost(device)) {
       SunxiReportDeviceLost(device);
@@ -900,6 +925,8 @@ _PresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pPresent)
                   GetCurrentProcessId(), pPresent->PresentPlaneCount,
                   (unsigned long)cb.AllocationInfoCount, pPresent->Flags.Value, (unsigned long)hr);
    }
+   if (SUCCEEDED(hr))
+      SunxiModesetPresented(device);
    return hr;
 }
 
@@ -943,6 +970,8 @@ _ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pData)
       struct Device *device = CastDevice(pData->hDevice);
       Resource *pRes = CastResource(pData->hResource);
       if (device && device->pipe) {
+         /* What an earlier GetDC drew comes first: the copies below go over it. */
+         SunxiGdiTakeBack(device, pRes);
          device->pipe->flush(device->pipe, NULL, 0);
          /* Only content this process changed: a reader resolving what it
           * opened must not republish its copy. */
@@ -952,8 +981,11 @@ _ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pData)
          /* A zero-copy surface's allocation pages are not kept current (its
           * readers map the BO); GDI, which this resolve is for, reads them. */
          if (device->has_wddm_context && pRes && pRes->hAllocation && pRes->zc_exported &&
-             !pRes->wddm_opened)
+             !pRes->wddm_opened) {
             SunxiWddmSyncResourceForGdi(device, pRes);
+            pRes->gdi_lent = true;
+            device->sunxi_num_gdi_lent++;
+         }
       }
    }
    return S_OK;

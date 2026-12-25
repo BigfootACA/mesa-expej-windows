@@ -620,7 +620,8 @@ pipe_buffer_create_with_data(struct pipe_context *pipe,
 {
    struct pipe_resource *res = pipe_buffer_create(pipe->screen,
                                                   bind, usage, size);
-   pipe_buffer_write_nooverlap(pipe, res, 0, size, ptr);
+   if (res)   /* Not out of memory, and no lost device. */
+      pipe_buffer_write_nooverlap(pipe, res, 0, size, ptr);
    return res;
 }
 

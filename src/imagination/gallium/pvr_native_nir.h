@@ -101,6 +101,7 @@ struct pvr_native_shader_resources {
    unsigned geometry_texture_base, geometry_array_base, geometry_gather_base;
    unsigned geometry_vertices;
    bool vertex_ssbos, fragment_ssbos, geometry_segmented, geometry_instanced, bounded_geometry_replay;
+   bool geometry_alone;   /* One invocation of the geometry shader in each task. */
    unsigned vertex_image_end, fragment_image_end;
    uint32_t vertex_images[PVR_NATIVE_IMAGES], fragment_images[PVR_NATIVE_IMAGES];
 };
@@ -124,6 +125,7 @@ struct pvr_native_shadow_state {
    uint32_t fragment[PVR_NATIVE_SAMPLERS];
 };
 
+bool pvr_native_stores(const nir_shader *shader);
 unsigned pvr_native_geometry_vertex_limit(const nir_shader *shader);
 
 static inline unsigned

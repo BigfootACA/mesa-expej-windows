@@ -1491,10 +1491,8 @@ run_tess(bool quad, bool print)
 /*
  * hs_5_0, quad domain, dcl_tessellator_partitioning pow2, the six factors
  * immediates:  edges 3.0 5.0 0.0 64.5   inside 17.25 0.5
- * D3D11 rounds pow2 factors up to the next power of two in [1, 64]; a
- * factor <= 0 culls the patch and is left alone:
- *              edges 4    8   0   64     inside 32    1
- * The rounding (DxbcNir.cpp round_pow2_tess_level) folds to constants.
+ * They stay as they are: rounding to a power of two is the business of the HLSL
+ * compiler (D3D11.3 functional specification, 11.7.7.1).
  */
 static bool
 run_hs_pow2(bool print)
@@ -1503,7 +1501,6 @@ run_hs_pow2(bool print)
                                R = D3D10_SB_OPERAND_TYPE_TEMP;
    const uint32_t n = 4;
    static const float factors[6] = {3.0f, 5.0f, 0.0f, 64.5f, 17.25f, 0.5f};
-   static const float rounded[6] = {4.0f, 8.0f, 0.0f, 64.0f, 32.0f, 1.0f};
    std::vector<dxbc_nir_signature_entry> patch;
    for (uint32_t i = 0; i < 4; i++)
       patch.push_back({D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR + i, i, 0x1});
@@ -1556,7 +1553,7 @@ run_hs_pow2(bool print)
    if (hs) {
       if (print)
          nir_print_shader(hs, stdout);
-      c.expect(hs->info.tess.spacing == TESS_SPACING_EQUAL, "integer spacing below (pow2 rounded in the HS)");
+      c.expect(hs->info.tess.spacing == TESS_SPACING_EQUAL, "integer spacing");
       /* Stored factors: outer[0..3] at slots 0..3, inner[0..1] at 4..5. */
       float stored[6];
       bool seen[6] = {};
@@ -1590,7 +1587,7 @@ run_hs_pow2(bool print)
       }
       for (unsigned k = 0; k < 6; k++) {
          printf("  factor %u: %g -> %g\n", k, factors[k], seen[k] ? stored[k] : -1.0f);
-         c.expect(seen[k] && stored[k] == rounded[k], fmt("factor %u rounded to %g", k, rounded[k]).c_str());
+         c.expect(seen[k] && stored[k] == factors[k], fmt("factor %u to stay %g", k, factors[k]).c_str());
       }
    }
    printf("%s %s\n", c.ok ? "PASS" : "FAIL", c.name);

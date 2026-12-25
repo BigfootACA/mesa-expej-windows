@@ -20,8 +20,7 @@ static_assert(offsetof(pco_instr, op) == 32 &&
               offsetof(pco_instr, mod) == 80, "PCO instruction ABI");
 #endif
 
-bool __real_pco_group_instrs(pco_shader *shader);
-bool __wrap_pco_group_instrs(pco_shader *shader);
+void pco_overlap_cube_wait_enable(void);
 
 static bool
 is_disjoint_alu(pco_instr *instr, pco_instr *sample)
@@ -102,8 +101,8 @@ overlap_cube_sample_wait(pco_block *block)
    }
 }
 
-bool
-__wrap_pco_group_instrs(pco_shader *shader)
+static void
+pco_overlap_cube_wait(pco_shader *shader)
 {
    if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal &&
        list_is_singular(&shader->funcs) &&
@@ -114,5 +113,10 @@ __wrap_pco_group_instrs(pco_shader *shader)
             overlap_cube_sample_wait(block);
       }
    }
-   return __real_pco_group_instrs(shader);
+}
+
+void
+pco_overlap_cube_wait_enable(void)
+{
+   pco_before_group_instrs = pco_overlap_cube_wait;
 }

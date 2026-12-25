@@ -451,6 +451,9 @@ struct SUNXI_WDDM_ADAPTER {
     SRWLOCK                          vidmm_lock;
     SUNXI_VIDMM_BO_ENTRY            *vidmm_table;
 
+    /* Read-only KMD-mapped user fence progress page (op 61, 0-syscall polling) */
+    const volatile SUNXI_GPU_USER_FENCE_PAGE *user_fence_page;
+
     /* D3DKMT native VidSch submission state (#70) */
     int                              vidsch_cap;
     int                              vidsch_init_done;
@@ -604,11 +607,12 @@ static void VidSchShutdown(SUNXI_WDDM_ADAPTER *a)
 static void VidSchInitLocked(SUNXI_WDDM_ADAPTER *a)
 {
     if (!a || !a->gdi32 || !a->vidmm_ready || !a->vidsch_cap) return;
+    /* Direct SunxiGpuEscSubmit uses single-syscall hardware MIPS firmware UFO
+     * waits with full WAIT_ON_FRAG / GEOM_FENCE overlap and avoids VidSch's
+     * 3-syscall + cross-node CPU stall + VidSchWorkerThread hop. Keep native
+     * VidSch available via SUNXI_VIDSCH=1 for conformance/scheduler testing. */
     char env[16] = {0};
-    if (GetEnvironmentVariableA("SUNXI_VIDSCH", env, sizeof(env)) > 0 && env[0] == '0') return;
-#if defined(MESA_DEBUG) && MESA_DEBUG
-    if (GetFileAttributesA("C:\\ProgramData\\sunxi\\novidsch") != INVALID_FILE_ATTRIBUTES) return;
-#endif
+    if (GetEnvironmentVariableA("SUNXI_VIDSCH", env, sizeof(env)) <= 0 || env[0] != '1') return;
 
     a->pCreateContextVirtual = (PFN_D3DKMTCreateContextVirtual)GetProcAddress(a->gdi32, "D3DKMTCreateContextVirtual");
     a->pDestroyContext       = (PFN_D3DKMTDestroyContext)GetProcAddress(a->gdi32, "D3DKMTDestroyContext");
@@ -1317,6 +1321,21 @@ SUNXI_WDDM_ADAPTER *SunxiWddmOpenAdapter(SUNXI_GPU_ESC_DEV_QUERY *outQuery)
                     InitializeSRWLock(&found->vidsch_lock);
                     VidMmInit(found, &q);
                     found->vidsch_cap = (found->vidmm_ready && (q.hdr.reserved & SUNXI_GPU_DEV_CAP_VIDSCH)) ? 1 : 0;
+                    if (q.hdr.reserved & SUNXI_GPU_DEV_CAP_FENCE_PAGE) {
+                        SUNXI_GPU_ESC_FENCE_MAP fm;
+                        memset(&fm, 0, sizeof(fm));
+                        if (SunxiWddmEscape(found, SunxiGpuEscFenceMap, &fm, (uint32_t)sizeof(fm)) == 0 &&
+                            fm.user_va != 0ULL && fm.map_bytes >= sizeof(SUNXI_GPU_USER_FENCE_PAGE)) {
+                            const volatile SUNXI_GPU_USER_FENCE_PAGE *uf =
+                                (const volatile SUNXI_GPU_USER_FENCE_PAGE *)(uintptr_t)fm.user_va;
+                            if (uf->magic == SUNXI_GPU_USER_FENCE_MAGIC &&
+                                uf->slot_count >= 64u && (uf->slot_count & (uf->slot_count - 1u)) == 0u) {
+                                found->user_fence_page = uf;
+                            } else {
+                                UnmapViewOfFile((LPCVOID)(uintptr_t)fm.user_va);
+                            }
+                        }
+                    }
                     if (outQuery) *outQuery = q;
                     continue;
                 }
@@ -1339,6 +1358,10 @@ void SunxiWddmCloseAdapter(SUNXI_WDDM_ADAPTER *adapter)
     if (!adapter) return;
     VidSchShutdown(adapter);
     VidMmShutdown(adapter);
+    if (adapter->user_fence_page) {
+        UnmapViewOfFile((LPCVOID)adapter->user_fence_page);
+        adapter->user_fence_page = NULL;
+    }
     if (adapter->pCloseAdapter && adapter->hAdapter) {
         SUNXI_D3DKMT_CLOSEADAPTER ca;
         ca.hAdapter = adapter->hAdapter;
@@ -1397,14 +1420,15 @@ int32_t SunxiWddmDisplayPlanesQuery(SUNXI_WDDM_ADAPTER *a, uint32_t sourceId, SU
 int32_t SunxiWddmBoCreate(SUNXI_WDDM_ADAPTER *a, uint64_t sizeBytes, uint32_t flags, uint32_t *outHandle, uint64_t *outPhys)
 {
 #ifdef _WIN32
-    if (VidMmTryBoCreate(a, sizeBytes, flags, outHandle, outPhys)) {
+    if (!(flags & SUNXI_WDDM_BO_DRIVER_PAGES) &&
+        VidMmTryBoCreate(a, sizeBytes, flags, outHandle, outPhys)) {
         return 0;
     }
 #endif
     SUNXI_GPU_ESC_BO_CREATE r;
     memset(&r, 0, sizeof(r));
     r.size_bytes = sizeBytes;
-    r.flags = flags;
+    r.flags = flags & ~SUNXI_WDDM_BO_DRIVER_PAGES;
     int32_t s = SunxiWddmEscape(a, SunxiGpuEscBoCreate, &r, (uint32_t)sizeof(r));
     if (s == 0) {
         if (outHandle) *outHandle = r.bo_handle;
@@ -1818,6 +1842,23 @@ int32_t SunxiWddmSubmitWaitList(
     return SunxiWddmSubmitWaitListEx(a, req, waits, cmdPayload, fragPayload, outSignalFence, NULL);
 }
 
+#ifdef _WIN32
+static inline int UserFenceCheck(
+    SUNXI_WDDM_ADAPTER *a,
+    uint64_t fenceSeq,
+    uint64_t *outCompleted)
+{
+    const volatile SUNXI_GPU_USER_FENCE_PAGE *uf = a ? a->user_fence_page : NULL;
+    if (!uf) return 0;
+    const uint64_t cur = __atomic_load_n(&uf->completed_seq, __ATOMIC_ACQUIRE);
+    if (outCompleted) *outCompleted = cur;
+    if (fenceSeq == 0ULL || fenceSeq <= cur) return 1;
+    const uint32_t mask = uf->slot_count - 1u;
+    const uint64_t slotSeq = __atomic_load_n(&uf->signaled_seq[fenceSeq & mask], __ATOMIC_ACQUIRE);
+    return (slotSeq == fenceSeq) ? 1 : 0;
+}
+#endif
+
 int32_t SunxiWddmFenceQuery(
     SUNXI_WDDM_ADAPTER *a,
     uint64_t fenceSeq,
@@ -1830,6 +1871,12 @@ int32_t SunxiWddmFenceQuery(
         (void)VidSchFenceQueryLocal(a, fenceSeq, &sig);
         if (outCompleted) *outCompleted = 0ULL;
         if (outSignaled) *outSignaled = sig;
+        return 0;
+    }
+    uint64_t ufDone = 0ULL;
+    if (UserFenceCheck(a, fenceSeq, &ufDone)) {
+        if (outCompleted) *outCompleted = ufDone;
+        if (outSignaled) *outSignaled = true;
         return 0;
     }
 #endif
@@ -1858,6 +1905,14 @@ int32_t SunxiWddmFenceWaitOnce(
     if (VidSchIsTaggedFence(fenceSeq)) {
         if (outCompleted) *outCompleted = 0ULL;
         return VidSchFenceWaitOnceLocal(a, fenceSeq, timeoutMs, outSignaled);
+    }
+    if (a && a->user_fence_page) {
+        uint64_t ufDone = 0ULL;
+        if (UserFenceCheck(a, fenceSeq, &ufDone)) {
+            if (outCompleted) *outCompleted = ufDone;
+            if (outSignaled) *outSignaled = true;
+            return 0;
+        }
     }
 #endif
     if (!g_noFenceWait) {

@@ -13,6 +13,8 @@
 #include "nir/nir_control_flow.h"
 #include "pco/pco_data.h"
 #include "pco/usclib/pco_usclib.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
 #include "util/u_debug.h"
@@ -293,6 +295,12 @@ static bool native_textures(nir_shader *shader, uint32_t *mask, uint32_t *arrays
                      return false;
                   nir_tex_instr_remove_src(tex, dummy_lod);
                }
+            }
+            /* nir_lower_tex gives a query of the level count a LOD it does not use. */
+            if (levels) {
+               int unused_lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+               if (unused_lod >= 0)
+                  nir_tex_instr_remove_src(tex, unused_lod);
             }
             bool fetch_ms = tex->op == nir_texop_txf_ms;
             bool samples = tex->op == nir_texop_texture_samples;
@@ -9920,7 +9928,7 @@ static bool setup_io(nir_shader *vs, nir_shader *raster, nir_shader *fs,
 {
    const uint64_t interpolated = VARYING_BITS_COLOR | VARYING_BIT_FOGC | VARYING_BITS_TEX_ANY |
                                  BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING) |
-                                 (raster != vs ? VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER : 0);
+                                 VARYING_BIT_PRIMITIVE_ID | (raster != vs ? VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT : 0);
    BITSET_DECLARE(fragment_system_values, SYSTEM_VALUE_MAX);
    memcpy(fragment_system_values, fs->info.system_values_read, sizeof(fragment_system_values));
    BITSET_CLEAR(fragment_system_values, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
@@ -9934,7 +9942,8 @@ static bool setup_io(nir_shader *vs, nir_shader *raster, nir_shader *fs,
    BITSET_CLEAR(fragment_system_values, SYSTEM_VALUE_SAMPLE_POS);
    BITSET_CLEAR(fragment_system_values, SYSTEM_VALUE_SAMPLE_MASK_IN);
    const uint64_t clip_outputs = VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
-   if (raster->info.clip_distance_array_size > 8 || raster->info.cull_distance_array_size)
+   const unsigned clip_cull = raster->info.clip_distance_array_size + raster->info.cull_distance_array_size;
+   if (clip_cull > 8)
       return false;
    BITSET_DECLARE(vertex_system_values, SYSTEM_VALUE_MAX);
    memcpy(vertex_system_values, vs->info.system_values_read, sizeof(vertex_system_values));
@@ -10022,7 +10031,7 @@ static bool setup_io(nir_shader *vs, nir_shader *raster, nir_shader *fs,
    reserve(&output->vs.varyings[VARYING_SLOT_PSIZ], &output->vs.vtxouts, point_size);
    for (unsigned i = 0; i < 2; i++) {
       const unsigned slot = VARYING_SLOT_CLIP_DIST0 + i;
-      const unsigned components = CLAMP((int)raster->info.clip_distance_array_size - (int)i * 4, 0, 4);
+      const unsigned components = CLAMP((int)clip_cull - (int)i * 4, 0, 4);
       if (components)
          reserve(&output->vs.varyings[slot], &output->vs.vtxouts, components);
    }
@@ -11029,6 +11038,24 @@ static bool setup_geometry_io(nir_shader *vs, nir_shader *gs, pco_data *v, pco_d
    return io.valid;
 }
 
+/* Whether the shader itself stores to memory. NIR counts stream output too, which
+ * a repeated draw leaves out. */
+bool pvr_native_stores(const nir_shader *shader)
+{
+   if (!shader->info.writes_memory || !shader->info.has_transform_feedback_varyings)
+      return shader->info.writes_memory;
+   nir_foreach_function_impl(impl, (nir_shader *)shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_intrinsic_writes_external_memory(nir_instr_as_intrinsic(instr)))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 unsigned pvr_native_geometry_vertex_limit(const nir_shader *shader)
 {
    /* UVS reserves five words per GS output in addition to the shader
@@ -11126,6 +11153,29 @@ native_expand_xfb_triangles(nir_shader *shader)
    nir_progress(true, impl, nir_metadata_none);
 }
 
+/* Whether something that differs between invocations decides over a vertex. */
+static bool native_gs_emits_on_condition(struct exec_list *nodes, bool condition)
+{
+   foreach_list_typed(nir_cf_node, node, node, nodes) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (native_gs_emits_on_condition(&nif->then_list, true) ||
+             native_gs_emits_on_condition(&nif->else_list, true))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         if (native_gs_emits_on_condition(&nir_cf_node_as_loop(node)->body, true))
+            return true;
+      } else {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (condition && instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_emit_vertex)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 struct native_geometry_segment {
    unsigned first_word, vertices;
    bool align_triangle_strip;
@@ -11166,6 +11216,7 @@ static bool lower_geometry_segment(nir_builder *b, nir_intrinsic_instr *intr, vo
 struct native_geometry_query {
    nir_variable *primitives;
    unsigned shared_word, vertices_per_primitive;
+   unsigned first_word;   /* The first vertex of a replay, UINT_MAX without replays. */
 };
 
 static bool lower_geometry_query(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -11185,6 +11236,9 @@ static bool lower_geometry_query(nir_builder *b, nir_intrinsic_instr *intr, void
       break;
    case nir_intrinsic_set_vertex_and_primitive_count: {
       nir_def *count = nir_load_var(b, query->primitives);
+      /* Every replay goes through the whole shader: the first one counts. */
+      if (query->first_word != UINT_MAX)
+         count = nir_bcsel(b, nir_ieq_imm(b, nir_load_preamble(b, 1, 32, .base = query->first_word), 0), count, nir_imm_int(b, 0));
       nir_push_if(b, nir_ine_imm(b, count, 0));
       nir_def *addr = nir_load_preamble(b, 2, 32, .base = query->shared_word);
       nir_def *low = nir_channel(b, addr, 0);
@@ -11207,18 +11261,29 @@ static bool lower_geometry_query(nir_builder *b, nir_intrinsic_instr *intr, void
    return true;
 }
 
-static bool lower_fragment_layer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+/* The first shared register: the layer now drawn, and above it the viewport when
+ * the geometry shader chooses one (data: whether it does). */
+static bool lower_fragment_layer(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const bool *viewports = data;
+   bool viewport = false;
    if (intr->intrinsic != nir_intrinsic_load_layer_id) {
       if (intr->intrinsic != nir_intrinsic_load_deref)
          return false;
       const nir_variable *var = nir_intrinsic_get_var(intr, 0);
-      if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_LAYER)
+      if (!var || var->data.mode != nir_var_shader_in ||
+          (var->data.location != VARYING_SLOT_LAYER && var->data.location != VARYING_SLOT_VIEWPORT))
          return false;
+      viewport = var->data.location == VARYING_SLOT_VIEWPORT;
    }
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 32, .base = 0));
+   nir_def *value = nir_load_preamble(b, 1, 32, .base = 0);
+   if (viewport)
+      value = *viewports ? nir_ushr_imm(b, value, 16) : nir_imm_int(b, 0);
+   else if (*viewports)
+      value = nir_iand_imm(b, value, 0xffff);
+   nir_def_replace(&intr->def, nir_pad_vector_imm_int(b, value, 0, intr->def.num_components));
    return true;
 }
 
@@ -11717,7 +11782,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
        !geometry->info.gs.vertices_in ||
        geometry->info.gs.active_stream_mask & ~1 ||
        geometry->info.num_ssbos || geometry->info.num_images ||
-       geometry->info.clip_distance_array_size > 8 || geometry->info.cull_distance_array_size))
+       geometry->info.clip_distance_array_size + geometry->info.cull_distance_array_size > 8))
       return false;
    if (!vertex || !fragment || vertex_constant_dwords > PVR_NATIVE_VERTEX_DEFAULT_DWORDS ||
        fragment_constant_dwords > PVR_NATIVE_FRAGMENT_DEFAULT_DWORDS ||
@@ -11789,6 +11854,11 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    void *scratch = ralloc_context(NULL);
    nir_shader *vert = nir_shader_clone(scratch, vertex);
    nir_shader *geom = geometry ? nir_shader_clone(scratch, geometry) : NULL;
+   if (geom) {
+      /* Only the last stage streams. */
+      vert->xfb_info = NULL;
+      vert->info.has_transform_feedback_varyings = false;
+   }
    nir_shader_compiler_options geometry_options;
    if (geom) {
       /* Scalarize bounded indirect output arrays before they turn into
@@ -11808,20 +11878,34 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    nir_shader *frag = nir_shader_clone(scratch, fragment);
    if (!geom && !layered && !stipple && !points && !ordered_xfb)
       native_link_affine_components(vert, frag);
-   if (geom)
+   if (geom || (vert->info.outputs_written & VARYING_BIT_PRIMITIVE_ID))
       nir_lower_sysvals_to_varyings(frag, &(nir_lower_sysvals_to_varyings_options){.primitive_id = true});
-   if (nir_shader_intrinsics_pass(frag, lower_fragment_layer, nir_metadata_control_flow, NULL)) {
+   nir_variable *viewport = geom ? nir_find_variable_with_location(geom, nir_var_shader_out, VARYING_SLOT_VIEWPORT) : NULL;
+   bool viewports = viewport != NULL;
+   if (nir_shader_intrinsics_pass(frag, lower_fragment_layer, nir_metadata_control_flow, &viewports)) {
       nir_opt_dce(frag);
       nir_remove_dead_variables(frag, nir_var_shader_in, NULL);
    }
    if (geom) {
+      if (viewport) {
+         nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(frag)));
+         nir_variable *input = nir_create_variable_with_location(frag, nir_var_shader_in,
+                                                                VARYING_SLOT_VIEWPORT, viewport->type);
+         input->data.interpolation = INTERP_MODE_FLAT;
+         nir_def *index = nir_channel(&b, nir_load_var(&b, input), 0);
+         index = nir_bcsel(&b, nir_ult_imm(&b, index, PIPE_MAX_VIEWPORTS), index, nir_imm_int(&b, 0));
+         nir_discard_if(&b, nir_ine(&b, index, nir_ushr_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 16)));
+      }
       nir_variable *layer = nir_find_variable_with_location(geom, nir_var_shader_out, VARYING_SLOT_LAYER);
       if (layer && layered) {
          nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(frag)));
          nir_variable *input = nir_create_variable_with_location(frag, nir_var_shader_in,
                                                                 VARYING_SLOT_LAYER, layer->type);
          input->data.interpolation = INTERP_MODE_FLAT;
-         nir_discard_if(&b, nir_ine(&b, nir_load_var(&b, input), nir_load_preamble(&b, 1, 32, .base = 0)));
+         nir_def *drawn = nir_load_preamble(&b, 1, 32, .base = 0);
+         if (viewports)
+            drawn = nir_iand_imm(&b, drawn, 0xffff);
+         nir_discard_if(&b, nir_ine(&b, nir_channel(&b, nir_load_var(&b, input), 0), drawn));
       } else if (layer) {
          layer->data.mode = nir_var_shader_temp;
          layer->data.location = -1;
@@ -12244,6 +12328,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
    uint32_t geometry_ubos = 0, geometry_textures = 0, geometry_arrays = 0, geometry_gathers = 0;
    unsigned geometry_texture_base = 0, geometry_array_base = 0, geometry_gather_base = 0;
    bool geometry_segmented = false;
+   bool geometry_alone = false;
    bool geometry_instanced = false;
    bool bounded_geometry_replay = false;
    if (geom) {
@@ -12256,7 +12341,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       /* A strip cut can shift the selected triangle window by one vertex. */
       const unsigned segment_vertices = align_strip && chunk + 1 > geometry_limit ? chunk - 2 : chunk;
       if ((geometry_segmented && (segment_vertices < nir_verts_in_output_prim(geom) ||
-                                  geom->info.writes_memory)) ||
+                                  pvr_native_stores(geom))) ||
           ((geometry_segmented || geometry_instanced) && vert->info.writes_memory)) {
          ralloc_free(scratch);
          return false;
@@ -12324,6 +12409,23 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          ralloc_free(scratch);
          return false;
       }
+      /* Two invocations run as a pair. When one of them skips a vertex, the
+       * other one loses what it writes: each gets a task of its own. */
+      geometry_alone = native_gs_emits_on_condition(&nir_shader_get_entrypoint(geom)->body, false);
+      if (geometry_query) {
+         nir_lower_gs_intrinsics(geom, nir_lower_gs_intrinsics_count_vertices_per_primitive);
+         nir_function_impl *impl = nir_shader_get_entrypoint(geom);
+         struct native_geometry_query query = {
+            .primitives = nir_local_variable_create(impl, glsl_uint_type(), "generated_primitives"),
+            .shared_word = query_word,
+            .first_word = first_vertex_word,
+            .vertices_per_primitive = geom->info.gs.output_primitive == MESA_PRIM_POINTS ? 1 :
+                                      geom->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? 2 : 3,
+         };
+         nir_builder b = nir_builder_at(nir_before_impl(impl));
+         nir_store_var(&b, query.primitives, nir_imm_int(&b, 0), 1);
+         nir_shader_intrinsics_pass(geom, lower_geometry_query, nir_metadata_none, &query);
+      }
       if (geometry_segmented) {
          const struct native_geometry_segment segment = {
             .first_word = first_vertex_word,
@@ -12332,19 +12434,6 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
          };
          nir_lower_gs_intrinsics(geom, align_strip ? nir_lower_gs_intrinsics_count_vertices_per_primitive : 0);
          nir_shader_intrinsics_pass(geom, lower_geometry_segment, nir_metadata_none, (void *)&segment);
-      }
-      if (geometry_query) {
-         nir_lower_gs_intrinsics(geom, nir_lower_gs_intrinsics_count_vertices_per_primitive);
-         nir_function_impl *impl = nir_shader_get_entrypoint(geom);
-         struct native_geometry_query query = {
-            .primitives = nir_local_variable_create(impl, glsl_uint_type(), "generated_primitives"),
-            .shared_word = query_word,
-            .vertices_per_primitive = geom->info.gs.output_primitive == MESA_PRIM_POINTS ? 1 :
-                                      geom->info.gs.output_primitive == MESA_PRIM_LINE_STRIP ? 2 : 3,
-         };
-         nir_builder b = nir_builder_at(nir_before_impl(impl));
-         nir_store_var(&b, query.primitives, nir_imm_int(&b, 0), 1);
-         nir_shader_intrinsics_pass(geom, lower_geometry_query, nir_metadata_none, &query);
       }
       if (geometry_segmented || geometry_instanced)
          bounded_geometry_replay = native_bounded_geometry_loops(geom);
@@ -12560,6 +12649,7 @@ static bool native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
             .geometry_array_base = geometry_array_base, .geometry_gather_base = geometry_gather_base,
             .geometry_instanced = geometry_instanced, .bounded_geometry_replay = bounded_geometry_replay,
             .geometry_vertices = geom ? geom->info.gs.vertices_out : 0,
+            .geometry_alone = geometry_alone,
             .fragment_ubos = fragment_ubos,
             .vertex_ubo_promote = vertex_promote,
             .fragment_ubo_promote = fragment_promote,
@@ -12624,6 +12714,29 @@ static void native_graphics_compile_job(void *data)
       j->fs, j->resources);
 }
 
+#ifdef _WIN32
+/* What compiling costs the threads that draw: one line per 16 programs. */
+static void native_note_compile(int64_t start, bool specialized, bool background)
+{
+   static int32_t count[3];
+   static int64_t total[3];
+   const int64_t ns = os_time_get_nano() - start;
+   const unsigned kind = background ? 2 : specialized;
+   p_atomic_add(&total[kind], ns);
+   p_atomic_inc(&count[kind]);
+   const int32_t programs = p_atomic_read(&count[0]) + p_atomic_read(&count[1]) + p_atomic_read(&count[2]);
+   if (programs % 16 == 0) {
+      uint64_t hits, misses, disk_hits;
+      pco_disk_cache_get_stats(&hits, &misses, &disk_hits);
+      fprintf(stderr, "PowerVR native: compiled %d programs in %d us, %d specialized in %d us and %d in the background in %d us; stages: %d from the disk cache, %d from memory, %d new\n",
+              p_atomic_read(&count[0]), (int)(p_atomic_read(&total[0]) / 1000),
+              p_atomic_read(&count[1]), (int)(p_atomic_read(&total[1]) / 1000),
+              p_atomic_read(&count[2]), (int)(p_atomic_read(&total[2]) / 1000),
+              (int)disk_hits, (int)(hits - disk_hits), (int)misses);
+   }
+}
+#endif
+
 bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
                                  const nir_shader *geometry, const nir_shader *fragment,
                                  bool geometry_query, bool ordered_xfb, bool layered,
@@ -12656,7 +12769,14 @@ bool pvr_native_compile_graphics(pco_ctx *ctx, const nir_shader *vertex,
       .promote_ubos = promote_ubos,
       .mem_ctx = mem_ctx, .vs = vs, .gs = gs, .fs = fs, .resources = resources,
    };
+#ifdef _WIN32
+   const int64_t start = os_time_get_nano();
+   const bool background = pco_on_compiler_thread(ctx);
+#endif
    pco_run_on_compiler(ctx, native_graphics_compile_job, &job);
+#ifdef _WIN32
+   native_note_compile(start, specialization != NULL, background);
+#endif
    return job.result;
 }
 

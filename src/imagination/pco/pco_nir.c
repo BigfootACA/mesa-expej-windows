@@ -1326,6 +1326,69 @@ static bool protect_vulkan_memory_access(UNUSED nir_builder *b,
    return true;
 }
 
+/*
+ * nir_lower_robust_access moves an access past the end of a buffer to its
+ * start. That is enough for Vulkan's robustBufferAccess, but Direct3D wants
+ * such a store dropped and such a load to give 0, and it takes nothing for
+ * the first words of a buffer that is not bound at all. A load still goes to
+ * the start, so that it needs no control flow: the driver has readable memory
+ * there for unbound buffers too.
+ */
+static bool lower_ssbo_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned index_src, offset_src, bytes;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+      index_src = 0;
+      bytes = intr->num_components * intr->def.bit_size / 8;
+      break;
+   case nir_intrinsic_store_ssbo:
+      index_src = 1;
+      bytes = intr->num_components * nir_src_bit_size(intr->src[0]) / 8;
+      break;
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      index_src = 0;
+      bytes = intr->def.bit_size / 8;
+      break;
+   default:
+      return false;
+   }
+   offset_src = index_src + 1;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = intr->src[offset_src].ssa;
+   nir_def *size = nir_get_ssbo_size(b, 32, intr->src[index_src].ssa);
+   nir_def *valid = nir_ult(b, offset, size);
+   if (bytes > 1)
+      valid = nir_iand(b, valid, nir_uge_imm(b, nir_isub(b, size, offset), bytes));
+
+   if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+      nir_src_rewrite(&intr->src[offset_src], nir_bcsel(b, valid, offset, nir_imm_int(b, 0)));
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+      nir_def *value = nir_bcsel(b, valid, &intr->def, zero);
+      nir_def_rewrite_uses_after(&intr->def, value);
+      return true;
+   }
+
+   const bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   nir_def *zero = has_dest ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+   nir_def *result = NULL;
+   nir_push_if(b, valid);
+   {
+      nir_instr *access = nir_instr_clone(b->shader, &intr->instr);
+      nir_builder_instr_insert(b, access);
+      if (has_dest)
+         result = &nir_instr_as_intrinsic(access)->def;
+   }
+   nir_pop_if(b, NULL);
+   if (has_dest)
+      nir_def_rewrite_uses(&intr->def, nir_if_phi(b, result, zero));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr,
                               const void *data)
 {
@@ -1338,6 +1401,8 @@ static bool robustness_filter(const nir_intrinsic_instr *intr,
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
+      if (common->native_texture_fetch)
+         return false;   /* lower_ssbo_bounds */
       return common->robust_buffer_access || common->robust_storage_buffer_access;
 
    case nir_intrinsic_image_deref_load:
@@ -2524,6 +2589,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    NIR_PASS(_, nir, pco_nir_lower_subgroup_cross_lane);
+
+   if (data->common.native_texture_fetch && data->common.robust_buffer_access)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_ssbo_bounds, nir_metadata_none, NULL);
 
    if (data->common.robust_buffer_access ||
        data->common.robust_uniform_buffer_access ||

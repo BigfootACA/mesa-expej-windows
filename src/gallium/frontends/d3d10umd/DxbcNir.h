@@ -79,8 +79,9 @@ struct dxbc_nir_input {
    struct dxbc_nir_bindings *bindings;
 };
 
-#define DXBC_NIR_MAX_TEX_SLOTS 16
+#define DXBC_NIR_MAX_TEX_SLOTS 32
 #define DXBC_NIR_MAX_SSBOS 16
+enum { DXBC_NIR_CBV, DXBC_NIR_SRV, DXBC_NIR_UAV, DXBC_NIR_SAMPLER };
 
 /*
  * What the frontend binds for a shader of this path, besides constant
@@ -107,6 +108,18 @@ struct dxbc_nir_bindings {
     * the group and thread IDs of the thread group it was written for. */
    unsigned cs_split_dim;
    unsigned cs_split_factor;
+   /* Compute: threads of a group as the shader was written. */
+   unsigned cs_threads;
+   /* DXIL: registers that the shader got under another number: those of
+    * register spaces and those above what the driver numbers. */
+   unsigned num_moved;
+   struct dxbc_nir_moved {
+      unsigned char kind;      /* DXBC_NIR_CBV.. */
+      unsigned char slot;      /* the number used above */
+      unsigned short count;
+      uint32_t space;
+      uint32_t reg;
+   } moved[32];
 };
 
 /*
@@ -137,6 +150,22 @@ dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
  */
 void
 dxbc_nir_merge_tess_info(struct nir_shader *tes, const struct nir_shader *tcs);
+
+/*
+ * Describe stream output (register_index: D3D output registers) on the NIR of
+ * a vertex shader translated without it. position_reg: the register of
+ * SV_Position, -1: none.
+ */
+bool
+dxbc_nir_set_stream_output(struct nir_shader *nir, const struct pipe_stream_output_info *so,
+                           int position_reg, char *why, size_t why_size);
+
+/*
+ * Make a pixel shader for A8_UNORM render targets (bit mask) that are stored
+ * as R8_UNORM: such an output gets its alpha in every channel.
+ */
+bool
+dxbc_nir_alpha_to_red(struct nir_shader *nir, unsigned targets);
 
 /*
  * Whether the DXBC -> SPIR-V path is selected for this process: environment

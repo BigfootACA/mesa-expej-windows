@@ -69,6 +69,13 @@ sunxi_trace_printf(const char *format, ...)
    sunxi_trace_write(buf);
 }
 
+void
+sunxi_trace_shutdown(void)
+{
+   if (InterlockedExchange(&sunxi_trace_state, 3) == 2)
+      EventUnregister(sunxi_trace_handle);
+}
+
 #else
 
 bool
@@ -87,6 +94,11 @@ void
 sunxi_trace_printf(const char *format, ...)
 {
    (void)format;
+}
+
+void
+sunxi_trace_shutdown(void)
+{
 }
 
 #endif

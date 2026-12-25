@@ -23,11 +23,22 @@ static inline void pvr_native_bo_sync(const struct pvr_native_bo *bo)
    if (bo->map)
       pvr_native_os_sync_map(bo->map);
 }
+static inline void pvr_native_bo_sync_range(const struct pvr_native_bo *bo, uint64_t offset, uint64_t size)
+{
+   if (bo->map)
+      pvr_native_os_sync_map_range(bo->map, offset, size);
+}
 #else
 #define PVR_NATIVE_BO_CPU_CACHED 0ull
 static inline void pvr_native_bo_sync(const struct pvr_native_bo *bo)
 {
    (void)bo;
+}
+static inline void pvr_native_bo_sync_range(const struct pvr_native_bo *bo, uint64_t offset, uint64_t size)
+{
+   (void)bo;
+   (void)offset;
+   (void)size;
 }
 #endif
 

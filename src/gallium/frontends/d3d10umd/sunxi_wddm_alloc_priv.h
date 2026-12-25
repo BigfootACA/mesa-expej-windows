@@ -45,6 +45,12 @@ typedef UINT64 sunxi_u64_t;
  */
 #define SUNXI_WDDM_ALLOC_MESA_BO     (1u << 7)
 #define SUNXI_WDDM_ALLOC_CACHED      (1u << 8)
+/*
+ * A swap chain buffer of our own OpenGL or Vulkan library: its window may have
+ * an overlay plane (the kernel driver's Parameters\WddmMpo = 1 leaves other
+ * application windows to DWM's composition).
+ */
+#define SUNXI_WDDM_ALLOC_PLANE       (1u << 9)
 
 typedef struct SUNXI_WDDM_ALLOC_PRIV {
     sunxi_u32_t magic;
@@ -103,13 +109,18 @@ typedef struct SUNXI_WDDM_ALLOC_PRIV {
  * staging surface) can be written by the GPU, under a target other than the
  * one the caller named (QUERY pitch 2, height): ask SUNXI_WDDM_SHARE_ESC_GPUDST. */
 #define SUNXI_WDDM_SHARE_REPLY_GPU_DST (1u << 3)
-/* QUERY (1.0.0.247): the token was queried for at least a second and no present
+/* QUERY (1.0.0.247): the token was queried for at least a second (1.0.0.742: or
+ * presented twice with pitch 3 and never read by a present blt) and no present
  * blt read it in the last one (flip-model presents: DWM composes from the
  * imported BO). A producer of a non-primary surface may skip the store. */
 #define SUNXI_WDDM_SHARE_REPLY_NO_BLT (1u << 4)
 /* QUERY pitch=3 (1.0.0.517): this token is bound into g_Scanout for DE352
  * hardware MPO overlay scanout, so producer must finish GPU work on CPU. */
 #define SUNXI_WDDM_SHARE_REPLY_MPO_SCANOUT (1u << 5)
+/* QUERY pitch = 5 (1.0.0.737): GDI has this Direct3D surface open (GetDC with
+ * GDI hardware acceleration), so it may have drawn into the allocation.
+ * 1.0.0.752: returns once the drawing GDI has recorded so far is done. */
+#define SUNXI_WDDM_SHARE_REPLY_GDI_OPEN (1u << 6)
 #define SUNXI_WDDM_SHARE_ESC_MAGIC   0x53584750u /* == SUNXI_GPU_UAPI_MAGIC 'SXGP' */
 #define SUNXI_WDDM_SHARE_ESC_VERSION 1u
 #define SUNXI_WDDM_SHARE_ESC_WRITE   22u

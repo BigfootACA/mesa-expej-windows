@@ -47,7 +47,6 @@ if with_gallium_powervr and host_machine.system() == 'windows'
   )
   driver_powervr = declare_dependency(
     compile_args : '-DGALLIUM_POWERVR',
-    link_args : ['-Wl,--wrap=pco_group_instrs'],
     link_with : [libpowervr_gallium, libpowervr_gallium_wddm] + pvr_native_links,
     dependencies : [idep_nir],
   )
@@ -66,7 +65,7 @@ elif with_gallium_powervr
   )
   driver_powervr = declare_dependency(
     compile_args : '-DGALLIUM_POWERVR',
-    link_args : ['-Wl,--wrap=pco_group_instrs', '-Wl,--wrap=st_init_extensions',
+    link_args : ['-Wl,--wrap=st_init_extensions',
                  '-Wl,--wrap=_mesa_clip_blit'],
     link_with : [libpowervr_gallium] + pvr_native_links,
     dependencies : [idep_nir],

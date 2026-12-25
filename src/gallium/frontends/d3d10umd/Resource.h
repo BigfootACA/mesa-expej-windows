@@ -59,6 +59,11 @@ void APIENTRY DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hReso
 
 /* NV12 plane views of one array slice: 0 = luma (R8_UNORM), 1 = chroma (R8G8_UNORM); NULL if none. */
 struct pipe_resource *SunxiNv12Plane(struct Resource *pResource, unsigned slice, unsigned plane);
+/* D3D11Video.cpp: waits until slice (-1: every slice) of an NV12 / P010 texture is decoded. */
+void SunxiDecodeWait(struct Resource *res, int slice);
+/* The image a view of this format shows: the plane it names of an NV12 / P010 resource (NULL if
+ * none), else the resource itself. */
+struct pipe_resource *SunxiViewImage(struct Resource *pResource, enum pipe_format format, unsigned slice);
 
 void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                  UINT SubResource, D3D10_DDI_MAP DDIMap, UINT Flags,
@@ -116,10 +121,15 @@ void SunxiWddmSyncResourceForGdi(struct Device *pDevice, struct Resource *pResou
 /* Direct scan-out of primaries (Resource.cpp). */
 void SunxiScanoutPresent(struct Device *pDevice, struct Resource *pResource);
 void SunxiScanoutReap(struct Device *pDevice, bool all);
+/* The primary a mode was set with outlives its destroy (Resource.cpp). */
+bool SunxiModesetHold(struct Device *pDevice, struct Resource *pResource);
+void SunxiModesetPresented(struct Device *pDevice);
+void SunxiModesetRelease(struct Device *pDevice);
 /* DxgiFns.cpp: the buffer moves into image, which holds its pixels already. */
 bool SunxiResourceReplaceImage(struct Device *pDevice, struct Resource *pResource, struct pipe_resource *image);
 void SunxiWddmSyncResourceFromAlloc(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmRefreshBoundShared(struct Device *pDevice);
+void SunxiGdiTakeBackBound(struct Device *pDevice);
 /* Remember / publish / forget shared surfaces written by this device. */
 void SunxiWddmNoteDirtyShared(struct Device *pDevice, struct Resource *pResource);
 void SunxiWddmPublishDirtyShared(struct Device *pDevice, struct Resource *pExcept);

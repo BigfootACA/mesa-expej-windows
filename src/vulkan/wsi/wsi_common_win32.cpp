@@ -29,6 +29,7 @@
 #include "util/cnd_monotonic.h"
 #include "util/log.h"
 #include "util/timespec.h"
+#include "util/sunxi_plane_hint.h"
 #include "util/u_thread.h"
 #include "vk_format.h"
 #include "vk_instance.h"
@@ -1440,6 +1441,7 @@ wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_w
    if (tearing_supported)
       desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
+   sunxi_plane_swap_chain(1);
    hr = wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
                                                   &desc, NULL, NULL, &chain->d3d11.swap);
    if (FAILED(hr) && tearing_supported) {
@@ -1448,6 +1450,7 @@ wsi_win32_create_d3d11_presenter(struct wsi_win32_swapchain *chain, struct wsi_w
       hr = wsi->dxgi.factory->CreateSwapChainForHwnd(chain->d3d11.dev, chain->surface->base.hwnd,
                                                      &desc, NULL, NULL, &chain->d3d11.swap);
    }
+   sunxi_plane_swap_chain(0);
    if (FAILED(hr)) {
       chain->d3d11.ctx->Release();
       chain->d3d11.dev->Release();

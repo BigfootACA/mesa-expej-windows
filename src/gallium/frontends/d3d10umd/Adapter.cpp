@@ -38,6 +38,7 @@
 
 #include "Debug.h"
 #include "Resource.h"
+#include "SharedScreen.h"
 
 #include "util/u_memory.h"
 
@@ -46,20 +47,34 @@ EXTERN_C struct pipe_screen *
 d3d10_create_screen(void);
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
 extern "C" bool pvr_native_os_probe_removed(int fd);
+extern "C" int pvr_native_os_process_gpu_priority(void);
 
 
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
 
 static unsigned long numAdapters = 0;
 static SRWLOCK g_screenLock = SRWLOCK_INIT;
-static struct pipe_screen *g_sharedScreen = NULL;
-static unsigned long g_sharedScreenRefs = 0;
-/* A device on the shared screen saw its adapter go away (SunxiDeviceLost).
- * The next adapter open detaches that screen and creates a new one; the
- * detached screen stays with the adapters that still use it and is
- * destroyed when the last of them closes (its winsys then closes the removed
- * adapter, which gives its memory back). */
-static volatile LONG g_sharedScreenLost = 0;
+/* A screen is one queue on the GPU. A program that draws with one device,
+ * reads the frame back and shows it through the swap chain of another had to
+ * wait for the present of the last frame before each new one while all its
+ * devices were on one screen, though the two are unrelated. So Direct3D 9 has
+ * a screen of its own, and the Direct3D 10 and 11 devices are spread over two
+ * (each costs memory). What devices of different screens share goes through
+ * the zero-copy import, as between processes, and puts the jobs of the
+ * screens in order (pvr_native_wddm.c, screen_order_wait). DWM's devices also
+ * share surfaces that cannot be imported (its glyph atlas, see SunxiAliasGet)
+ * and stay on one screen. */
+static struct {
+   struct pipe_screen *screen;
+   unsigned long refs;
+   unsigned long devices;   /* those refs that came from SunxiAcquireDeviceScreen */
+   volatile LONG lost;
+} g_shared[SUNXI_SCREEN_COUNT];
+/* A device saw its adapter go away (SunxiDeviceLost). The next use of each
+ * screen detaches it and creates a new one; the detached screen stays with
+ * the adapters and devices that still use it and is destroyed when the last
+ * of them closes (its winsys then closes the removed adapter, which gives its
+ * memory back). */
 static struct {
    struct pipe_screen *screen;
    unsigned long refs;
@@ -68,7 +83,8 @@ static struct {
 void
 SunxiNoteScreenLost(void)
 {
-   InterlockedExchange(&g_sharedScreenLost, 1);
+   for (unsigned i = 0; i < SUNXI_SCREEN_COUNT; i++)
+      InterlockedExchange(&g_shared[i].lost, 1);
 }
 
 /* The g_lostScreens slot of screen, or -1. */
@@ -81,58 +97,108 @@ LostScreenSlot(struct pipe_screen *screen)
    return -1;
 }
 
+/* g_screenLock held. *purge: a screen for SunxiAliasPurgeScreen, without the lock. */
 static struct pipe_screen *
-AcquireSharedScreen(void)
+AcquireScreenLocked(enum SunxiScreen which, struct pipe_screen **purge)
 {
-   struct pipe_screen *purgeScreen = NULL;
-   AcquireSRWLockExclusive(&g_screenLock);
-   const bool probedLost = g_sharedScreen &&
-                           pvr_native_owns_screen(g_sharedScreen) &&
-                           pvr_native_os_probe_removed(-1);
-   if (g_sharedScreen && (InterlockedExchange(&g_sharedScreenLost, 0) || probedLost)) {
+   auto *cur = &g_shared[which];
+   /* The adapter is gone for every screen: opening it again for one of them
+    * makes the others look good to the probe. */
+   if (cur->screen && pvr_native_owns_screen(cur->screen) && pvr_native_os_probe_removed(-1))
+      SunxiNoteScreenLost();
+   if (cur->screen && cur->lost) {
       /* No free slot: the screen is leaked (never destroyed). */
       int slot = LostScreenSlot(NULL);
       if (slot >= 0) {
-         g_lostScreens[slot].screen = g_sharedScreen;
-         g_lostScreens[slot].refs = g_sharedScreenRefs;
+         g_lostScreens[slot].screen = cur->screen;
+         g_lostScreens[slot].refs = cur->refs;
       }
-      purgeScreen = g_sharedScreen;
+      *purge = cur->screen;
       sunxi_trace_printf("SUNXI_UMD[pid=%lu]: adapter lost, new screen for the next adapter\n",
                          GetCurrentProcessId());
-      g_sharedScreen = NULL;
-      g_sharedScreenRefs = 0;
+      cur->screen = NULL;
+      cur->refs = 0;
+      cur->devices = 0;
    }
-   if (!g_sharedScreen) {
-      g_sharedScreen = d3d10_create_screen();
+   if (!cur->screen) {
+      InterlockedExchange(&cur->lost, 0);
+      cur->screen = d3d10_create_screen();
    }
-   if (g_sharedScreen) {
-      ++g_sharedScreenRefs;
-   }
-   struct pipe_screen *s = g_sharedScreen;
+   if (cur->screen)
+      ++cur->refs;
+   return cur->screen;
+}
+
+struct pipe_screen *
+SunxiAcquireSharedScreen(enum SunxiScreen which)
+{
+   struct pipe_screen *purgeScreen = NULL;
+   AcquireSRWLockExclusive(&g_screenLock);
+   struct pipe_screen *s = AcquireScreenLocked(which, &purgeScreen);
    ReleaseSRWLockExclusive(&g_screenLock);
    if (purgeScreen)
       SunxiAliasPurgeScreen(purgeScreen);
    return s;
 }
 
-static void
-ReleaseSharedScreen(struct pipe_screen *screen)
+struct pipe_screen *
+SunxiAcquireDeviceScreen(struct pipe_screen *adapterScreen)
+{
+   const bool single = pvr_native_os_process_gpu_priority() > 0;   /* DWM */
+   struct pipe_screen *purgeScreen = NULL, *s = NULL;
+   AcquireSRWLockExclusive(&g_screenLock);
+   /* An adapter on a lost screen: its new devices are as lost. */
+   if (adapterScreen && adapterScreen == g_shared[SUNXI_SCREEN_MAIN].screen) {
+      const enum SunxiScreen which =
+         !single && g_shared[SUNXI_SCREEN_MAIN].devices > g_shared[SUNXI_SCREEN_SECOND].devices ?
+         SUNXI_SCREEN_SECOND : SUNXI_SCREEN_MAIN;
+      if (which == SUNXI_SCREEN_SECOND) {
+         s = AcquireScreenLocked(which, &purgeScreen);
+      } else {
+         s = adapterScreen;
+         ++g_shared[which].refs;
+      }
+      if (s)
+         ++g_shared[which].devices;
+   }
+   ReleaseSRWLockExclusive(&g_screenLock);
+   if (purgeScreen)
+      SunxiAliasPurgeScreen(purgeScreen);
+   return s;
+}
+
+void
+SunxiReleaseDeviceScreen(struct pipe_screen *screen)
 {
    if (!screen) return;
    AcquireSRWLockExclusive(&g_screenLock);
-   if (screen == g_sharedScreen && g_sharedScreenRefs > 0) {
-      if (--g_sharedScreenRefs == 0) {
-         struct pipe_screen *toDestroy = g_sharedScreen;
-         g_sharedScreen = NULL;
+   for (unsigned i = 0; i < SUNXI_SCREEN_COUNT; i++) {
+      if (g_shared[i].screen == screen && g_shared[i].devices)
+         --g_shared[i].devices;
+   }
+   ReleaseSRWLockExclusive(&g_screenLock);
+   SunxiReleaseSharedScreen(screen);
+}
+
+void
+SunxiReleaseSharedScreen(struct pipe_screen *screen)
+{
+   if (!screen) return;
+   AcquireSRWLockExclusive(&g_screenLock);
+   for (unsigned i = 0; i < SUNXI_SCREEN_COUNT; i++) {
+      if (g_shared[i].screen != screen || !g_shared[i].refs)
+         continue;
+      if (--g_shared[i].refs == 0) {
+         g_shared[i].screen = NULL;
          ReleaseSRWLockExclusive(&g_screenLock);
-         SunxiAliasPurgeScreen(toDestroy);
-         toDestroy->destroy(toDestroy);
+         SunxiAliasPurgeScreen(screen);
+         screen->destroy(screen);
          return;
       }
       ReleaseSRWLockExclusive(&g_screenLock);
       return;
    }
-   /* Every screen comes from AcquireSharedScreen: one that is neither shared
+   /* Every screen comes from SunxiAcquireSharedScreen: one that is neither shared
     * nor in g_lostScreens is a lost screen without a slot, left alone. */
    const int slot = LostScreenSlot(screen);
    bool destroy = false;
@@ -148,17 +214,6 @@ ReleaseSharedScreen(struct pipe_screen *screen)
       SunxiAliasPurgeScreen(screen);
       screen->destroy(screen);
    }
-}
-struct pipe_screen *
-SunxiAcquireSharedScreen(void)
-{
-   return AcquireSharedScreen();
-}
-
-void
-SunxiReleaseSharedScreen(struct pipe_screen *screen)
-{
-   ReleaseSharedScreen(screen);
 }
 #if 0
 static unsigned long memdbg_no = 0;
@@ -194,7 +249,7 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
    /* What starting a D3D program costs here (the first open in a process
     * creates the screen; later ones share it). */
    const ULONGLONG before = GetTickCount64();
-   pAdaptor->screen = AcquireSharedScreen();
+   pAdaptor->screen = SunxiAcquireSharedScreen(SUNXI_SCREEN_MAIN);
    sunxi_trace_printf("SUNXI_UMD[pid=%lu]: OpenAdapter #%u: screen in %llu ms\n", GetCurrentProcessId(),
                       (unsigned)numAdapters, (unsigned long long)(GetTickCount64() - before));
    if (!pAdaptor->screen) {
@@ -555,7 +610,7 @@ CloseAdapter(D3D10DDI_HADAPTER hAdapter)  // IN
    LOG_ENTRYPOINT();
 
    Adapter *pAdapter = CastAdapter(hAdapter);
-   ReleaseSharedScreen(pAdapter->screen);
+   SunxiReleaseSharedScreen(pAdapter->screen);
    free(pAdapter);
 
    --numAdapters;

@@ -19,7 +19,7 @@
  * output NV12 texture (the decoder MFTs and FFmpeg allocate one texture
  * array for all surfaces and use the view's ArraySlice as the index).
  *
- * Video processor: one input stream, NV12 / B8G8R8A8 / R8G8B8A8 in,
+ * Video processor: one input stream, NV12 / B8G8R8A8 / R8G8B8A8 in, NV12 /
  * B8G8R8A8 / R8G8B8A8 / B8G8R8X8 out. VideoProcessorBlt draws the stream as
  * a textured quad into the output view with the Device's pipe_context: NV12
  * is sampled through the plane views of SunxiNv12Plane and converted with
@@ -40,6 +40,7 @@
 
 #include "D3D11Device.h"
 #include "Resource.h"
+#include "OutputMerger.h"
 #include "Shader.h"
 #include "State.h"
 
@@ -62,6 +63,7 @@
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_sampler.h"
+#include "util/u_queue.h"
 #include "util/u_upload_mgr.h"
 
 #include <stddef.h>
@@ -194,6 +196,9 @@ struct SunxiDecoderOutputView
    UINT slice;           /* its array slice: the DXVA picture index of the view */
 };
 
+/* Pictures handed to the decoding thread and not yet collected. */
+#define SUNXI_DEC_JOBS 3u
+
 struct SunxiVideoDecoder
 {
    sunxi_dxva_h264 *dec;        /* H.264, or */
@@ -235,6 +240,10 @@ struct SunxiVideoDecoder
    unsigned begin_traced, ext_traced;   /* BeginFrame / Extension calls traced so far */
    /* DXVA status reporting (VideoDecoderExtension, function 7): each picture's outcome by feedback number. */
    sunxi_dxva_status status;
+   /* Decoding on a thread of its own (SunxiDecodeRun). */
+   struct util_queue *queue;
+   struct SunxiDecodeJob *jobs;   /* [SUNXI_DEC_JOBS], from the first picture on */
+   unsigned next_job;
 };
 
 struct SunxiVideoProcessorEnum
@@ -265,6 +274,7 @@ struct SunxiVideoProcessor
    bool bg_ycbcr;
    D3D11_1DDI_VIDEO_COLOR bg;
    D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE out_cs;
+   bool out_cs_set;   /* the application set out_cs */
    D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE alpha_fill;
    SunxiVpStream streams[SUNXI_VP_MAX_STREAMS];
    bool adaptive;
@@ -697,6 +707,50 @@ GetVideoDecoderBufferInfo(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECOD
 }
 
 
+/*
+ * Without the IOMMU the engine needs every picture in physically contiguous
+ * memory, which a system that has been running for a while may not have. The
+ * decoders allocate at the first picture, when an application no longer
+ * falls back to software decode, so the memory is tried here: as many
+ * pictures as a usual stream holds, all at once, then freed again.
+ */
+static bool
+SunxiDecoderMemoryAvailable(UINT width, UINT height, unsigned bytes_per_sample, unsigned pictures)
+{
+   SUNXI_GPU_ESC_ACCEL_QUERY q;
+   memset(&q, 0, sizeof q);
+   if (pvr_native_os_escape(SunxiGpuEscAccelQuery, &q, sizeof q) != 0)
+      return true;   /* the decoder's own checks report this */
+   if (q.ve_flags & SUNXI_GPU_ACCEL_VE_FLAG_IOMMU)
+      return true;
+
+   uint32_t handles[8];
+   assert(pictures <= ARRAY_SIZE(handles));
+   const uint64_t luma = (uint64_t)align(width, 64) * align(height, 64) * bytes_per_sample;
+   unsigned n = 0;
+   for (; n < pictures; ++n) {
+      SUNXI_GPU_ESC_BO_CREATE c;
+      memset(&c, 0, sizeof c);
+      c.size_bytes = (luma + luma / 2 + 4095) & ~(uint64_t)4095;
+      c.flags = SUNXI_GPU_BO_FLAG_CONTIGUOUS | SUNXI_GPU_BO_FLAG_BELOW_4G;
+      if (pvr_native_os_escape(SunxiGpuEscBoCreate, &c, sizeof c) != 0 || !c.bo_handle)
+         break;
+      handles[n] = c.bo_handle;
+   }
+   for (unsigned i = 0; i < n; ++i) {
+      SUNXI_GPU_ESC_BO_DESTROY r;
+      memset(&r, 0, sizeof r);
+      r.bo_handle = handles[i];
+      (void)pvr_native_os_escape(SunxiGpuEscBoDestroy, &r, sizeof r);
+   }
+   if (n < pictures)
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: no IOMMU and contiguous memory for only %u of %u %ux%u pictures: "
+                         "no hardware decoder\n",
+                         GetCurrentProcessId(), n, pictures, width, height);
+   return n == pictures;
+}
+
+
 static SIZE_T APIENTRY
 CalcPrivateVideoDecoderSize(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECODER *pCreate)
 {
@@ -753,7 +807,10 @@ CreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECO
 
    const UINT w = pCreate->Desc.SampleWidth, h = pCreate->Desc.SampleHeight;
    const bool main10 = SunxiIsHevcMain10(&pCreate->Desc.Guid);
-   const int r = hevc   ? sunxi_dxva_hevc_create(w, h, main10, &d->hevc)
+   const unsigned pictures = mjpeg ? 1 : (mpeg || mpeg4 || vc1) ? 3 : vp8 ? 4 : 6;
+   if (!SunxiDecoderMemoryAvailable(w, h, main10 ? 2 : 1, pictures))
+      return E_OUTOFMEMORY;
+   const int r = hevc  ? sunxi_dxva_hevc_create(w, h, main10, &d->hevc)
                  : mpeg ? sunxi_dxva_mpeg12_create(w, h, mpeg1, &d->mpeg)
                  : vp8  ? sunxi_dxva_vp8_create(w, h, &d->vp8)
                  : mjpeg ? sunxi_dxva_mjpeg_create(w, h, chroma, &d->mjpeg)
@@ -787,12 +844,16 @@ CreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECO
 }
 
 
+static void SunxiDecodeStop(D3D10DDI_HDEVICE hDevice, SunxiVideoDecoder *d);
+static void SunxiDecodeDrain(D3D10DDI_HDEVICE hDevice, SunxiVideoDecoder *d);
+
 static void APIENTRY
 DestroyVideoDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
 {
    LOG_ENTRYPOINT();
 
    SunxiVideoDecoder *d = CastDecoder(hDecode);
+   SunxiDecodeStop(hDevice, d);
    if (d->dec)
       sunxi_dxva_h264_destroy(d->dec);
    if (d->hevc)
@@ -836,6 +897,7 @@ SunxiEncodeTexture(Device *device, const D3D11_1DDIARG_VIDEODECODEREXTENSION *e)
        in.reserved || in.width != r->resource->width0 || in.height != r->nv12_height ||
        !in.width || !in.height || ((in.width | in.height) & 15u))
       return E_INVALIDARG;
+   SunxiDecodeWait(r, (int)in.slice);
    if (!SunxiVideoWait(device))
       return E_FAIL;
    SUNXI_GPU_ESC_VE_ENCODE req = {};
@@ -872,6 +934,7 @@ VideoDecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
       return SunxiEncodeTexture(CastDevice(hDevice), pExtension);
    if (d && pExtension && pExtension->Function == SUNXI_DXVA_STATUS_REPORTING) {
       /* The pictures not reported yet, most recent first (sunxi_dxva_status.h). */
+      SunxiDecodeDrain(hDevice, d);
       const int n = sunxi_dxva_status_query(&d->status, pExtension->pPrivateOutputData,
                                             pExtension->PrivateOutputDataSize);
       /* A profile without status reporting (MPEG-1/2, MPEG-4, MJPEG) answers as
@@ -892,7 +955,7 @@ VideoDecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
 
 /* EndFrame: the picture's outcome under the feedback number of its picture parameters. */
 static void
-SunxiRecordStatus(SunxiVideoDecoder *d, int r)
+SunxiRecordStatus(const SunxiVideoDecoder *d, int r, sunxi_dxva_status *status)
 {
    sunxi_dxva_status_entry e;
    memset(&e, 0, sizeof e);
@@ -916,7 +979,7 @@ SunxiRecordStatus(SunxiVideoDecoder *d, int r)
       return;                          /* nothing to say it under */
    e.status = sunxi_dxva_status_from_result(r);
    e.mbs_affected = e.status == SUNXI_DXVA_STATUS_OK ? 0u : 0xFFFFu;
-   sunxi_dxva_status_record(&d->status, &e);
+   sunxi_dxva_status_record(status, &e);
 }
 
 
@@ -1158,18 +1221,263 @@ VideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode, 
 
 
 /*
- * Decode the picture. Synchronous: when this returns the picture is in its
- * NV12 slice (or the slice keeps what it had, on failure). A failure is
- * traced and leaves the device alone; only a lack of memory is reported to
- * the runtime.
+ * Before the engine writes slice `slice` of a decoder texture: GPU work that
+ * may still read that slice must be finished. Only that work: a browser draws
+ * its pages on the device that decodes, and waiting for the whole queue made
+ * every picture as slow as the page (10 ms a picture on its one GPU thread
+ * where the engine needs a part of it), until the decoder ran out of free
+ * slices for good. The other slices are only read by the engine, as the
+ * GPU does.
+ *
+ * Each call puts a fence on the slices read since the last one; a view that is
+ * still bound may be read by the next draws again.
  */
+static void
+SunxiDecodeWaitTarget(Device *pDevice, Resource *res, unsigned slice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_screen *screen = pipe->screen;
+   if (!res->dec_fence && res->nv12_slices <= 64u)
+      res->dec_fence = static_cast<struct pipe_fence_handle **>(calloc(res->nv12_slices, sizeof(*res->dec_fence)));
+   /* The first decode: what the texture was used for before is not known per slice. */
+   const bool all = res->dec_full_wait || !res->dec_fence || !res->dec_tracked || slice >= res->nv12_slices;
+   res->dec_tracked = res->dec_fence != NULL;
+
+   struct pipe_fence_handle *fence = NULL;
+   pipe->flush(pipe, &fence, 0);
+   if (res->dec_fence && fence) {
+      for (unsigned k = 0; k < res->nv12_slices; k++) {
+         if (res->dec_used & (UINT64_C(1) << k))
+            screen->fence_reference(screen, &res->dec_fence[k], fence);
+      }
+      res->dec_used = 0;
+      for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+         for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i) {
+            if (pDevice->srv_owner[s][i] == res && pDevice->srv_bound[s][i])
+               res->dec_used |= UINT64_C(1) << (pDevice->srv_bound[s][i]->nv12_slice & 63u);
+         }
+      }
+   }
+   struct pipe_fence_handle *wait = all ? fence : res->dec_fence[slice];
+   if (wait)
+      screen->fence_finish(screen, NULL, wait, OS_TIMEOUT_INFINITE);
+   if (res->dec_fence && slice < res->nv12_slices)
+      screen->fence_reference(screen, &res->dec_fence[slice], NULL);
+   if (fence)
+      screen->fence_reference(screen, &fence, NULL);
+}
+
+
+/*
+ * Decoding runs on a thread of the decoder's own. The engine takes 5 to 11 ms
+ * for a 1080p picture, and a browser decodes on the one thread that also
+ * draws its pages: with EndFrame waiting for the engine, 1080p at 60 pictures
+ * a second left that thread no time, playback ran dry again and again, and
+ * in the end the decoder had no free slice for good.
+ *
+ * EndFrame hands the picture to the thread and returns. Whoever reads the
+ * slice next waits for it (SunxiDecodeWait): a view that is bound, the video
+ * processor, a copy, a map, a present, the encoder. The table below holds
+ * the slices that are not decoded yet, by the image behind the texture, so
+ * that a second device of this process that opened it waits as well.
+ */
+struct SunxiPendingSlice
+{
+   struct pipe_resource *image;   /* NULL: free entry */
+   unsigned slice;
+   const SunxiVideoDecoder *owner;
+};
+static SunxiPendingSlice s_pendingSlices[64];
+static volatile LONG s_pendingCount;
+static SRWLOCK s_pendingLock = SRWLOCK_INIT;      /* also the status table of every decoder */
+static CONDITION_VARIABLE s_pendingDone = CONDITION_VARIABLE_INIT;
+
+struct SunxiDecodeJob
+{
+   SunxiVideoDecoder in;            /* the picture: a copy of the decoder, with the buffers of its own */
+   SunxiVideoDecoder *owner;
+   struct pipe_resource *image;     /* a reference */
+   unsigned slices, slice;
+   int entry;                       /* in s_pendingSlices */
+   struct util_queue_fence done;
+   bool used;
+   int result;
+   uint64_t us;
+};
+
+/* Waits until slice `slice` of an NV12 / P010 texture is decoded; -1: all of them. */
+static void
+SunxiDecodeWaitImage(struct pipe_resource *image, int slice, const SunxiVideoDecoder *except)
+{
+   if (!image || !s_pendingCount)
+      return;
+   AcquireSRWLockExclusive(&s_pendingLock);
+   for (;;) {
+      bool found = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(s_pendingSlices) && !found; i++)
+         found = s_pendingSlices[i].image == image && (slice < 0 || s_pendingSlices[i].slice == (unsigned)slice) &&
+                 (!except || s_pendingSlices[i].owner != except);
+      if (!found)
+         break;
+      SleepConditionVariableSRW(&s_pendingDone, &s_pendingLock, INFINITE, 0);
+   }
+   ReleaseSRWLockExclusive(&s_pendingLock);
+}
+
+void
+SunxiDecodeWait(struct Resource *res, int slice)
+{
+   if (res && res->nv12)
+      SunxiDecodeWaitImage(res->resource, slice, NULL);
+}
+
+/* On the decoder's thread. */
+static void
+SunxiDecodeRun(void *data, void *global, int thread)
+{
+   SunxiDecodeJob *job = static_cast<SunxiDecodeJob *>(data);
+   SunxiVideoDecoder *d = &job->in;
+   const unsigned count = job->slices;
+   sunxi_dxva_surface surfaces[SUNXI_DEC_MAX_SURFACES];
+   memset(surfaces, 0, sizeof surfaces);
+   for (unsigned k = 0; k < count; k++) {
+      surfaces[k].resource = job->image;
+      surfaces[k].slice = k;
+   }
+   sunxi_dxva_surface target;
+   target.resource = job->image;
+   target.slice = job->slice;
+
+   int r;
+   const int64_t begin = os_time_get_nano();
+   if (d->vp9)
+      r = sunxi_dxva_vp9_decode(d->vp9, surfaces, count, &d->pp_vp9,
+                                reinterpret_cast<const DXVA_Slice_VPx_Short *>(d->slices), d->slice_count,
+                                d->bitstream, d->bitstream_size);
+   else if (d->vc1)
+      r = sunxi_dxva_vc1_decode_dxva(d->vc1, surfaces, count, &d->pp_mpeg, d->mslices, d->mslice_count,
+                                     d->bitstream, d->bitstream_size);
+   else if (d->mpeg4)
+      r = sunxi_dxva_mpeg4_decode_dxva(d->mpeg4, surfaces, count, &d->pp_mpeg4, d->have_qm ? &d->qm_mpeg : NULL,
+                                       d->mslices, d->mslice_count, d->bitstream, d->bitstream_size);
+   else if (d->mjpeg)
+      r = sunxi_dxva_mjpeg_decode(d->mjpeg, surfaces, count, job->slice, &d->pp_mjpeg,
+                                  d->have_qm ? &d->qm_mjpeg : NULL, d->have_ht ? &d->ht_mjpeg : NULL,
+                                  d->bitstream, d->bitstream_size);
+   else if (d->mpeg)
+      r = sunxi_dxva_mpeg12_decode(d->mpeg, &target, surfaces, count, &d->pp_mpeg,
+                                   d->have_qm ? &d->qm_mpeg : NULL, d->mslices, d->mslice_count,
+                                   d->bitstream, d->bitstream_size);
+   else if (d->vp8)
+      r = sunxi_dxva_vp8_decode(d->vp8, &target, surfaces, count, &d->pp_vp8,
+                                reinterpret_cast<const DXVA_Slice_VPx_Short *>(d->slices), d->slice_count,
+                                d->bitstream, d->bitstream_size);
+   else if (d->hevc)
+      r = sunxi_dxva_hevc_decode(d->hevc, &target, surfaces, count, &d->pp_hevc,
+                                 d->have_qm ? &d->qm_hevc : NULL,
+                                 reinterpret_cast<const DXVA_Slice_HEVC_Short *>(d->slices), d->slice_count,
+                                 d->bitstream, d->bitstream_size);
+   else
+      r = sunxi_dxva_h264_decode(d->dec, &target, surfaces, count, &d->pp,
+                                 d->have_qm ? &d->qm : NULL, d->slices, d->slice_count,
+                                 d->bitstream, d->bitstream_size);
+   job->us = (uint64_t)((os_time_get_nano() - begin) / 1000);
+   job->result = r;
+
+   AcquireSRWLockExclusive(&s_pendingLock);
+   SunxiRecordStatus(d, r, &job->owner->status);
+   s_pendingSlices[job->entry].image = NULL;
+   InterlockedDecrement(&s_pendingCount);
+   ReleaseSRWLockExclusive(&s_pendingLock);
+   WakeAllConditionVariable(&s_pendingDone);
+}
+
 extern "C" uint64_t pvr_native_os_track_seq(unsigned node);
+
+/*
+ * A picture that the thread is done with, or that this waits for: what is
+ * left to do for it on the device's thread. A failure is traced and leaves
+ * the device alone; only a lack of memory is reported to the runtime (with
+ * a later picture than the one it hit).
+ */
+static void
+SunxiDecodeHarvest(D3D10DDI_HDEVICE hDevice, SunxiVideoDecoder *owner, SunxiDecodeJob *job)
+{
+   if (!job->used)
+      return;
+   util_queue_fence_wait(&job->done);
+   job->used = false;
+   pipe_resource_reference(&job->image, NULL);
+   const SunxiVideoDecoder *d = &job->in;
+   const int r = job->result;
+   const unsigned entries = (d->mpeg || d->mpeg4 || d->vc1) ? d->mslice_count : d->slice_count;
+   if (r == SUNXI_DXVA_OK) {
+      SunxiTrackVideoWork(CastDevice(hDevice), 3u, SUNXI_GPU_TRACK_FLAG_DURATION_US, MAX2(job->us, (uint64_t)200));
+      static unsigned decoded;
+      if (decoded++ < 4)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: decoded picture into slice %u (%u slices, %zu bytes)\n",
+                            GetCurrentProcessId(), job->slice, entries, d->bitstream_size);
+      return;
+   }
+   if (owner->failures++ < 8)
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: %s decode failed: %d (slice %u, %u slices, %zu bytes)\n",
+                         GetCurrentProcessId(), d->hevc ? "HEVC" : d->mpeg ? "MPEG-1/2" : d->vp8 ? "VP8" : d->mjpeg ? "MJPEG" : d->mpeg4 ? "MPEG-4" : d->vp9 ? "VP9" : d->vc1 ? "VC-1" : "H.264",
+                         r, job->slice, entries, d->bitstream_size);
+   if (r == SUNXI_DXVA_NO_MEMORY)
+      SetError(hDevice, E_OUTOFMEMORY);
+}
+
+/* Waits for the decoder's pictures. The device's thread. */
+static void
+SunxiDecodeDrain(D3D10DDI_HDEVICE hDevice, SunxiVideoDecoder *d)
+{
+   for (unsigned i = 0; d->jobs && i < SUNXI_DEC_JOBS; i++)
+      SunxiDecodeHarvest(hDevice, d, &d->jobs[(d->next_job + i) % SUNXI_DEC_JOBS]);
+}
+
+/* DestroyVideoDecoder: before the engines' decoders go. */
+static void
+SunxiDecodeStop(D3D10DDI_HDEVICE hDevice, SunxiVideoDecoder *d)
+{
+   if (!d->jobs)
+      return;
+   SunxiDecodeDrain(hDevice, d);
+   util_queue_destroy(d->queue);
+   for (unsigned i = 0; i < SUNXI_DEC_JOBS; i++) {
+      util_queue_fence_destroy(&d->jobs[i].done);
+      free(d->jobs[i].in.slices);
+      free(d->jobs[i].in.mslices);
+      free(d->jobs[i].in.bitstream);
+   }
+   free(d->jobs);
+   free(d->queue);
+   d->jobs = NULL;
+   d->queue = NULL;
+}
+
+static bool
+SunxiDecodeStart(SunxiVideoDecoder *d)
+{
+   if (d->jobs)
+      return true;
+   d->queue = static_cast<struct util_queue *>(calloc(1, sizeof(*d->queue)));
+   SunxiDecodeJob *jobs = static_cast<SunxiDecodeJob *>(calloc(SUNXI_DEC_JOBS, sizeof(*jobs)));
+   if (!d->queue || !jobs || !util_queue_init(d->queue, "sunxi-dec", SUNXI_DEC_JOBS, 1, 0, NULL)) {
+      free(d->queue);
+      free(jobs);
+      d->queue = NULL;
+      return false;
+   }
+   for (unsigned i = 0; i < SUNXI_DEC_JOBS; i++)
+      util_queue_fence_init(&jobs[i].done);
+   d->jobs = jobs;
+   return true;
+}
 
 static void APIENTRY
 VideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
 {
    Device *pDevice = CastDevice(hDevice);
-   struct pipe_context *pipe = pDevice->pipe;
    SunxiVideoDecoder *d = CastDecoder(hDecode);
 
    if (!d->in_frame)
@@ -1183,97 +1491,72 @@ VideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
       return;
    }
    Resource *res = ov ? ov->resource : NULL;
-   int r;
-   if ((!d->dec && !d->hevc && !d->mpeg && !d->vp8 && !d->mjpeg && !d->mpeg4 && !d->vp9 && !d->vc1) || !res || !res->nv12 ||
-       !res->resource) {
-      r = SUNXI_DXVA_ERR;
-   } else if (!d->have_pp || !(d->mjpeg ? 1u : (d->mpeg || d->mpeg4 || d->vc1) ? d->mslice_count : d->slice_count) ||
-              !d->bitstream_size) {
-      r = SUNXI_DXVA_ERR;   /* nothing to decode */
-   } else {
-      /* The engine writes the target and reads the references directly:
-       * GPU work queued on them (the video processor sampling an earlier
-       * picture of the same texture) must be finished first. */
-      struct pipe_fence_handle *fence = NULL;
-      pipe->flush(pipe, &fence, 0);
-      if (fence) {
-         pipe->screen->fence_finish(pipe->screen, NULL, fence, OS_TIMEOUT_INFINITE);
-         pipe->screen->fence_reference(pipe->screen, &fence, NULL);
-      }
-
-      sunxi_dxva_surface surfaces[SUNXI_DEC_MAX_SURFACES];
-      const unsigned count = MIN2(res->nv12_slices, SUNXI_DEC_MAX_SURFACES);
-      memset(surfaces, 0, sizeof surfaces);
-      for (unsigned k = 0; k < count; k++) {
-         surfaces[k].resource = res->resource;
-         surfaces[k].slice = k;
-      }
-      sunxi_dxva_surface target;
-      target.resource = res->resource;
-      target.slice = ov->slice;
-
-      LARGE_INTEGER decT0 = {};
-      QueryPerformanceCounter(&decT0);
-      if (d->vp9)
-         r = sunxi_dxva_vp9_decode(d->vp9, surfaces, count, &d->pp_vp9,
-                                   reinterpret_cast<const DXVA_Slice_VPx_Short *>(d->slices), d->slice_count,
-                                   d->bitstream, d->bitstream_size);
-      else if (d->vc1)
-         r = sunxi_dxva_vc1_decode_dxva(d->vc1, surfaces, count, &d->pp_mpeg, d->mslices, d->mslice_count,
-                                        d->bitstream, d->bitstream_size);
-      else if (d->mpeg4)
-         r = sunxi_dxva_mpeg4_decode_dxva(d->mpeg4, surfaces, count, &d->pp_mpeg4, d->have_qm ? &d->qm_mpeg : NULL,
-                                          d->mslices, d->mslice_count, d->bitstream, d->bitstream_size);
-      else if (d->mjpeg)
-         r = sunxi_dxva_mjpeg_decode(d->mjpeg, surfaces, count, ov->slice, &d->pp_mjpeg,
-                                     d->have_qm ? &d->qm_mjpeg : NULL, d->have_ht ? &d->ht_mjpeg : NULL,
-                                     d->bitstream, d->bitstream_size);
-      else if (d->mpeg)
-         r = sunxi_dxva_mpeg12_decode(d->mpeg, &target, surfaces, count, &d->pp_mpeg,
-                                      d->have_qm ? &d->qm_mpeg : NULL, d->mslices, d->mslice_count,
-                                      d->bitstream, d->bitstream_size);
-      else if (d->vp8)
-         r = sunxi_dxva_vp8_decode(d->vp8, &target, surfaces, count, &d->pp_vp8,
-                                   reinterpret_cast<const DXVA_Slice_VPx_Short *>(d->slices), d->slice_count,
-                                   d->bitstream, d->bitstream_size);
-      else if (d->hevc)
-         r = sunxi_dxva_hevc_decode(d->hevc, &target, surfaces, count, &d->pp_hevc,
-                                    d->have_qm ? &d->qm_hevc : NULL,
-                                    reinterpret_cast<const DXVA_Slice_HEVC_Short *>(d->slices), d->slice_count,
-                                    d->bitstream, d->bitstream_size);
-      else
-         r = sunxi_dxva_h264_decode(d->dec, &target, surfaces, count, &d->pp,
-                                    d->have_qm ? &d->qm : NULL, d->slices, d->slice_count,
-                                    d->bitstream, d->bitstream_size);
-      if (r == SUNXI_DXVA_OK) {
-         LARGE_INTEGER decT1 = {}, decFreq = {};
-         QueryPerformanceCounter(&decT1);
-         QueryPerformanceFrequency(&decFreq);
-         uint64_t decUs = decFreq.QuadPart
-            ? (uint64_t)((decT1.QuadPart - decT0.QuadPart) * 1000000LL / decFreq.QuadPart)
-            : 1000ULL;
-         if (decUs < 200ULL)
-            decUs = 200ULL;
-         SunxiTrackVideoWork(pDevice, 3u, SUNXI_GPU_TRACK_FLAG_DURATION_US, decUs);
-      }
-   }
-   SunxiRecordStatus(d, r);
-
-   if (r != SUNXI_DXVA_OK) {
+   const bool nothing =
+      (!d->dec && !d->hevc && !d->mpeg && !d->vp8 && !d->mjpeg && !d->mpeg4 && !d->vp9 && !d->vc1) || !res || !res->nv12 ||
+      !res->resource || !d->have_pp ||
+      !(d->mjpeg ? 1u : (d->mpeg || d->mpeg4 || d->vc1) ? d->mslice_count : d->slice_count) || !d->bitstream_size;
+   if (nothing || !SunxiDecodeStart(d)) {
+      AcquireSRWLockExclusive(&s_pendingLock);
+      SunxiRecordStatus(d, SUNXI_DXVA_ERR, &d->status);
+      ReleaseSRWLockExclusive(&s_pendingLock);
       if (d->failures++ < 8)
-         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: %s decode failed: %d (slice %u, %u slices, %zu bytes)\n",
-                            GetCurrentProcessId(), d->hevc ? "HEVC" : d->mpeg ? "MPEG-1/2" : d->vp8 ? "VP8" : d->mjpeg ? "MJPEG" : d->mpeg4 ? "MPEG-4" : d->vp9 ? "VP9" : d->vc1 ? "VC-1" : "H.264",
-                            r, ov ? ov->slice : 0u,
-                            (d->mpeg || d->mpeg4 || d->vc1) ? d->mslice_count : d->slice_count, d->bitstream_size);
-      if (r == SUNXI_DXVA_NO_MEMORY)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: decode refused: %s (slice %u, %zu bytes)\n", GetCurrentProcessId(),
+                            nothing ? "nothing to decode" : "no thread", ov ? ov->slice : 0u, d->bitstream_size);
+      if (!nothing)
          SetError(hDevice, E_OUTOFMEMORY);
-   } else {
-      static unsigned decoded;
-      if (decoded++ < 4)
-         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: decoded picture into slice %u (%u slices, %zu bytes)\n",
-                            GetCurrentProcessId(), ov ? ov->slice : 0u,
-                            (d->mpeg || d->mpeg4 || d->vc1) ? d->mslice_count : d->slice_count, d->bitstream_size);
+      return;
    }
+
+   SunxiDecodeWaitTarget(pDevice, res, ov->slice);
+   SunxiDecodeWaitImage(res->resource, -1, d);      /* another decoder on the same texture */
+
+   SunxiDecodeJob *job = &d->jobs[d->next_job];
+   d->next_job = (d->next_job + 1) % SUNXI_DEC_JOBS;
+   SunxiDecodeHarvest(hDevice, d, job);             /* waits when the thread is that far behind */
+
+   /* The picture's buffers go to the job, the job's to the next picture. */
+   const SunxiVideoDecoder old = job->in;
+   job->in = *d;
+   d->slices = old.slices;
+   d->slice_cap = old.slice_cap;
+   d->mslices = old.mslices;
+   d->mslice_cap = old.mslice_cap;
+   d->bitstream = old.bitstream;
+   d->bitstream_cap = old.bitstream_cap;
+   job->owner = d;
+   job->image = NULL;
+   pipe_resource_reference(&job->image, res->resource);
+   job->slices = MIN2(res->nv12_slices, SUNXI_DEC_MAX_SURFACES);
+   job->slice = ov->slice;
+   job->result = SUNXI_DXVA_ERR;
+   job->us = 0;
+   job->used = true;
+
+   /* A texture used in ways that nobody waits for, or a view of the slice
+    * that is bound already and that the next draw may read: decoded now. */
+   bool now = res->dec_full_wait || res->nv12_slices > 64u ||
+              ((res->dec_used >> (ov->slice & 63u)) & 1u) != 0u;
+
+   AcquireSRWLockExclusive(&s_pendingLock);
+   for (;;) {
+      job->entry = -1;
+      for (unsigned i = 0; i < ARRAY_SIZE(s_pendingSlices) && job->entry < 0; i++) {
+         if (!s_pendingSlices[i].image)
+            job->entry = (int)i;
+      }
+      if (job->entry >= 0)
+         break;
+      SleepConditionVariableSRW(&s_pendingDone, &s_pendingLock, INFINITE, 0);
+   }
+   s_pendingSlices[job->entry].image = res->resource;
+   s_pendingSlices[job->entry].slice = ov->slice;
+   s_pendingSlices[job->entry].owner = d;
+   InterlockedIncrement(&s_pendingCount);
+   ReleaseSRWLockExclusive(&s_pendingLock);
+
+   util_queue_add_job(d->queue, job, &job->done, SunxiDecodeRun, NULL, 0);
+   if (now)
+      SunxiDecodeHarvest(hDevice, d, job);
 }
 
 
@@ -1566,6 +1849,9 @@ CheckVideoProcessorFormat(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOREN
 {
    switch (Format) {
    case DXGI_FORMAT_NV12:
+      *pSupported = D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT |
+                    D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
+      break;
    case DXGI_FORMAT_P010:   /* same layout, 16-bit samples (nv12_bpc 2) */
       *pSupported = D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT;
       break;
@@ -1730,8 +2016,10 @@ static void APIENTRY
 VideoProcessorSetOutputColorSpace(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
                                   const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE *pColorSpace)
 {
-   if (pColorSpace)
+   if (pColorSpace) {
       CastVp(hProcessor)->out_cs = *pColorSpace;
+      CastVp(hProcessor)->out_cs_set = true;
+   }
 }
 
 
@@ -2011,8 +2299,20 @@ CreateVideoProcessorOutputView(D3D10DDI_HDEVICE hDevice,
    Device *pDevice = CastDevice(hDevice);
    struct pipe_screen *screen = pDevice->pipe->screen;
    Resource *res = CastResource(pCreate->hDrvResource);
-   if (!res || !res->resource || res->buffer || res->nv12)
+   if (!res || !res->resource || res->buffer)
       return E_INVALIDARG;
+   if (res->nv12) {
+      res->dec_full_wait = true;
+      SunxiDecodeWait(res, -1);
+      /* Drawn plane by plane (VideoProcessorBlt). A browser scales video
+       * into an NV12 swap chain when the screen takes NV12 overlays, and
+       * gives up its whole GPU process when it gets no view of the buffer. */
+      if (res->nv12_bpc != 1u || pCreate->MipSlice || pCreate->FirstArraySlice >= res->nv12_slices)
+         return E_INVALIDARG;
+      v->resource = res;
+      v->slice = pCreate->FirstArraySlice;
+      return S_OK;
+   }
    const struct pipe_resource *r = res->resource;
    if ((r->target != PIPE_TEXTURE_2D && r->target != PIPE_TEXTURE_2D_ARRAY) ||
        pCreate->MipSlice > r->last_level || pCreate->FirstArraySlice >= r->array_size ||
@@ -2303,6 +2603,40 @@ SunxiRgbMatrix(bool studio_in, bool studio_out, float m[3][4])
 }
 
 
+/* rgb (0..1, full range) -> Y'CbCr of the given matrix and nominal range. */
+static void
+SunxiRgbToYCbCr(bool bt709, bool full_range, float k[3][4])
+{
+   const float kr = bt709 ? 0.2126f : 0.299f;
+   const float kb = bt709 ? 0.0722f : 0.114f;
+   const float kg = 1.0f - kr - kb;
+   const float sy = full_range ? 1.0f : 219.0f / 255.0f;
+   const float oy = full_range ? 0.0f : 16.0f / 255.0f;
+   const float sc = full_range ? 1.0f : 224.0f / 255.0f;
+   const float cb = sc / (2.0f * (1.0f - kb)), cr = sc / (2.0f * (1.0f - kr));
+   const float rows[3][4] = {
+      { kr * sy, kg * sy, kb * sy, oy },
+      { -kr * cb, -kg * cb, (1.0f - kb) * cb, 128.0f / 255.0f },
+      { (1.0f - kr) * cr, -kg * cr, -kb * cr, 128.0f / 255.0f },
+   };
+   memcpy(k, rows, sizeof rows);
+}
+
+
+/* m = k m: what m makes of its input as rgb, as k's Y'CbCr. */
+static void
+SunxiMatrixThen(const float k[3][4], float m[3][4])
+{
+   float r[3][4];
+   for (unsigned i = 0; i < 3; i++) {
+      for (unsigned c = 0; c < 4; c++)
+         r[i][c] = k[i][0] * m[0][c] + k[i][1] * m[1][c] + k[i][2] * m[2][c];
+      r[i][3] += k[i][3];
+   }
+   memcpy(m, r, sizeof r);
+}
+
+
 static bool
 SunxiRectEmpty(const RECT &r)
 {
@@ -2447,8 +2781,7 @@ SunxiVideoRestore(Device *pDevice, unsigned so_count)
 
    pipe->set_framebuffer_state(pipe, &pDevice->fb);
 
-   pipe->bind_vs_state(pipe, pDevice->bound_vs && pDevice->bound_vs->handle ?
-                             pDevice->bound_vs->handle : pDevice->empty_vs);
+   pipe->bind_vs_state(pipe, pDevice->vs_current);
    if (pDevice->gs_current)
       pipe->bind_gs_state(pipe, pDevice->gs_current);
    if (pDevice->bound_tes && pipe->bind_tcs_state && pipe->bind_tes_state) {
@@ -2461,7 +2794,7 @@ SunxiVideoRestore(Device *pDevice, unsigned so_count)
    BindSamplers(pDevice, MESA_SHADER_FRAGMENT);
 
    pipe->bind_rasterizer_state(pipe, pDevice->rast_current);
-   pipe->bind_blend_state(pipe, pDevice->sunxi_blend ? pDevice->sunxi_blend->handle : NULL);
+   BindBlendState(pDevice);
    pipe->set_sample_mask(pipe, pDevice->sample_mask);
    pipe->bind_depth_stencil_alpha_state(pipe, pDevice->dsa_current);
    pipe->set_viewport_states(pipe, 0, 1, &pDevice->viewport0);
@@ -2627,8 +2960,9 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
    surface.level = ov->mip;
    surface.first_layer = ov->slice;
    surface.last_layer = ov->slice;
+   const bool dstNv12 = dstRes->nv12;
    const unsigned W = u_minify(dst->width0, ov->mip);
-   const unsigned H = u_minify(dst->height0, ov->mip);
+   const unsigned H = dstNv12 ? dstRes->nv12_height : u_minify(dst->height0, ov->mip);
 
    RECT full;
    full.left = 0;
@@ -2640,7 +2974,10 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
       return S_OK;
 
    const D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE &ocs = vp->out_cs;
-   const bool studio_out = ocs.RGB_Range != 0;
+   /* An NV12 target takes no RGB: its colours are made as full range RGB and then turned. */
+   const bool studio_out = ocs.RGB_Range != 0 && !dstNv12;
+   bool out709 = vp->out_cs_set ? ocs.YCbCr_Matrix != 0 : H >= 720;
+   bool outFull = vp->out_cs_set && ocs.Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
    const D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE fill = vp->alpha_fill;
 
    SunxiVideoVertex verts[8];
@@ -2662,6 +2999,11 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
    if (srcRes && srcRes->resource) {
       const SunxiVpStream &st = vp->streams[0];
       const bool nv12 = srcRes->nv12;
+      if (nv12)
+      {
+         srcRes->dec_used |= UINT64_C(1) << (iv->slice & 63u);
+         SunxiDecodeWait(srcRes, st.frame_format == D3D11_1DDI_VIDEO_FRAME_FORMAT_PROGRESSIVE ? (int)iv->slice : -1);
+      }
       const unsigned inW = nv12 ? srcRes->resource->width0 : u_minify(srcRes->resource->width0, iv->mip);
       const unsigned inH = nv12 ? srcRes->nv12_height : u_minify(srcRes->resource->height0, iv->mip);
       RECT in;
@@ -2756,8 +3098,17 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
             const bool bt709 = st.cs_set ? st.cs.YCbCr_Matrix != 0 : inH >= 720;
             const bool full_in = st.cs_set && st.cs.Nominal_Range == D3D11_1DDI_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
             SunxiYCbCrMatrix(bt709, full_in, studio_out, m);
+            if (!vp->out_cs_set) {
+               out709 = bt709;   /* as it came */
+               outFull = full_in;
+            }
          } else {
             SunxiRgbMatrix(st.cs_set && st.cs.RGB_Range != 0, studio_out, m);
+         }
+         if (dstNv12) {
+            float k[3][4];
+            SunxiRgbToYCbCr(out709, outFull, k);
+            SunxiMatrixThen(k, m);
          }
          for (unsigned i = 0; i < 4; i++) {
             stream_quad[i].tc[2] = az;
@@ -2791,6 +3142,17 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
             rgba[r] = m[r][r] * rgb[r] + m[r][3];
          rgba[3] = vp->bg.RGBA.A;
       }
+      if (dstNv12 && vp->bg_ycbcr) {
+         rgba[0] = vp->bg.YCbCr.Y;
+         rgba[1] = vp->bg.YCbCr.Cb;
+         rgba[2] = vp->bg.YCbCr.Cr;
+      } else if (dstNv12) {
+         float k[3][4];
+         const float rgb[3] = { rgba[0], rgba[1], rgba[2] };
+         SunxiRgbToYCbCr(out709, outFull, k);
+         for (unsigned r = 0; r < 3; r++)
+            rgba[r] = k[r][0] * rgb[0] + k[r][1] * rgb[1] + k[r][2] * rgb[2] + k[r][3];
+      }
       if (fill == D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE)
          rgba[3] = 1.0f;
       SunxiVideoVertex *q = &verts[quads * 4];
@@ -2808,9 +3170,35 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
       quads++;
    }
 
-   if (!SunxiVideoDraw(pDevice, v, &surface, W, H,
-                       fill == D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_DESTINATION,
-                       verts, quads, fs, views))
+   bool drawn = true;
+   if (!dstNv12) {
+      drawn = SunxiVideoDraw(pDevice, v, &surface, W, H,
+                             fill == D3D11_1DDI_VIDEO_PROCESSOR_ALPHA_FILL_MODE_DESTINATION,
+                             verts, quads, fs, views);
+   } else {
+      /* The same quads into each plane: luma takes the first row of the
+       * matrix (and of the background) as its red, chroma the other two as
+       * red and green. */
+      for (unsigned p = 0; p < 2 && drawn; p++) {
+         struct pipe_resource *plane = SunxiNv12Plane(dstRes, ov->slice, p);
+         if (!plane)
+            return E_OUTOFMEMORY;
+         if (p == 1) {
+            for (unsigned i = 0; i < quads * 4; i++) {
+               memmove(verts[i].m[0], verts[i].m[1], 2 * sizeof verts[i].m[0]);
+               if (fs[i / 4] == v->fs_fill) {
+                  verts[i].tc[0] = verts[i].tc[1];
+                  verts[i].tc[1] = verts[i].tc[2];
+               }
+            }
+         }
+         memset(&surface, 0, sizeof surface);
+         surface.texture = plane;
+         surface.format = plane->format;
+         drawn = SunxiVideoDraw(pDevice, v, &surface, plane->width0, plane->height0, false, verts, quads, fs, views);
+      }
+   }
+   if (!drawn)
       return E_OUTOFMEMORY;
 
    /* The target now differs from its allocation, as after a draw. */

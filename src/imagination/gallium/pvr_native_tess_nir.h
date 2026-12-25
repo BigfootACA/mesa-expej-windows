@@ -23,6 +23,14 @@ nir_shader *pvr_native_tess_capture(const nir_shader *vs, unsigned first_vertex,
 nir_shader *pvr_native_tess_control(const nir_shader *tcs, unsigned patch_vertices,
                                    unsigned index_size, unsigned index_offset, unsigned first_index,
                                    unsigned patches_per_instance, unsigned vertices_per_instance);
-nir_shader *pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned patches_per_instance);
+/* With `primitive_id` it also writes the number of the patch, as the primitive number of the later stages. */
+nir_shader *pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned patches_per_instance,
+                                     bool primitive_id);
+/* The geometry shader behind it, which reads that number. */
+nir_shader *pvr_native_tess_geometry(const nir_shader *gs);
+/* A geometry shader that emits the edges of the triangles of `gs`. Slots of
+ * `flat` have the values of the first vertex on all three. `cull` drops the
+ * triangles that are counterclockwise (1) or clockwise (-1) on the screen. */
+nir_shader *pvr_native_wireframe_geometry(const nir_shader *gs, uint64_t flat, int cull);
 
 #endif

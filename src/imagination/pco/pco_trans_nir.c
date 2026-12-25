@@ -2685,7 +2685,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = pco_savmsk(&tctx->b,
                          dest,
                          pco_ref_null(),
-                         .savmsk_mode = PCO_SAVMSK_MODE_VM);
+                         .savmsk_mode = nir_intrinsic_flags(intr) ? PCO_SAVMSK_MODE_ICM : PCO_SAVMSK_MODE_VM);
       break;
 
    case nir_intrinsic_decl_reg:

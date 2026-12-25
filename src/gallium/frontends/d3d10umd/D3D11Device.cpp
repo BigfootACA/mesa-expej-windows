@@ -619,16 +619,12 @@ CreateDepthStencilView11(D3D10DDI_HDEVICE hDevice,
                          D3D10DDI_HDEPTHSTENCILVIEW hDepthStencilView,
                          D3D10DDI_HRTDEPTHSTENCILVIEW hRTDepthStencilView)
 {
-   if (pCreateDepthStencilView->Flags & D3D11_DDI_CREATE_DSV_FLAG_MASK) {
-      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: CreateDepthStencilView11 refused: read-only flags 0x%x\n",
-                         GetCurrentProcessId(), pCreateDepthStencilView->Flags);
-      memset(CastDepthStencilView(hDepthStencilView), 0, sizeof(DepthStencilView));
-      SetError(hDevice, E_INVALIDARG);
-      return;
-   }
    D3D10DDIARG_CREATEDEPTHSTENCILVIEW desc;
    SunxiDsv11To10(pCreateDepthStencilView, &desc);
    CreateDepthStencilView(hDevice, &desc, hDepthStencilView, hRTDepthStencilView);
+   /* 1: depth, 2: stencil; see BindDepthStencilState. */
+   CastDepthStencilView(hDepthStencilView)->read_only =
+      pCreateDepthStencilView->Flags & D3D11_DDI_CREATE_DSV_FLAG_MASK;
 }
 
 
@@ -764,16 +760,18 @@ ResourceUpdateSubResourceUP11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDs
 
 
 /*
- * SetResourceMinLOD (D3D11_RESOURCE_MISC_RESOURCE_CLAMP): not applied. The
- * clamp would have to be added to every sampler view of the resource; until
- * then such a resource samples mips finer than the application asked for.
- * Nothing is stored.
+ * SetResourceMinLOD (D3D11_RESOURCE_MISC_RESOURCE_CLAMP): the driver keeps the
+ * limit with the resource, for every view of it. Load, which names a level,
+ * is not limited.
  */
+extern "C" void pvr_native_set_min_lod(struct pipe_context *ctx, struct pipe_resource *resource, float lod);
+
 static void APIENTRY
 SetResourceMinLOD11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, FLOAT MinLOD)
 {
-   if (MinLOD > 0.0f)
-      SUNXI_UNEXPECTED();
+   struct pipe_resource *resource = CastPipeResource(hResource);
+   if (resource)
+      pvr_native_set_min_lod(CastPipeContext(hDevice), resource, MinLOD);
 }
 
 
@@ -1399,6 +1397,9 @@ CreateUnorderedAccessView11(D3D10DDI_HDEVICE hDevice,
    const enum pipe_format format = pCreateUAV->Format == DXGI_FORMAT_UNKNOWN ? PIPE_FORMAT_NONE :
                                    FormatTranslate(pCreateUAV->Format, false);
    v->owner_resource = res;
+   if (res->nv12)
+      res->dec_full_wait = true;
+   SunxiDecodeWait(res, -1);
 
    switch (pCreateUAV->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
@@ -1531,12 +1532,34 @@ DestroyUnorderedAccessView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESS
 }
 
 
+/* The low bits of each value as the bits of its channel, whatever the format. */
+static void
+SunxiPackUavBits(enum pipe_format format, const uint32_t values[4], uint8_t packed[16])
+{
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+      const uint32_t word = (values[0] & 0x7ffu) | (values[1] & 0x7ffu) << 11 | (values[2] & 0x3ffu) << 22;
+      memcpy(packed, &word, sizeof word);
+      return;
+   }
+   const struct util_format_description *desc = util_format_description(format);
+   for (unsigned c = 0; c < 4; c++) {
+      const unsigned channel = desc->swizzle[c];
+      if (channel > PIPE_SWIZZLE_W || channel >= desc->nr_channels)
+         continue;
+      for (unsigned bit = 0; bit < desc->channel[channel].size && bit < 32; bit++) {
+         const unsigned at = desc->channel[channel].shift + bit;
+         if (values[c] >> bit & 1u)
+            packed[at / 8] |= (uint8_t)(1u << at % 8);
+      }
+   }
+}
+
+
 /*
  * ClearUnorderedAccessView{Uint,Float}: written by the CPU (the driver has
  * no clear of buffers or storage images). A raw / structured view takes
  * Values[0] as every 32-bit word; a typed view the value packed in its
- * format (Uint: the integers of an integer format, the bits of a 32-bit
- * float one; other formats are not cleared from integers).
+ * format (Uint: the low bits of each value are the bits of its channel).
  */
 static void
 SunxiClearUav(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV, const void *values, bool uint)
@@ -1566,16 +1589,8 @@ SunxiClearUav(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV, cons
       return;
    const enum pipe_format format = v->image.format;
    uint8_t packed[16] = {0};
-   if (uint && !util_format_is_pure_integer(format)) {
-      const struct util_format_description *desc = util_format_description(format);
-      if (!desc || desc->block.bits != 32u * desc->nr_channels || desc->channel[0].size != 32) {
-         static volatile LONG s_count;
-         if (InterlockedIncrement(&s_count) <= 4)
-            sunxi_trace_printf("SUNXI_UMD[pid=%lu]: ClearUnorderedAccessViewUint on %s not done\n",
-                               GetCurrentProcessId(), util_format_name(format));
-         return;
-      }
-      memcpy(packed, values, desc->block.bits / 8);
+   if (uint) {
+      SunxiPackUavBits(format, (const uint32_t *)values, packed);
    } else {
       util_format_pack_rgba(format, packed, values, 1);
    }
@@ -1602,14 +1617,23 @@ SunxiClearUav(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV, cons
    if (res->target == PIPE_TEXTURE_3D)
       u_box_3d(0, 0, v->image.u.tex.first_layer, u_minify(res->width0, level), u_minify(res->height0, level),
                layers, &box);
-   else if (res->target == PIPE_TEXTURE_1D || res->target == PIPE_TEXTURE_1D_ARRAY)
-      u_box_3d(0, v->image.u.tex.first_layer, 0, u_minify(res->width0, level), layers, 1, &box);
    else
       u_box_3d(0, 0, v->image.u.tex.first_layer, u_minify(res->width0, level), u_minify(res->height0, level),
                layers, &box);
-   uint8_t data[16] = {0};
-   memcpy(data, packed, util_format_get_blocksize(format));
-   util_clear_texture_sw(pipe, res, level, &box, data);
+   /* As bits: a conversion to the format of the resource and back is not exact. */
+   const unsigned size = util_format_get_blocksize(format);
+   struct pipe_transfer *transfer;
+   uint8_t *map = (uint8_t *)pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE, &box, &transfer);
+   if (!map)
+      return;
+   for (int z = 0; z < box.depth; z++) {
+      uint8_t *slice = map + (size_t)z * transfer->layer_stride;
+      for (int x = 0; x < box.width; x++)
+         memcpy(slice + (size_t)x * size, packed, size);
+      for (int y = 1; y < box.height; y++)
+         memcpy(slice + (size_t)y * transfer->stride, slice, (size_t)box.width * size);
+   }
+   pipe->texture_unmap(pipe, transfer);
 }
 
 
@@ -1696,6 +1720,7 @@ SunxiLaunch(Device *pDevice, UINT X, UINT Y, UINT Z, struct pipe_resource *indir
    struct pipe_context *pipe = pDevice->pipe;
    const struct nir_shader *nir = pDevice->bound_cs->dxbc_nir;
    struct pipe_grid_info info;
+   BindNullConstants(pDevice, MESA_SHADER_COMPUTE);
    memset(&info, 0, sizeof info);
    info.work_dim = 3;
    for (unsigned i = 0; i < 3; i++) {
@@ -1725,6 +1750,7 @@ SunxiLaunch(Device *pDevice, UINT X, UINT Y, UINT Z, struct pipe_resource *indir
    }
    info.indirect = indirect;
    info.indirect_offset = offset;
+   SunxiGdiTakeBackBound(pDevice);
    pipe->launch_grid(pipe, &info);
    pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
 }

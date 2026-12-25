@@ -36,10 +36,8 @@
 #include "util/format/u_format.h"
 
 #include "Sm3Nir.h"
+#include "SharedScreen.h"
 
-/* Shared screen lifecycle from Adapter.cpp */
-struct pipe_screen *SunxiAcquireSharedScreen(void);
-void SunxiReleaseSharedScreen(struct pipe_screen *screen);
 
 /* Zero-copy / scanout exports from pvr_native */
 extern "C" bool pvr_native_owns_screen(const struct pipe_screen *screen);
@@ -102,6 +100,12 @@ struct D3D9Resource {
    UINT                    fvf;
    UINT                    wddm_pitch;
    uint64_t                share_token;
+   /* The OS surface this back buffer is presented to, once the kernel driver
+    * offers it (SUNXI_WDDM_SHARE_ESC_GPUDST): the GPU copies each frame there. */
+   struct pipe_resource   *gpu_dst;
+   uint32_t                gpu_dst_id;
+   uint32_t                gpu_dst_fail;      /* refusals: no more asking after 4 */
+   uint32_t                gpu_dst_x, gpu_dst_y;
    bool                    is_buffer;
    bool                    is_cube;
    bool                    is_volume;

@@ -242,7 +242,7 @@ native_position_boxes(struct native_vertex_cache *cache, unsigned word)
    return true;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
 static bool
 native_eval_soa_boxes_neon(const struct native_position_soa *src_soa,
                            const double m[3][4], unsigned components,
@@ -459,7 +459,7 @@ native_mesh_pixel_bounds(struct native_vertex_cache *cache, struct native_contex
    }
 
    double low[2] = {width, height}, high[2] = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
    if (src_soa->count &&
        !native_eval_soa_boxes_neon(src_soa, m, 3, vp, width, height, low, high))
       return false;
@@ -2552,7 +2552,7 @@ native_draw_pixel_bounds(struct native_context *ctx, struct native_vertex_cache 
          }
          const bool aligned_f32 = (((uintptr_t)ptr | stride) & 3) == 0;
          if (vcount <= 8 || per_vertex) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
             if (lin) {
                for (unsigned v = 0; v < vcount; v++) {
                   float p[3];
@@ -2770,7 +2770,7 @@ native_draw_pixel_bounds(struct native_context *ctx, struct native_vertex_cache 
    double low[2] = {width, height}, high[2] = {0, 0};
    bool any = false;
    if (lin) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
       if (src_soa && src_soa->count) {
          if (!native_eval_soa_boxes_neon(src_soa, lm, components, vp, width, height, low, high))
             return false;

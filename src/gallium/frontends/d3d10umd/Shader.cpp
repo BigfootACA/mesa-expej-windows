@@ -34,6 +34,7 @@
 #include "Shader.h"
 #include "D3D11Device.h"
 #include "ShaderParse.h"
+#include "Rasterizer.h"
 #include "Resource.h"
 #include "State.h"
 #include "Query.h"
@@ -73,11 +74,8 @@ static bool SunxiNeedsSm5(const Device *pDevice, const UINT *pCode);
 
 /*
  * SV_VertexID counts from zero whatever the first vertex or the base vertex
- * of the draw is. The PowerVR compiler has only the vertex id that includes
- * them. The two are the same for a draw that starts at vertex 0 with base
- * vertex 0, which is what the shaders that use the id (full screen
- * triangles) are drawn with.
- * TODO: rebase the vertex buffers of any other draw of such a shader.
+ * of the draw is. The PowerVR driver has one vertex number, which is zero
+ * based on the screen of this front end (pvr_native_set_direct3d).
  */
 static bool
 LowerVertexIdZeroBase(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -100,7 +98,8 @@ CreateShaderStateDxbc(Device *pDevice,
                       mesa_shader_stage processor,
                       const struct pipe_shader_state *state,
                       bool dual_source,
-                      const nir_shader *dxbc_nir)
+                      const nir_shader *dxbc_nir,
+                      unsigned alpha_targets)
 {
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_shader_state create = *state;
@@ -118,6 +117,10 @@ CreateShaderStateDxbc(Device *pDevice,
          }
       }
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
+   if (alpha_targets && !dxbc_nir_alpha_to_red(nir, alpha_targets)) {
+      ralloc_free(nir);
+      return NULL;
    }
    create.type = PIPE_SHADER_IR_NIR;
    create.ir.nir = nir;
@@ -158,7 +161,8 @@ CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
                   const struct pipe_shader_state *state,
                   bool dual_source,
-                  const struct nir_shader *dxbc_nir)
+                  const struct nir_shader *dxbc_nir,
+                  unsigned alpha_targets)
 {
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_shader_state create = *state;
@@ -169,7 +173,7 @@ CreateShaderState(Device *pDevice,
        (!state->tokens ||
         !(pipe->screen->shader_caps[processor].supported_irs &
           (1 << PIPE_SHADER_IR_TGSI))))
-      return CreateShaderStateDxbc(pDevice, processor, state, dual_source, dxbc_nir);
+      return CreateShaderStateDxbc(pDevice, processor, state, dual_source, dxbc_nir, alpha_targets);
 
    if (!(pipe->screen->shader_caps[processor].supported_irs &
          (1 << PIPE_SHADER_IR_TGSI))) {
@@ -230,6 +234,10 @@ CreateShaderState(Device *pDevice,
          }
       }
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (alpha_targets && !dxbc_nir_alpha_to_red(nir, alpha_targets)) {
+         ralloc_free(nir);
+         return NULL;
+      }
       create.type = PIPE_SHADER_IR_NIR;
       create.ir.nir = nir;
       create.tokens = NULL;
@@ -338,6 +346,215 @@ DeleteEmptyShader(Device *pDevice,
 /*
  * ----------------------------------------------------------------------
  *
+ * Unbound resources --
+ *
+ *    Direct3D reads 0 from a resource slot the application left empty. The
+ *    PowerVR driver drops the whole draw instead, so what the shader declares
+ *    (ShaderParseDeclarations) and nobody bound gets zeros: a texture of one
+ *    texel of the declared dimension, or a buffer of zeros.
+ *
+ * ----------------------------------------------------------------------
+ */
+
+static const unsigned kZeroBufferSize = 64 * 1024;
+
+struct pipe_resource *
+SunxiZeroBuffer(Device *pDevice)
+{
+   if (!pDevice->zero_buffer) {
+      void *zeros = calloc(1, kZeroBufferSize);
+      if (zeros)
+         pDevice->zero_buffer =
+            pipe_buffer_create_with_data(pDevice->pipe,
+                                         PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+                                         PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_BUFFER,
+                                         PIPE_USAGE_DEFAULT, kZeroBufferSize, zeros);
+      free(zeros);
+   }
+   return pDevice->zero_buffer;
+}
+
+
+/* What the code reads: Shader::res_*, cb_* and compares. */
+static void
+ShaderParseDeclarations(Shader *pShader, const UINT *pCode)
+{
+   pShader->num_res = 0;
+   pShader->cb_mask = 0;
+   pShader->compares = false;
+   const UINT length = pCode ? pCode[1] : 0;
+   for (UINT i = 2; i < length;) {
+      const UINT token = pCode[i];
+      const UINT opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      UINT size = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (opcode == D3D10_SB_OPCODE_CUSTOMDATA)
+         size = i + 1 < length ? pCode[i + 1] : 0;
+      if (!size)
+         return;
+      /* The operand of these is one token, followed by its indices. */
+      if (opcode == D3D10_SB_OPCODE_DCL_RESOURCE && i + 2 < length) {
+         const UINT reg = pCode[i + 2];
+         if (reg < PIPE_MAX_SHADER_SAMPLER_VIEWS && pShader->num_res < ARRAY_SIZE(pShader->res_reg)) {
+            pShader->res_reg[pShader->num_res] = (uint8_t)reg;
+            pShader->res_dim[pShader->num_res++] = (uint8_t)DECODE_D3D10_SB_RESOURCE_DIMENSION(token);
+         }
+      } else if (opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && i + 3 < length) {
+         const UINT slot = pCode[i + 2];
+         if (slot < ARRAY_SIZE(pShader->cb_size)) {
+            pShader->cb_mask |= (uint16_t)(1u << slot);
+            pShader->cb_size[slot] = (uint16_t)MIN2(pCode[i + 3], 4096u);
+         }
+      } else if (opcode == D3D10_SB_OPCODE_DCL_SAMPLER) {
+         if (DECODE_D3D10_SB_SAMPLER_MODE(token) == D3D10_SB_SAMPLER_MODE_COMPARISON)
+            pShader->compares = true;
+      }
+      i += size;
+   }
+}
+
+
+/* A view that reads as zeros, for a resource declared with this dimension. */
+static struct pipe_sampler_view *
+NullShaderView(Device *pDevice, unsigned dim, bool compares)
+{
+   if (dim >= ARRAY_SIZE(pDevice->null_views[0]) || !dim)
+      return NULL;
+   const bool depth = compares && (dim == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D ||
+                                   dim == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DARRAY ||
+                                   dim == D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE);
+   struct pipe_sampler_view **slot = &pDevice->null_views[depth][dim];
+   if (*slot)
+      return *slot;
+
+   struct pipe_context *pipe = pDevice->pipe;
+   struct pipe_sampler_view view;
+   memset(&view, 0, sizeof view);
+   if (dim == D3D10_SB_RESOURCE_DIMENSION_BUFFER) {
+      struct pipe_resource *buffer = SunxiZeroBuffer(pDevice);
+      if (!buffer)
+         return NULL;
+      u_sampler_view_default_template(&view, buffer, PIPE_FORMAT_R32G32B32A32_FLOAT);
+      view.u.buf.offset = 0;
+      view.u.buf.size = kZeroBufferSize;
+      *slot = pipe->create_sampler_view(pipe, buffer, &view);
+      return *slot;
+   }
+
+   struct pipe_resource templ;
+   memset(&templ, 0, sizeof templ);
+   templ.format = depth ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
+   templ.width0 = templ.height0 = templ.depth0 = templ.array_size = 1;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   switch (dim) {
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D: templ.target = PIPE_TEXTURE_1D; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D: templ.target = PIPE_TEXTURE_2D; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMS: templ.target = PIPE_TEXTURE_2D; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D: templ.target = PIPE_TEXTURE_3D; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE: templ.target = PIPE_TEXTURE_CUBE; templ.array_size = 6; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE1DARRAY: templ.target = PIPE_TEXTURE_1D_ARRAY; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DARRAY: templ.target = PIPE_TEXTURE_2D_ARRAY; break;
+   case D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMSARRAY: templ.target = PIPE_TEXTURE_2D_ARRAY; break;
+   default: return NULL;
+   }
+   const bool samples = dim == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMS ||
+                        dim == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMSARRAY;
+   if (samples) {
+      templ.nr_samples = templ.nr_storage_samples = 4;
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
+   }
+   if (depth) {
+      templ.bind |= PIPE_BIND_DEPTH_STENCIL;
+      templ.flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+   }
+   struct pipe_resource *texture = pipe->screen->resource_create(pipe->screen, &templ);
+   if (!texture)
+      return NULL;
+   if (!samples) {
+      /* A multisampled one cannot be written this way: a new one is zeros. */
+      static const uint32_t zero[4] = {0, 0, 0, 0};
+      struct pipe_box box;
+      u_box_3d(0, 0, 0, 1, 1, templ.array_size, &box);
+      pipe->texture_subdata(pipe, texture, 0, PIPE_MAP_WRITE, &box, zero, 4, 0);
+   }
+   u_sampler_view_default_template(&view, texture, templ.format);
+   if (depth)
+      view.swizzle_g = view.swizzle_b = view.swizzle_a = PIPE_SWIZZLE_0;
+   *slot = pipe->create_sampler_view(pipe, texture, &view);
+   pipe_resource_reference(&texture, NULL);   /* the view holds it */
+   if (!*slot) {
+      static volatile LONG s_said;
+      if (InterlockedIncrement(&s_said) <= 4)
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: no view of zeros for resource dimension %u\n",
+                            GetCurrentProcessId(), dim);
+   }
+   return *slot;
+}
+
+
+/* The dimension the shader declares t# reg with; 0: not a texture or typed buffer. */
+static unsigned
+ShaderResourceDimension(const Shader *shader, unsigned reg)
+{
+   for (unsigned i = 0; i < shader->num_res; i++)
+      if (shader->res_reg[i] == reg)
+         return shader->res_dim[i];
+   return 0;
+}
+
+
+/* Whether the shader declares a resource whose slot is empty. */
+static bool
+ShaderMissesResources(const Device *pDevice, mesa_shader_stage stage, const Shader *shader)
+{
+   if (!shader || !pDevice->nir_shaders)
+      return false;
+   for (unsigned i = 0; i < shader->num_res; i++)
+      if (!pDevice->sampler_views[stage][shader->res_reg[i]])
+         return true;
+   return false;
+}
+
+
+/* Zeros in the constant buffer slots the stage's shader reads and the
+ * application left empty. Before every draw and dispatch. */
+void
+BindNullConstants(Device *pDevice, mesa_shader_stage stage)
+{
+   const Shader *shader = pDevice->stage_shader[stage];
+   if (!shader || !pDevice->nir_shaders)
+      return;
+   unsigned missing = shader->cb_mask & ~pDevice->cb_bound[stage];
+   while (missing) {
+      const unsigned slot = u_bit_scan(&missing);
+      const unsigned size = shader->cb_size[slot] ? shader->cb_size[slot] : 4096;
+      if (pDevice->cb_null_size[stage][slot] >= size)
+         continue;
+      struct pipe_constant_buffer cb;
+      memset(&cb, 0, sizeof cb);
+      cb.buffer = SunxiZeroBuffer(pDevice);
+      cb.buffer_size = size * 16;
+      if (!cb.buffer)
+         return;
+      pDevice->pipe->set_constant_buffer(pDevice->pipe, stage, slot, &cb);
+      pDevice->cb_null_size[stage][slot] = (uint16_t)size;
+   }
+}
+
+
+void
+DestroyNullResources(Device *pDevice)
+{
+   for (unsigned d = 0; d < ARRAY_SIZE(pDevice->null_views); d++)
+      for (unsigned i = 0; i < ARRAY_SIZE(pDevice->null_views[d]); i++)
+         pipe_sampler_view_reference(&pDevice->null_views[d][i], NULL);
+   pipe_resource_reference(&pDevice->zero_buffer, NULL);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
  * SetConstantBuffers --
  *
  *    Update the driver's currently bound constant buffers.
@@ -378,6 +595,14 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
             cb.buffer_offset = (unsigned)offset;
             cb.buffer_size = (unsigned)MIN2(size, (uint64_t)cb.buffer->width0 - offset);
          }
+      }
+      if (shader_type < MESA_SHADER_STAGES && StartBuffer + i < 16) {
+         const uint16_t bit = (uint16_t)(1u << (StartBuffer + i));
+         if (cb.buffer && cb.buffer_size)
+            pDevice->cb_bound[shader_type] |= bit;
+         else
+            pDevice->cb_bound[shader_type] &= (uint16_t)~bit;
+         pDevice->cb_null_size[shader_type][StartBuffer + i] = 0;   /* see BindNullConstants */
       }
       if (shader_type == MESA_SHADER_VERTEX && StartBuffer + i < 4)
          pDevice->sunxi_vs_cb[StartBuffer + i] = cb.buffer;
@@ -528,6 +753,8 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
    for (UINT i = 0; i < NumViews; i++) {
       ShaderResourceView *srv = CastShaderResourceView(phShaderResourceViews[i]);
       SunxiSrvFollowResource(pDevice, srv);
+      if (srv && srv->owner_resource && srv->owner_resource->nv12)
+         SunxiDecodeWait(srv->owner_resource, (int)srv->nv12_slice);
       struct pipe_sampler_view *sampler_view = srv ? srv->handle : NULL;
       SunxiDrawLog("SetSRV stage=%u slot=%u view=%p res=%p\n", (unsigned)shader_type, Offset + i,
                    (void *)sampler_view, sampler_view ? (void *)sampler_view->texture : NULL);
@@ -547,6 +774,8 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
             pDevice->srv_owner[shader_type][Offset + i] = next;
          }
          sampler_views[Offset + i] = sampler_view;
+         if (srv && srv->owner_resource && srv->owner_resource->nv12)
+            srv->owner_resource->dec_used |= UINT64_C(1) << (srv->nv12_slice & 63u);
          pDevice->srv_bound[shader_type][Offset + i] = srv;
       } else {
          if (sampler_view) {
@@ -572,14 +801,16 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
 void
 SunxiSrvFollowResource(Device *pDevice, ShaderResourceView *v)
 {
-   if (!pDevice || !v || !v->handle || !v->owner_resource || !v->owner_resource->resource ||
-       v->handle->texture == v->owner_resource->resource)
+   if (!pDevice || !v || !v->handle || !v->owner_resource || !v->owner_resource->resource)
+      return;
+   struct pipe_resource *image = SunxiViewImage(v->owner_resource, v->handle->format, v->nv12_slice);
+   if (!image || v->handle->texture == image)
       return;
 
    struct pipe_context *pipe = pDevice->pipe;
    struct pipe_sampler_view *old = v->handle;
    struct pipe_sampler_view templ = *old;
-   struct pipe_sampler_view *fresh = pipe->create_sampler_view(pipe, v->owner_resource->resource, &templ);
+   struct pipe_sampler_view *fresh = pipe->create_sampler_view(pipe, image, &templ);
    if (!fresh) {
       static volatile LONG s_failed;
       if (InterlockedIncrement(&s_failed) <= 8)
@@ -620,13 +851,26 @@ BindShaderResources(Device *pDevice, mesa_shader_stage shader_type)
 
    if (!count)
       return;
-   if (!shader || !shader->tex_slots.count) {
+   const bool missing = ShaderMissesResources(pDevice, shader_type, shader);
+   if (!missing && (!shader || !shader->tex_slots.count)) {
       pipe->set_sampler_views(pipe, shader_type, 0, count, 0, pDevice->sampler_views[shader_type]);
       return;
    }
    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS] = {};
-   for (unsigned k = 0; k < shader->tex_slots.count && k < count; k++)
-      views[k] = pDevice->sampler_views[shader_type][shader->tex_slots.view[k]];
+   if (!shader->tex_slots.count) {
+      memcpy(views, pDevice->sampler_views[shader_type], count * sizeof(views[0]));
+      for (unsigned i = 0; i < shader->num_res; i++) {
+         const unsigned reg = shader->res_reg[i];
+         if (reg < count && !views[reg])
+            views[reg] = NullShaderView(pDevice, shader->res_dim[i], shader->compares);
+      }
+   }
+   for (unsigned k = 0; k < shader->tex_slots.count && k < count; k++) {
+      const unsigned reg = shader->tex_slots.view[k];
+      views[k] = pDevice->sampler_views[shader_type][reg];
+      if (missing && !views[k])
+         views[k] = NullShaderView(pDevice, ShaderResourceDimension(shader, reg), shader->compares);
+   }
    pipe->set_sampler_views(pipe, shader_type, 0, count, 0, views);
 }
 
@@ -646,6 +890,8 @@ SetStageShader(Device *pDevice, mesa_shader_stage shader_type, Shader *pShader)
        (old && pShader && memcmp(&old->tex_slots, &pShader->tex_slots, sizeof old->tex_slots))) {
       BindShaderResources(pDevice, shader_type);
       BindSamplers(pDevice, shader_type);
+   } else if (ShaderMissesResources(pDevice, shader_type, pShader)) {
+      BindShaderResources(pDevice, shader_type);
    }
    /* Feature level 11_0: the shader images and buffers of the new shader. */
    if (pDevice->level11)
@@ -675,6 +921,23 @@ CalcPrivateShaderSize(D3D10DDI_HDEVICE hDevice,                                 
 }
 
 
+/* Free a vertex shader variant of a stream output (StreamOutputVertexShader). */
+static void
+DropStreamOutputVertexShader(Device *pDevice, Shader *gs, unsigned slot)
+{
+   void *handle = gs->so_vs[slot].handle;
+   if (!handle)
+      return;
+   if (pDevice->vs_current == handle) {
+      /* A deleted state must not stay bound in the driver. */
+      pDevice->pipe->bind_vs_state(pDevice->pipe, pDevice->empty_vs);
+      pDevice->vs_current = pDevice->empty_vs;
+   }
+   pDevice->pipe->delete_vs_state(pDevice->pipe, handle);
+   gs->so_vs[slot].handle = NULL;
+}
+
+
 /*
  * ----------------------------------------------------------------------
  *
@@ -701,6 +964,17 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++)
          if (pDevice->stage_shader[stage] == pShader)
             pDevice->stage_shader[stage] = NULL;
+      if (pDevice->bound_gs == pShader) {
+         pDevice->bound_gs = NULL;
+         BindRasterizerState(pDevice);
+      }
+      if (pDevice->bound_empty_gs == pShader)
+         pDevice->bound_empty_gs = NULL;
+      if (pDevice->bound_vs == pShader)
+         pDevice->bound_vs = NULL;
+      if (pShader->type == MESA_SHADER_GEOMETRY)
+         for (unsigned i = 0; i < ARRAY_SIZE(pShader->so_vs); i++)
+            DropStreamOutputVertexShader(pDevice, pShader, i);
       /* Feature level 11_0 stages: hull, domain and compute shaders. */
       if (pDevice->level11 && (pShader->type == MESA_SHADER_TESS_CTRL ||
                                pShader->type == MESA_SHADER_TESS_EVAL ||
@@ -714,13 +988,17 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
       Device *pDevice = CastDevice(hDevice);
       /* A deleted state must not stay bound in the driver. */
       if (pDevice->fs_current &&
-          (pDevice->fs_current == pShader->handle || pDevice->fs_current == pShader->handle_dual)) {
+          (pDevice->fs_current == pShader->handle || pDevice->fs_current == pShader->handle_dual ||
+           pDevice->fs_current == pShader->handle_alpha)) {
          pipe->bind_fs_state(pipe, pDevice->empty_fs);
          pDevice->fs_current = pDevice->empty_fs;
       }
       if (pShader->handle_dual)
          pipe->delete_fs_state(pipe, pShader->handle_dual);
       pShader->handle_dual = NULL;
+      if (pShader->handle_alpha)
+         pipe->delete_fs_state(pipe, pShader->handle_alpha);
+      pShader->handle_alpha = NULL;
    }
 
    if (pShader->handle) {
@@ -729,6 +1007,10 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
          pipe->delete_fs_state(pipe, pShader->handle);
          break;
       case MESA_SHADER_VERTEX:
+         if (CastDevice(hDevice)->vs_current == pShader->handle) {
+            pipe->bind_vs_state(pipe, CastDevice(hDevice)->empty_vs);
+            CastDevice(hDevice)->vs_current = CastDevice(hDevice)->empty_vs;
+         }
          pipe->delete_vs_state(pipe, pShader->handle);
          break;
       case MESA_SHADER_GEOMETRY: {
@@ -970,6 +1252,67 @@ DestroySampler(D3D10DDI_HDEVICE hDevice,     // IN
 
 
 /*
+ * Shader model 4 and 5.0 declarations that ShaderTGSI.c cannot express or
+ * treats as something simpler: clip and cull distances (it counts registers,
+ * not the distances in them), the sample's number, the coverage mask, and
+ * inputs read at the sample or the centroid. Such a shader goes to the
+ * DXBC -> SPIR-V path; if that refuses it, it stays on the TGSI path.
+ */
+static bool
+SunxiTgsiLacks(const UINT *pCode)
+{
+   const UINT length = pCode[1];
+   for (UINT i = 2; i < length;) {
+      const UINT token = pCode[i];
+      const UINT opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      UINT size = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (opcode == D3D10_SB_OPCODE_CUSTOMDATA)
+         size = i + 1 < length ? pCode[i + 1] : 0;
+      if (!size || size > length - i)
+         return false;
+      switch (opcode) {
+      case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
+      case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+      case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
+      case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
+         const UINT name = DECODE_D3D10_SB_NAME(pCode[i + size - 1]);
+         if (name == D3D10_SB_NAME_CLIP_DISTANCE || name == D3D10_SB_NAME_CULL_DISTANCE ||
+             name == D3D10_SB_NAME_SAMPLE_INDEX)
+            return true;
+         if (opcode != D3D10_SB_OPCODE_DCL_INPUT_PS_SIV)
+            break;
+      }
+         FALLTHROUGH;
+      case D3D10_SB_OPCODE_DCL_INPUT_PS:
+         switch (DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(token)) {
+         case D3D10_SB_INTERPOLATION_LINEAR_CENTROID:
+         case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID:
+         case D3D10_SB_INTERPOLATION_LINEAR_SAMPLE:
+         case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE:
+            return true;
+         default:
+            break;
+         }
+         break;
+      case D3D10_SB_OPCODE_DCL_INPUT:
+      case D3D10_SB_OPCODE_DCL_OUTPUT:
+         if (size > 1) {
+            const UINT type = DECODE_D3D10_SB_OPERAND_TYPE(pCode[i + 1]);
+            if (type == D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK ||
+                type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK)
+               return true;
+         }
+         break;
+      default:
+         break;
+      }
+      i += size;
+   }
+   return false;
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * ShaderTranslateDxbc --
@@ -997,6 +1340,16 @@ ShaderTranslateDxbc(Device *pDevice,
    struct pipe_screen *screen = pDevice->pipe->screen;
 
    pShader->dxbc_nir = NULL;
+   ShaderParseDeclarations(pShader, pCode);
+   pShader->position_reg = -1;
+   if (pSigs && pSigs->stride) {
+      const unsigned char *entry = (const unsigned char *)pSigs->outputs;
+      for (UINT i = 0; entry && i < pSigs->num_outputs; i++, entry += pSigs->stride) {
+         const D3D10DDIARG_SIGNATURE_ENTRY *e = (const D3D10DDIARG_SIGNATURE_ENTRY *)entry;
+         if ((unsigned)e->SystemValue == 1u /* D3D10_SB_NAME_POSITION */)
+            pShader->position_reg = (int)e->Register;
+      }
+   }
    memset(&pShader->bindings, 0, sizeof pShader->bindings);
    memset(pShader->tes_variants, 0, sizeof pShader->tes_variants);
 
@@ -1009,8 +1362,16 @@ ShaderTranslateDxbc(Device *pDevice,
    /* With only the feature level 11_0 switch (SunxiFl11Wanted, no
     * dxbcspirv) the DXBC -> SPIR-V path takes just the code the TGSI path
     * cannot (no_tgsi); a device at level 11_0 exists only with one of the
-    * two switches. */
-   if (!pCode || !(dxbc_nir_enabled() || (no_tgsi && pDevice->level11)) ||
+    * two switches. TGSI that tgsi_to_nir cannot translate goes this way too
+    * (a switch statement: up to 1.0.0.738 the creation of every shader model 4
+    * shader with one failed). */
+   char tgsi_why[160];
+   const bool tgsi_bad = !no_tgsi && pCode &&
+      !(screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI)) &&
+      tgsi_get_processor_type(pShader->state.tokens) == (unsigned)stage &&
+      (SunxiTgsiLacks(pCode) ||
+       !tgsi_to_nir_supported(pShader->state.tokens, tgsi_why, sizeof tgsi_why));
+   if (!pCode || !(dxbc_nir_enabled() || (no_tgsi && pDevice->level11) || tgsi_bad) ||
        (!no_tgsi && (screen->shader_caps[stage].supported_irs & (1 << PIPE_SHADER_IR_TGSI))))
       return;
    if (no_tgsi ? !pDevice->level11 ||
@@ -1376,6 +1737,9 @@ BindStorage(Device *pDevice, mesa_shader_stage stage)
                buffers[k].buffer = srv->owner_resource->resource;
                buffers[k].buffer_offset = srv->buffer_offset;
                buffers[k].buffer_size = srv->buffer_size;
+            } else if (pDevice->nir_shaders) {
+               buffers[k].buffer = SunxiZeroBuffer(pDevice);
+               buffers[k].buffer_size = buffers[k].buffer ? kZeroBufferSize : 0;
             }
          } else if (uavs && reg < SUNXI_MAX_UAVS && uavs[reg] && uavs[reg]->buffer.buffer) {
             buffers[k] = uavs[reg]->buffer;
@@ -1437,6 +1801,8 @@ CreateVertexShaderSig(D3D10DDI_HDEVICE hDevice,
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_VERTEX;
+   static volatile LONG s_serial;
+   pShader->serial = InterlockedIncrement(&s_serial);
    pShader->output_resolved = true;
    /* pCode[1] is the length in DWORDs; kept for the draw trace dump */
    pShader->sunxi_code = (unsigned *)malloc(pCode[1] * sizeof(unsigned));
@@ -1453,6 +1819,73 @@ CreateVertexShaderSig(D3D10DDI_HDEVICE hDevice,
                                        false, pShader->dxbc_nir);
    if (!pShader->handle)
       SetError(hDevice, E_OUTOFMEMORY);
+}
+
+
+/*
+ * The stream output of a geometry shader without code (or made from the
+ * code of a vertex shader) is that of the vertex shader. A driver that takes
+ * NIR has no such geometry shader: it gets a vertex shader that streams.
+ */
+static void *
+StreamOutputVertexShader(Device *pDevice, Shader *gs, Shader *vs)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(gs->so_vs); i++)
+      if (gs->so_vs[i].handle && gs->so_vs[i].vs_serial == vs->serial)
+         return gs->so_vs[i].handle;
+
+   struct pipe_shader_state state = vs->state;
+   state.stream_output = gs->so_regs;
+   void *handle = NULL;
+   /* With both, the TGSI is the one that the shader could not be told in. */
+   if (vs->state.tokens && !vs->dxbc_nir) {
+      for (unsigned i = 0; i < state.stream_output.num_outputs; i++)
+         state.stream_output.output[i].register_index =
+            ShaderFindOutputMapping(vs, gs->so_regs.output[i].register_index);
+      handle = CreateShaderState(pDevice, MESA_SHADER_VERTEX, &state);
+   }
+   if (!handle && vs->dxbc_nir) {
+      nir_shader *nir = nir_shader_clone(NULL, vs->dxbc_nir);
+      char why[160] = "out of memory";
+      if (nir && dxbc_nir_set_stream_output(nir, &gs->so_regs, vs->position_reg, why, sizeof why))
+         handle = CreateShaderState(pDevice, MESA_SHADER_VERTEX, &state, false, nir);
+      else
+         sunxi_trace_printf("SUNXI_UMD[pid=%lu]: stream output of a vertex shader failed: %s\n",
+                            GetCurrentProcessId(), why);
+      ralloc_free(nir);
+   }
+   if (!handle)
+      return NULL;
+
+   unsigned slot = 0;
+   while (slot < ARRAY_SIZE(gs->so_vs) && gs->so_vs[slot].handle)
+      slot++;
+   if (slot == ARRAY_SIZE(gs->so_vs)) {
+      slot = (unsigned)vs->serial % ARRAY_SIZE(gs->so_vs);
+      DropStreamOutputVertexShader(pDevice, gs, slot);
+   }
+   gs->so_vs[slot].vs_serial = vs->serial;
+   gs->so_vs[slot].handle = handle;
+   return handle;
+}
+
+
+/* The vertex shader state for the bound shaders. */
+void
+BindVertexShader(Device *pDevice)
+{
+   Shader *vs = pDevice->bound_vs;
+   void *state = vs && vs->handle ? vs->handle : pDevice->empty_vs;
+   if (pDevice->nir_shaders && pDevice->bound_empty_gs && vs && vs->handle &&
+       pDevice->bound_empty_gs->so_regs.num_outputs) {
+      void *streaming = StreamOutputVertexShader(pDevice, pDevice->bound_empty_gs, vs);
+      if (streaming)
+         state = streaming;
+   }
+   if (pDevice->vs_current != state) {
+      pDevice->pipe->bind_vs_state(pDevice->pipe, state);
+      pDevice->vs_current = state;
+   }
 }
 
 
@@ -1484,6 +1917,7 @@ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    }
 
    pipe->bind_vs_state(pipe, state);
+   pDevice->vs_current = state;
    SetStageShader(pDevice, MESA_SHADER_VERTEX, state != pDevice->empty_vs ? pShader : NULL);
 }
 
@@ -1594,6 +2028,9 @@ CreateGeometryShaderSig(D3D10DDI_HDEVICE hDevice,
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_GEOMETRY;
+   memset(&pShader->so_regs, 0, sizeof pShader->so_regs);
+   memset(pShader->so_vs, 0, sizeof pShader->so_vs);
+   pShader->so_no_raster = false;
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
@@ -1636,11 +2073,17 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    const bool has_code = pShader && (pShader->state.tokens || pShader->dxbc_nir);
    if (pShader && !has_code) {
       pDevice->bound_empty_gs = pShader;
+      if (pDevice->nir_shaders) {   /* BindVertexShader streams instead */
+         pipe->bind_gs_state(pipe, NULL);
+         pDevice->gs_current = NULL;
+      }
    } else {
       pDevice->bound_empty_gs = NULL;
       pipe->bind_gs_state(pipe, state);
       pDevice->gs_current = state;
    }
+   pDevice->bound_gs = pShader;
+   BindRasterizerState(pDevice);
    SetStageShader(pDevice, MESA_SHADER_GEOMETRY, has_code ? pShader : NULL);
 }
 
@@ -1777,6 +2220,12 @@ CreateGeometryShaderWithStreamOutputCommon(
    unsigned d3d_register[PIPE_MAX_SO_OUTPUTS] = {0};   /* o# of each output, for the DXBC path */
 
    pShader->type = MESA_SHADER_GEOMETRY;
+   pShader->dxbc_nir = NULL;
+   pShader->num_res = 0;
+   pShader->cb_mask = 0;
+   pShader->compares = false;
+   memset(pShader->so_vs, 0, sizeof pShader->so_vs);
+   pShader->so_no_raster = false;
 
    memset(&pShader->state, 0, sizeof pShader->state);
    memset(&pShader->tex_slots, 0, sizeof pShader->tex_slots);
@@ -1856,6 +2305,10 @@ CreateGeometryShaderWithStreamOutputCommon(
       }
    }
 
+   pShader->so_regs = pShader->state.stream_output;
+   for (unsigned i = 0; i < pShader->so_regs.num_outputs && i < PIPE_MAX_SO_OUTPUTS; ++i)
+      pShader->so_regs.output[i].register_index = d3d_register[i];
+
    if (!is_sm5 || is_gs_code) {
       struct pipe_stream_output_info so = pShader->state.stream_output;
       for (unsigned i = 0; i < so.num_outputs && i < PIPE_MAX_SO_OUTPUTS; ++i)
@@ -1908,7 +2361,9 @@ CreateGeometryShaderWithStreamOutput11(
    LOG_ENTRYPOINT();
 
    Shader *pShader = CastShader(hShader);
-   bool ok = pData->RasterizedStream == 0 && pData->NumStrides <= PIPE_MAX_SO_BUFFERS &&
+   /* D3D11_SO_NO_RASTERIZED_STREAM: stream output only. */
+   const bool no_raster = pData->RasterizedStream == ~0u;
+   bool ok = (pData->RasterizedStream == 0 || no_raster) && pData->NumStrides <= PIPE_MAX_SO_BUFFERS &&
              pData->NumEntries <= PIPE_MAX_SO_OUTPUTS;
    for (UINT i = 0; ok && i < pData->NumEntries; ++i) {
       ok = pData->pOutputStreamDecl[i].Stream == 0 &&
@@ -1940,6 +2395,7 @@ CreateGeometryShaderWithStreamOutput11(
                                               pData->NumStrides ? pData->BufferStridesInBytes[0] : 0,
                                               pData->BufferStridesInBytes, pData->NumStrides, hShader,
                                               pSigs);
+   pShader->so_no_raster = no_raster;
    free(decl);
 }
 #endif
@@ -2047,6 +2503,8 @@ CreatePixelShaderSig(D3D10DDI_HDEVICE hDevice,
    pShader->type = MESA_SHADER_FRAGMENT;
    pShader->output_resolved = true;
    pShader->handle_dual = NULL;
+   pShader->handle_alpha = NULL;
+   pShader->alpha_key = 0;
    /* pShaderCode[1] is the length in DWORDs; kept for the draw trace dump */
    pShader->sunxi_code = (unsigned *)malloc(pShaderCode[1] * sizeof(unsigned));
    if (pShader->sunxi_code)
@@ -2106,20 +2564,36 @@ BindPixelShader(Device *pDevice)
    struct pipe_context *pipe = pDevice->pipe;
    Shader *ps = pDevice->sunxi_ps;
    void *state = ps && ps->handle ? ps->handle : pDevice->empty_fs;
+   void *old = NULL;
 
-   if (pDevice->nir_shaders && ps && ps->handle && (ps->state.tokens || ps->dxbc_nir) && pDevice->sunxi_blend &&
-       util_blend_state_is_dual(&pDevice->sunxi_blend->sunxi_desc, 0)) {
-      if (!ps->handle_dual)
-         ps->handle_dual = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, true,
-                                             ps->dxbc_nir);
-      if (ps->handle_dual)
-         state = ps->handle_dual;
+   if (pDevice->nir_shaders && ps && ps->handle && (ps->state.tokens || ps->dxbc_nir)) {
+      const bool dual = pDevice->sunxi_blend && util_blend_state_is_dual(&pDevice->sunxi_blend->sunxi_desc, 0);
+      if (pDevice->alpha_targets) {
+         /* One variant at a time: a shader hardly ever draws to several sets of A8 targets. */
+         const unsigned key = pDevice->alpha_targets | (dual ? 0x100u : 0u);
+         if (ps->alpha_key != key) {
+            old = ps->handle_alpha;
+            ps->handle_alpha = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, dual, ps->dxbc_nir,
+                                                 pDevice->alpha_targets);
+            ps->alpha_key = key;
+         }
+         if (ps->handle_alpha)
+            state = ps->handle_alpha;
+      } else if (dual) {
+         if (!ps->handle_dual)
+            ps->handle_dual = CreateShaderState(pDevice, MESA_SHADER_FRAGMENT, &ps->state, true,
+                                                ps->dxbc_nir);
+         if (ps->handle_dual)
+            state = ps->handle_dual;
+      }
    }
 
-   if (state != pDevice->fs_current) {
+   if (state != pDevice->fs_current || old) {
       pipe->bind_fs_state(pipe, state);
       pDevice->fs_current = state;
    }
+   if (old)
+      pipe->delete_fs_state(pipe, old);
 }
 
 
@@ -2273,6 +2747,40 @@ CalcPrivateShaderResourceViewSize1(
  */
 
 /*
+ * A depth image seen as the colour format of the same bits: the driver has
+ * its own formats for the views of depth images. The value is in the red
+ * channel, that of a stencil view in the green one. (Until 1.0.0.762 there
+ * was no such view, and draws that sample one were dropped.)
+ */
+static void
+SunxiDepthViewFormat(struct pipe_sampler_view *desc, const struct pipe_resource *resource, DXGI_FORMAT format)
+{
+   if (!resource || resource->target == PIPE_BUFFER || !util_format_is_depth_or_stencil(resource->format))
+      return;
+   const bool stencil = format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+   switch (resource->format) {
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z32_FLOAT:
+      desc->format = resource->format;
+      break;
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+      desc->format = stencil ? PIPE_FORMAT_X24S8_UINT : PIPE_FORMAT_Z24X8_UNORM;
+      break;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      desc->format = stencil ? PIPE_FORMAT_X32_S8X24_UINT : PIPE_FORMAT_Z32_FLOAT;
+      break;
+   default:
+      return;
+   }
+   desc->swizzle_r = stencil ? PIPE_SWIZZLE_0 : PIPE_SWIZZLE_X;
+   desc->swizzle_g = stencil ? PIPE_SWIZZLE_X : PIPE_SWIZZLE_0;
+   desc->swizzle_b = PIPE_SWIZZLE_0;
+   desc->swizzle_a = PIPE_SWIZZLE_1;
+}
+
+
+/*
  * An A8_UNORM view of a resource the screen stores as R8_UNORM (no A8 on
  * it, see CreateResource): sample the red channel as alpha.
  */
@@ -2307,6 +2815,7 @@ CreateShaderResourceView(
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
    pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
+   pSRView->nv12_slice = 0;
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
    /* A BCn texture kept decoded (Resource.cpp SunxiBc*): the decoded format. */
@@ -2329,6 +2838,7 @@ CreateShaderResourceView(
          return;
       }
       resource = view;
+      pSRView->nv12_slice = slice;
    }
 
    u_sampler_view_default_template(&desc,
@@ -2337,6 +2847,7 @@ CreateShaderResourceView(
    if (FormatViewOpaque(pCreateSRView->Format))
       desc.swizzle_a = PIPE_SWIZZLE_1;
    SunxiAlphaViewFormat(&desc, resource);
+   SunxiDepthViewFormat(&desc, resource, pCreateSRView->Format);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -2381,6 +2892,9 @@ CreateShaderResourceView(
       return;
    }
 
+   /* The plane of one slice is a texture of its own. */
+   if (pSRView->owner_resource && pSRView->owner_resource->nv12)
+      desc.u.tex.first_layer = desc.u.tex.last_layer = 0;
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
 }
 
@@ -2413,6 +2927,7 @@ CreateShaderResourceView1(
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
    pSRView->owner_resource = CastResource(pCreateSRView->hDrvResource);
+   pSRView->nv12_slice = 0;
    resource = CastPipeResource(pCreateSRView->hDrvResource);
    format = FormatTranslate(pCreateSRView->Format, false);
    /* A BCn texture kept decoded (Resource.cpp SunxiBc*): the decoded format. */
@@ -2435,6 +2950,7 @@ CreateShaderResourceView1(
          return;
       }
       resource = view;
+      pSRView->nv12_slice = slice;
    }
 
    u_sampler_view_default_template(&desc,
@@ -2443,6 +2959,7 @@ CreateShaderResourceView1(
    if (FormatViewOpaque(pCreateSRView->Format))
       desc.swizzle_a = PIPE_SWIZZLE_1;
    SunxiAlphaViewFormat(&desc, resource);
+   SunxiDepthViewFormat(&desc, resource, pCreateSRView->Format);
 
    switch (pCreateSRView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -2489,6 +3006,9 @@ CreateShaderResourceView1(
       return;
    }
 
+   /* The plane of one slice is a texture of its own. */
+   if (pSRView->owner_resource && pSRView->owner_resource->nv12)
+      desc.u.tex.first_layer = desc.u.tex.last_layer = 0;
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
 }
 
@@ -2552,6 +3072,8 @@ GenMips(D3D10DDI_HDEVICE hDevice,                           // IN
    }
 
    struct pipe_context *pipe = pDevice->pipe;
+   if (CastShaderResourceView(hShaderResourceView))
+      SunxiGdiTakeBack(pDevice, CastShaderResourceView(hShaderResourceView)->owner_resource);
    SunxiSrvFollowResource(pDevice, CastShaderResourceView(hShaderResourceView));
    struct pipe_sampler_view *sampler_view = CastPipeShaderResourceView(hShaderResourceView);
 

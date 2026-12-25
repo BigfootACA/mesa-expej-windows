@@ -54,7 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__)
 #include <arm_neon.h>
 #endif
 
@@ -948,7 +948,7 @@ static int ExportPicture(DEC *dec, SLOT *slot, const SURF *t)
 static void P010Row(uint16_t *o, const uint8_t *s8, const uint8_t *s2, unsigned cols)
 {
    unsigned c = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__)
    /*
     * 16 samples a step, stored 128 bits at a time (the P010 texture is
     * written through a write-combined mapping): every 2-bit byte goes to
@@ -1668,7 +1668,13 @@ int sunxi_dxva_hevc_decode(sunxi_dxva_hevc *dec,
       const DXVA_PicEntry_HEVC *e = &pp->RefPicList[i];
       if (e->bPicEntry == 0xFF)
          continue;
-      if (e->Index7Bits >= surface_count || e->Index7Bits == cur) {
+      if (e->Index7Bits == cur) {
+         /* A stand-in for a picture that is not there (see sunxi_dxva_h264.c);
+          * the reference picture sets below must not name it. */
+         Log(dec, "DPB entry %u is the current picture %u: left out\n", i, cur);
+         continue;
+      }
+      if (e->Index7Bits >= surface_count) {
          Log(dec, "DPB entry %u: picture index %u (current %u, %u surfaces)\n", i, (unsigned)e->Index7Bits, cur,
              surface_count);
          rc = SUNXI_DXVA_ERR;

@@ -3041,7 +3041,8 @@ intrinsic("mutex_pco", indices=[MUTEX_ID_PCO, MUTEX_OP_PCO])
 intrinsic("isp_feedback_pco", src_comp=[1, 1])
 
 # Loads the valid mask.
-intrinsic("load_savmsk_vm_pco", src_comp=[], dest_comp=1, indices=[], flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+# The samples this run is for or, with a flag, the coverage of the whole pixel.
+intrinsic("load_savmsk_vm_pco", src_comp=[], dest_comp=1, indices=[FLAGS], flags=[CAN_ELIMINATE], bit_sizes=[32])
 
 index("bool", "freep")
 intrinsic("emitpix_pco", src_comp=[1, 1], indices=[FREEP], bit_sizes=[32])

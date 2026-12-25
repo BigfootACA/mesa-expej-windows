@@ -2256,12 +2256,16 @@ nir_build_addr_ieq(nir_builder *b, nir_def *addr0, nir_def *addr1,
    case nir_address_format_32bit_global:
    case nir_address_format_2x32bit_global:
    case nir_address_format_64bit_global:
-   case nir_address_format_64bit_bounded_global:
    case nir_address_format_32bit_index_offset:
    case nir_address_format_vec2_index_32bit_offset:
    case nir_address_format_32bit_offset:
    case nir_address_format_62bit_generic:
       return nir_ball_iequal(b, addr0, addr1);
+
+   case nir_address_format_64bit_bounded_global:
+      /* Overlapping descriptors can refer to the same address with another
+       * base or other bounds. */
+      return nir_ieq_imm(b, nir_build_addr_isub(b, addr0, addr1, addr_format), 0);
 
    case nir_address_format_64bit_global_32bit_offset:
       return nir_ball_iequal(b, nir_channels(b, addr0, 0xb),

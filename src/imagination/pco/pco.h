@@ -18,6 +18,7 @@
  */
 
 #include "compiler/nir/nir.h"
+#include "util/u_queue.h"
 
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)
@@ -35,6 +36,11 @@ typedef struct _pco_cs_data pco_cs_data;
 pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info, void *mem_ctx);
 void pco_ctx_enable_compile_queue(pco_ctx *ctx);
 void pco_run_on_compiler(pco_ctx *ctx, void (*execute)(void *), void *data);
+/* The same without waiting: fence is signalled when execute is done. false: no
+ * compiler thread, nothing queued. One such job at a time, or this may block. */
+bool pco_queue_on_compiler(pco_ctx *ctx, struct util_queue_fence *fence,
+                           void (*execute)(void *), void *data);
+bool pco_on_compiler_thread(pco_ctx *ctx);
 pco_shader *pco_compile_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
 bool pco_attach_phase1(pco_shader *phase0, pco_shader *phase1);
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size);

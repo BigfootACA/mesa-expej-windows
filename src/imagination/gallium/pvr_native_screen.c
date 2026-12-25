@@ -76,7 +76,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -150,7 +150,9 @@ enum {
    batch_scissor_limit = scissor_slot_size / (2 * sizeof(uint32_t)),
    batch_draw_limit = 1400,
    rt_slot_size = 8 * 1024 * 1024,
-   render_va_size = 232 * 1024 * 1024,
+   overlap_target_slots = 4,
+   crop_overlap_target_slots = 8,
+   render_va_size = 312 * 1024 * 1024,
 };
 
 static_assert(render_usc + usc_cache_offset + usc_cache_slots * shader_slot <= large_usc_offset,
@@ -409,6 +411,9 @@ struct native_render {
    /* usc: the tile programs and the shader cache, from tile_program_offset
     * on. draw_usc: what lies below, see usc_chunk_draws. */
    struct pvr_native_bo scissors, border, usc, large_usc, tiles, downscale_stage;
+   /* The colour of each entry of the border table from 1 on. */
+   union pipe_color_union border_colors[64];
+   unsigned border_count, border_next;
    struct pvr_native_bo draw_usc[usc_chunks];
    unsigned draw_usc_count;
    /* The command slot and the PDS page of each draw, cmd_chunk_draws draws
@@ -433,7 +438,8 @@ struct native_render {
    uint64_t va, contexts_va, rt_start, rt_sequence, submit_serial;
    unsigned next_slot, slot_count, command_cursor;
    uint8_t command_owner[shared_command_draws];
-   struct native_render_target overlap_target, crop_overlap_target;
+   struct native_render_target overlap_targets[overlap_target_slots];
+   struct native_render_target crop_overlap_targets[crop_overlap_target_slots];
    unsigned overlap_want_width, overlap_want_height, overlap_want_streak;
    unsigned crop_overlap_want_width, crop_overlap_want_height, crop_overlap_want_streak;
    /* The cropped size wanted by recent batches, and the datasets made for such sizes. */
@@ -590,6 +596,7 @@ struct native_texture_clear {
    void *map;
    size_t size;
    int fence_fd;
+   bool cpu_cached; /* map is a cached mapping: the zeros have to leave the caches */
    bool zeroed;
 };
 
@@ -602,6 +609,7 @@ struct native_retired_texture {
    bool is_buffer;
    bool no_cpu_map;
    bool needs_gpu_clear;
+   bool cpu_cached; /* a cached CPU mapping, for staging images only */
 };
 
 #ifdef HAVE_POWERVR
@@ -722,6 +730,7 @@ struct native_screen {
    struct slab_parent_pool transfer_pool; /* For threaded contexts. */
    /* pvr_native_submit_serial() when the device was last seen idle. */
    uint64_t idle_submit_serial;
+   bool direct3d; /* Vertex numbers and the vertex order of strips as Direct3D has them. */
    /* CPUs with the highest capacity when capacities differ, else 0. */
    uint32_t fast_cpus;
    bool idle_seen;
@@ -763,6 +772,7 @@ struct native_screen {
    struct pvr_device_info info;
    struct nir_shader_compiler_options nir_options;
    pco_ctx *compiler;
+   int32_t specialize_jobs; /* programs being specialized on the compiler thread (at most one) */
    struct disk_cache *disk_cache;
    struct native_render render;
    struct native_transfer *idle_buffer_transfer;
@@ -899,6 +909,19 @@ struct native_screen {
    _Alignas(16) uint32_t mip_scratch[8192];
 };
 
+/* A lost screen takes every device of the process with it: say where it began. */
+static void native_note_lost(int line)
+{
+   fprintf(stderr, "PowerVR native: screen lost at %s:%d\n", "pvr_native_screen.c", line);
+}
+
+static void native_set_lost(struct native_screen *screen, int line)
+{
+   if (!screen->lost)
+      native_note_lost(line);
+   screen->lost = true;
+}
+
 #ifdef HAVE_POWERVR
 struct native_shared_bo {
    struct list_head link;
@@ -929,6 +952,7 @@ struct native_resource {
     * an NV12 plane): bo is a copy of the parent's at an offset, owned by the
     * parent, which this holds a reference on. */
    struct pipe_resource *alias_parent;
+   float min_lod; /* No sampler reads finer levels (Direct3D's SetResourceMinLOD). */
    struct native_snapshot_copy *snapshot_copy;
    struct native_constant_regions *constant_regions;
    struct native_vbo_bounds *pos_bounds;
@@ -969,7 +993,7 @@ struct native_resource {
    uint8_t deferred_mip_last, deferred_mip_transfer_last;
    bool deferred_mip_pending;
    bool pristine_clear, pending_clear, stream_upload, stream_shadow, twiddled, depth_texture, scanout_fbc;
-   bool legacy_linear_scanout, compress_on_clear;
+   bool legacy_linear_scanout, compress_on_clear, aliased;
    /* A GPU job was given bo's address (a UBO / SSBO binding, a constant
     * buffer too large to copy into the draw, a copy source). Until then a
     * constant buffer is only ever read by the CPU, at draw time
@@ -985,6 +1009,9 @@ struct native_resource {
    unsigned ubo_snap_off, ubo_snap_size;
    /* The CPU mapping of bo is cached (Windows): see native_sync_cpu_cached(). */
    bool cpu_cached;
+   /* The storage (its BO handle) whose lines the CPU caches hold only clean: the CPU wrote
+    * nothing since the last sync, so the GPU may write it without one. 0 = not known. */
+   uint32_t cpu_clean_bo;
    /* bo is one physically contiguous run of pages (Windows), which the
     * display engine can scan out: see pvr_native_scanout_present(). */
    bool scanout_contiguous;
@@ -1005,6 +1032,8 @@ struct native_resource {
    uint64_t share_token;
    uint32_t share_handle;
    bool share_imported;
+   /* A copy job on the GPU reads or writes this buffer; cleared by the wait of a map. */
+   bool copy_queued;
    /* An import of the OS surface a back buffer is presented to
     * (pvr_native_gpu_target_import): the GPU copies frames into it, and the
     * kernel driver waits for the submit sequence before anyone reads it, so
@@ -1068,12 +1097,20 @@ struct native_compute_state {
 
 /* These generated stages bake draw layout into NIR. Key the cached copy by
  * the complete lowered representation, including XFB and shader metadata. */
-enum native_tess_stage { native_tess_vs, native_tess_cs, native_tess_tes, native_tess_stage_count };
+enum native_tess_stage { native_tess_vs, native_tess_cs, native_tess_tes, native_tess_gs, native_tess_stage_count };
 struct native_tess_stage_entry {
    struct blob key;
    nir_shader *nir;
    struct native_compute_state compute;
    bool has_memory_effects;
+};
+
+struct native_generated_gs_key {
+   const nir_shader *from;
+   uint64_t flat;
+   enum mesa_prim prim;
+   int cull;
+   bool number, wire;
 };
 
 struct native_tess_mesh_key {
@@ -1159,6 +1196,7 @@ struct native_shader_variant {
    struct pvr_native_specialization specialization;
    BITSET_DECLARE(refined_fragment_words, PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS);
    unsigned uniform_observations, specialization_attempts;
+   struct native_specialize_job *specializing;
    unsigned fragment_refinement_draws;
    struct native_shader_pair stable_fragment_pair;
    uint32_t stable_fragment_words[PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS];
@@ -1195,7 +1233,14 @@ struct native_query {
    uint32_t timestamp_sync;
    bool complete;
    bool timestamp_read;
+   /* Stream output statistics: what is generated and what is written. */
+   struct native_query *generated, *emitted;
+   bool stream_only;   /* Counts the draws with stream output only. */
 };
+
+#ifndef PVR_NATIVE_RESOURCE_FLAG_COPY_ONLY
+#define PVR_NATIVE_RESOURCE_FLAG_COPY_ONLY 0
+#endif
 
 struct native_color_slice {
    unsigned level, layer, layers;
@@ -1242,12 +1287,20 @@ struct native_context {
    bool render_predicate_inverted;
    struct pipe_stream_output_target *xfb_targets[PIPE_MAX_SO_BUFFERS];
    unsigned xfb_count, xfb_vertices;
+   bool xfb_any_mode;   /* bound without a primitive mode: that of each draw counts */
    bool queries_enabled;
    struct pipe_resource *color[PVR_NATIVE_COLOR_ATTACHMENTS], *depth, *vertices[PVR_NATIVE_VERTEX_STREAMS];
    struct pipe_resource *depth_only_color;
    struct native_color_slice color_slice[PVR_NATIVE_COLOR_ATTACHMENTS];
    unsigned depth_level, depth_layer, depth_layers;
    unsigned framebuffer_width, framebuffer_height, framebuffer_layers, framebuffer_layer;
+   /* What a geometry shader's viewport index chooses from, and the one now drawn. */
+   struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
+   struct pipe_scissor_state scissors[PIPE_MAX_VIEWPORTS];
+   unsigned viewport_index;
+   /* The first vertex or base vertex that a zero-based vertex number leaves out,
+    * and the part of it that primitive conversion puts into its indices. */
+   int64_t vertex_id_base, vertex_id_start;
    struct native_context *mip_blit;
    unsigned vertex_offset[PVR_NATIVE_VERTEX_STREAMS];
    uint32_t bound_vb_mask;
@@ -1288,6 +1341,12 @@ struct native_context {
    struct native_tess_mesh tess_meshes[8];
    unsigned tess_mesh_next;
    nir_shader *tess_capture_fs;
+   /* Geometry shaders that the driver makes for a draw. */
+   struct {
+      struct native_generated_gs_key key;
+      nir_shader *gs;
+   } generated_gs[64];
+   unsigned generated_gs_next;
    struct native_shader_variant *variants[48];
    struct native_clip_cache_entry *clip_cache;
    unsigned clip_cache_next;
@@ -1362,6 +1421,12 @@ static ATTRIBUTE_NOINLINE bool native_materialize_clear_async(struct native_scre
 static enum pipe_format native_color_output_format(enum pipe_format format);
 static unsigned native_sampler_swizzle(enum pipe_format format, unsigned component);
 static bool native_submit_draws_locked(struct native_screen *screen);
+static bool native_ensure_draw_copy(struct pipe_context *base, struct native_screen *screen);
+static bool native_draw_locked(struct native_screen *screen, struct native_context *ctx, const uint64_t *scratch,
+                               const struct pipe_draw_start_count_bias *draw, enum pvr_native_topology topology,
+                               const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info,
+                               unsigned gs_primitive_base, unsigned gs_invocation, unsigned gs_first_vertex,
+                               unsigned draw_instance);
 static unsigned native_last_render_slot(const struct native_render *render);
 static uint32_t native_render_tail_sync(const struct native_screen *screen);
 static bool native_finish_draws_locked(struct native_screen *screen);
@@ -1383,6 +1448,8 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
                                        const uint8_t swizzle[4]);
 static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_transfer *map,
                                        struct native_resource *image, const struct pipe_box *box, bool write);
+static void *native_map_import(struct pipe_context *ctx, struct native_resource *res, unsigned usage,
+                               const struct pipe_box *box, struct pipe_transfer **out_transfer);
 static bool native_ensure_bo_locked(struct native_screen *screen, struct native_resource *res);
 static bool native_compute_decompress(struct pipe_context *base, struct native_resource *image);
 static bool native_make_depth_plain_locked(struct native_screen *screen, struct native_resource *res);
@@ -1420,6 +1487,19 @@ static inline bool native_can_shadow_buffer(const struct native_resource *res)
       return false;
 #endif
    return true;
+}
+
+/* A partial write to a buffer the GPU still reads goes to a CPU copy, and the
+ * next draw takes fresh storage filled from it, instead of a wait for the
+ * geometry of the outstanding jobs. The copy is always worth it for small
+ * buffers. A larger one must first show that it is rewritten again and again:
+ * its first copy reads the write-combined mapping, which is slow. Above 256 KiB
+ * the copy costs as much as the wait or more (A733, a frame with six updates:
+ * 128 KiB 0.55 -> 0.35 ms, 256 KiB 0.66 -> 0.56 ms, no gain from 512 KiB). */
+static inline bool native_shadow_busy_write(const struct native_resource *res)
+{
+   return res->base.width0 <= 64 * 1024 ||
+          (res->base.width0 <= 256 * 1024 && res->partial_write_count >= 8);
 }
 
 static inline void native_mark_shadow_dirty_locked(struct native_screen *screen,
@@ -1520,6 +1600,8 @@ static bool native_flush_buffer_shadow_locked(struct native_screen *screen, stru
    }
    if (!res->gpu_accessed) {
       memcpy((uint8_t *)res->bo.map + lo, res->cpu_shadow + lo, hi - lo);
+      if (res->cpu_cached)
+         pvr_native_bo_sync_range(&res->bo, lo, hi - lo);
    } else if (!res->texture_maps &&
               native_replace_resource_storage_locked(screen, res)) {
       /* Fresh idle pooled BO: single sequential write-combining burst. */
@@ -1532,6 +1614,8 @@ static bool native_flush_buffer_shadow_locked(struct native_screen *screen, stru
             return false;
       }
       memcpy((uint8_t *)res->bo.map + lo, res->cpu_shadow + lo, hi - lo);
+      if (res->cpu_cached)
+         pvr_native_bo_sync_range(&res->bo, lo, hi - lo);
    }
    native_clear_shadow_dirty_locked(screen, res);
    return true;
@@ -1561,7 +1645,7 @@ static bool native_can_defer_mip_clear(const struct native_resource *res,
                                        struct native_color_slice slice);
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
                                        unsigned first, unsigned last, unsigned fixed_from,
-                                       const struct pvr_native_bo *src0_bo);
+                                       const struct pvr_native_bo *src0_bo, bool force_async);
 static void native_recycle_deferred_mip_src_locked(struct native_screen *screen, struct native_resource *res);
 static ATTRIBUTE_NOINLINE bool native_materialize_mipmap_locked(struct native_screen *screen, struct native_resource *res);
 static bool native_swap_deferred_mip_bo_locked(struct native_screen *screen, struct native_resource *res);
@@ -1696,13 +1780,39 @@ static bool
 native_compute_image_format(enum pipe_format format)
 {
    switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_SNORM:
    case PIPE_FORMAT_R8G8B8A8_UINT:
    case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
@@ -1724,6 +1834,19 @@ enum {
    native_texel_buffer_elements = native_texel_buffer_width * 16384,
 };
 
+#ifdef _WIN32
+/* Uncompressed colour formats: one screen's linear image of such a format can
+ * be mapped by another one (pvr_native_share_import). */
+bool pvr_native_importable(const struct pipe_resource *templ)
+{
+   const enum pipe_format format = templ->format;
+   return pvr_native_render_format_supported(format) && !util_format_is_depth_or_stencil(format) &&
+          !util_format_is_compressed(format) && util_format_get_blockwidth(format) == 1 &&
+          util_format_get_blockheight(format) == 1 &&
+          util_is_power_of_two_nonzero(util_format_get_blocksize(format));
+}
+#endif
+
 static bool native_shareable_color_format(enum pipe_format format)
 {
    switch (format) {
@@ -1735,9 +1858,14 @@ static bool native_shareable_color_format(enum pipe_format format)
    case PIPE_FORMAT_B10G10R10A2_UNORM:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R16_UNORM:
       return true;
    default:
+#ifdef _WIN32
+      return pvr_native_importable(&(struct pipe_resource){.format = format});
+#else
       return false;
+#endif
    }
 }
 
@@ -2156,7 +2284,7 @@ native_twiddle_2d_scalar(uint8_t *tiled, const uint8_t *src_linear, uint8_t *dst
       *alpha_acc = alpha;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
 static ALWAYS_INLINE void
 native_twiddle_4x4_neon(uint8_t *mem,
                         const uint8_t *s0, const uint8_t *s1, const uint8_t *s2, const uint8_t *s3,
@@ -2428,7 +2556,7 @@ native_twiddle_2d_impl(uint8_t *tiled, const uint8_t *src_linear, uint8_t *dst_l
    const unsigned end_x = bx + box->width;
    const unsigned end_y = by + box->height;
    uint8_t alpha = UINT8_MAX;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
    if (side >= 4) {
       const unsigned tx0 = align(bx, 4);
       const unsigned tx1 = end_x & ~3u;
@@ -2642,7 +2770,9 @@ static bool native_can_retire_texture(const struct native_resource *res)
    const struct pipe_resource *resource = &res->base;
    const unsigned color = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
    const unsigned staging_rw = color | PIPE_BIND_LINEAR;
-   return resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
+   /* The pool holds write-combined memory only. A cached mapping would leave
+    * dirty cache lines over whatever the GPU draws into it next. */
+   return !res->cpu_cached && resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
           (resource->bind == color || resource->bind == staging_rw ||
            (resource->bind == PIPE_BIND_SAMPLER_VIEW && res->twiddled)) &&
           resource->nr_samples <= 1 && resource->nr_storage_samples <= 1 &&
@@ -2675,7 +2805,18 @@ static bool native_can_cache_texture(const struct native_resource *res, size_t s
    const size_t min_size = (resource->bind == color || resource->bind == staging_rw ||
                             resource->bind == PIPE_BIND_SAMPLER_VIEW) ?
       16 * 1024 : native_cached_texture_min;
-   return resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
+   /* Staging images (a cached CPU mapping) among themselves: Direct3D programs
+    * make one for each upload or read-back, and its pages, their two mappings
+    * and the removal of both cost more than the copy (a browser drawing video
+    * into WebGL: one per frame). Cleared in the background like the others:
+    * a new texture reads as zero on Windows. */
+   if (res->cpu_cached)
+      return resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
+             resource->nr_samples <= 1 && resource->nr_storage_samples <= 1 &&
+             resource->array_size == 1 && resource->depth0 == 1 &&
+             resource->usage == PIPE_USAGE_STAGING && !res->compression_header && !res->scanout_fbc &&
+             size >= 16 * 1024 && size <= max_single;
+   return !res->cpu_cached && resource->target == PIPE_TEXTURE_2D && !resource->last_level &&
           resource->nr_samples <= 1 && resource->nr_storage_samples <= 1 &&
           reusable_layout && size >= min_size && size <= max_single &&
           (resource->bind == color || resource->bind == staging_rt || resource->bind == staging_rw ||
@@ -2694,6 +2835,9 @@ static void native_clear_idle_texture(void *data, void *unused, int thread_index
          return;
    }
    memset(clear->map, 0, clear->size);
+   /* Dirty lines written back later would overwrite what the GPU puts there. */
+   if (clear->cpu_cached)
+      pvr_native_bo_sync(&(struct pvr_native_bo){.map = clear->map, .size = clear->size});
    atomic_thread_fence(memory_order_release);
    clear->zeroed = true;
 }
@@ -2728,6 +2872,7 @@ static void native_queue_texture_clear_locked(struct native_screen *screen,
       return;
    *clear = (struct native_texture_clear){
       .map = retired->bo.map, .size = retired->bo.size, .fence_fd = retired->fence_fd,
+      .cpu_cached = retired->cpu_cached,
    };
    util_queue_fence_init(&clear->done);
    retired->clear = clear;
@@ -2786,7 +2931,7 @@ static void native_reap_bo_worker(void *data, void *unused, int thread_index)
    int ret = pvr_native_bo_destroy(screen->fd, screen->vm, &job->bo);
    mtx_lock(&screen->mutex);
    if (ret)
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
    else if (address && size)
       util_vma_heap_free(&screen->general, address, size);
 #ifdef HAVE_POWERVR
@@ -2894,7 +3039,7 @@ static void native_reap_virgin_bos_locked(struct native_screen *screen, int64_t 
          if (!pvr_native_bo_destroy(screen->fd, screen->vm, &slot->bo) && address && size)
             util_vma_heap_free(&screen->general, address, size);
          else if (slot->bo.handle)
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
       }
       *slot = (struct native_virgin_bo){0};
    }
@@ -2980,7 +3125,7 @@ static void native_virgin_alloc_worker(void *data, void *unused, int thread_inde
          int dret = pvr_native_bo_destroy(screen->fd, screen->vm, &bo);
          mtx_lock(&screen->mutex);
          if (dret)
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
          else if (address)
             util_vma_heap_free(&screen->general, address, job->size);
          if (ret) {
@@ -3043,7 +3188,7 @@ static void native_schedule_virgin_alloc_locked(struct native_screen *screen,
             if (!pvr_native_bo_destroy(screen->fd, screen->vm, &slot->bo) && address && sz)
                util_vma_heap_free(&screen->general, address, sz);
             else if (slot->bo.handle)
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
          }
          *slot = (struct native_virgin_bo){0};
       }
@@ -3137,7 +3282,7 @@ static void native_drop_retired_texture_locked(struct native_screen *screen,
                 native_enqueue_bo_reap_locked(screen, &retired->bo, NULL, -1);
    if (!async) {
       if (pvr_native_bo_destroy(screen->fd, screen->vm, &retired->bo)) {
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
          /* pvr_native_bo_destroy() already unmapped retired->bo.map (and queued it
           * for deferred KMD orphan release on Windows). Clear the slot anyway so
           * subsequent cleanup never leaves cached textures pinned in RAM. */
@@ -3203,7 +3348,7 @@ static void native_reap_textures_locked(struct native_screen *screen)
                if (!pvr_native_bo_destroy(screen->fd, screen->vm, &shared->bo))
                   util_vma_heap_free(&screen->general, address, size);
                else
-                  screen->lost = true;
+                  native_set_lost(screen, __LINE__);
                list_del(&shared->link);
                free(shared);
                cnd_broadcast(&screen->shared_destroy_cond);
@@ -3268,7 +3413,7 @@ static void native_take_cached_texture_locked(struct native_screen *screen,
    for (unsigned i = 0; i < native_texture_retire_slots; i++) {
       struct native_retired_texture *retired = &screen->retired_textures[i];
       if (!retired->reuse_until || retired->bo.size < size || retired->bo.size > max_fit ||
-          retired->no_cpu_map != want_no_cpu_map ||
+          retired->no_cpu_map != want_no_cpu_map || retired->cpu_cached != res->cpu_cached ||
           !native_retired_texture_ready(screen, retired))
          continue;
       if (!discard_contents) {
@@ -3336,7 +3481,7 @@ static bool native_retire_resource_locked(struct native_screen *screen, struct n
 {
    const struct pipe_resource *resource = &res->base;
    bool buffer = resource->target == PIPE_BUFFER && native_cpu_buffer_binds(resource->bind) &&
-                 !res->stream_upload && !p_atomic_read(&res->gpu_write_binding) &&
+                 !res->stream_upload && !res->cpu_cached && !p_atomic_read(&res->gpu_write_binding) &&
                  res->bo.size <= native_retire_buffer_max;
    bool cache_no_map = !res->bo.map && res->compression_header && !res->scanout_fbc &&
                        native_can_cache_texture(res, res->bo.size);
@@ -3467,6 +3612,7 @@ static bool native_retire_resource_locked(struct native_screen *screen, struct n
          .retire_serial = retire_serial,
          .is_buffer = buffer,
          .no_cpu_map = cache_no_map,
+         .cpu_cached = !buffer && res->cpu_cached,
          .needs_gpu_clear = cache_gpu_clear,
       };
       screen->active_retired_textures++;
@@ -3590,7 +3736,8 @@ static bool native_linear_container(const struct pipe_resource *templ)
 {
    return templ->target == PIPE_TEXTURE_2D &&
           (templ->format == PIPE_FORMAT_R8_UNORM || templ->format == PIPE_FORMAT_R16_UNORM) &&
-          templ->bind == (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR) && !templ->last_level &&
+          /* SHARED: a decoder array DWM opens (zero-copy export). */
+          (templ->bind & ~PIPE_BIND_SHARED) == (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR) && !templ->last_level &&
           templ->array_size == 1 && templ->depth0 == 1 && templ->nr_samples <= 1;
 }
 
@@ -3644,7 +3791,9 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    if (!buffer)
       allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_SCANOUT | PVR_NATIVE_RESOURCE_FLAG_SCANOUT_ONLY |
                        PVR_NATIVE_RESOURCE_FLAG_ENGINE | PVR_NATIVE_RESOURCE_FLAG_VE_INPUT |
-                       PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD;
+                       PVR_NATIVE_RESOURCE_FLAG_SCANOUT_TFBD | PVR_NATIVE_RESOURCE_FLAG_DRIVER_PAGES;
+   else
+      allowed_flags |= PVR_NATIVE_RESOURCE_FLAG_COPY_ONLY;
 #endif
    unsigned bind = templ->bind;
    /* Mesa adds SAMPLER_VIEW to renderbuffer allocations. A depth-only
@@ -3688,7 +3837,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    if (samples > 1 && templ->last_level)
       return NULL;
    if (templ->last_level &&
-       (buffer || !(bind & PIPE_BIND_SAMPLER_VIEW) ||
+       (buffer || ((depth || stencil || packed_zs) && !(bind & PIPE_BIND_SAMPLER_VIEW)) ||
         (bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR)) ||
         templ->last_level > util_logbase2(MAX3(templ->width0, templ->height0, templ->depth0))))
       return NULL;
@@ -3756,12 +3905,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
    /* The sampler switches to raw texels when either logical dimension
     * falls below one complete block. Both layouts share one allocation. */
    const bool no_fbc = debug_get_bool_option("PVR_NATIVE_NO_FBC", false);
-   bool cdm_mip = !debug_get_bool_option("PVR_NATIVE_NO_CDM_MIP", false);
-#ifdef _WIN32
-   if (pvr_native_os_switch("nocdmmip"))
-      cdm_mip = false;
-#endif
-   bool compressed_mips = !no_fbc && !cdm_mip && layout != native_explicit_uncompressed &&
+   bool compressed_mips = !no_fbc && layout != native_explicit_uncompressed &&
       templ->target == PIPE_TEXTURE_2D && templ->last_level &&
       (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
        templ->format == PIPE_FORMAT_R8G8B8A8_SRGB || templ->format == PIPE_FORMAT_B8G8R8A8_SRGB) &&
@@ -3885,6 +4029,17 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
                      !res->twiddled && !res->compression_header && !res->compress_on_clear &&
                      !scanout_fbc && layout == native_implicit &&
                      !(templ->bind & ~(private_color | PIPE_BIND_LINEAR)) && templ->bind != private_color;
+   /* Large dynamic/stream vertex/index buffers: opt-in cached mapping for A/B
+    * testing (default off: WC + GEOM_FENCE pipelining beats full-range
+    * KeInvalidateRangeAllCaches on multi-VBO updates). */
+   if (!res->cpu_cached && buffer && !res->stream_upload &&
+       size > 65536 && size <= 8 * 1024 * 1024 &&
+       (templ->bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER)) &&
+       !(templ->bind & ~(PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER)) &&
+       !(templ->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
+       debug_get_bool_option("PVR_WIN32_CACHED_VBO", false)) {
+      res->cpu_cached = true;
+   }
 #endif
    bool defer_depth_bo = (depth || stencil || packed_zs) && !depth_texture &&
       !templ->last_level && templ->array_size == 1 && templ->depth0 == 1 &&
@@ -3906,7 +4061,7 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
       return &res->base;
    }
    mtx_lock(&screen->mutex);
-   bool cacheable_buffer = buffer && !res->stream_upload && native_cpu_buffer_binds(bind) &&
+   bool cacheable_buffer = buffer && !res->stream_upload && !res->cpu_cached && native_cpu_buffer_binds(bind) &&
                            size <= native_retire_buffer_max;
    if ((!buffer || cacheable_buffer) && !screen->lost)
       native_reap_textures_locked(screen);
@@ -3941,6 +4096,8 @@ static struct pipe_resource *native_resource_alloc(struct pipe_screen *base,
 #ifdef _WIN32
       if (scanout_fbc)
          flags |= PVR_NATIVE_BO_TFBC_16X4;
+      if (templ->flags & PVR_NATIVE_RESOURCE_FLAG_DRIVER_PAGES)
+         flags |= PVR_NATIVE_BO_DRIVER_PAGES;
       /* Only explicitly encoder-bound NV12 images request low physical
        * pages. A regular allocation still permits the staging fallback. */
       if ((templ->flags & PVR_NATIVE_RESOURCE_FLAG_VE_INPUT) && templ->target == PIPE_TEXTURE_2D &&
@@ -4206,7 +4363,22 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    struct native_resource *res = (struct native_resource *)resource;
    threaded_resource_deinit(resource);
    if (res->alias_parent) {
-      /* A plane view: the BO belongs to the parent. */
+      /* A plane view: the BO belongs to the parent. Recorded draws may target
+       * it (the batch holds plain pointers). */
+      mtx_lock(&screen->mutex);
+      if (screen->render.batch.count) {
+         for (unsigned i = 0; i < ARRAY_SIZE(screen->render.batch.colors); i++) {
+            if (screen->render.batch.colors[i] == res) {
+               native_finish_draws_locked(screen);
+               break;
+            }
+         }
+      }
+      if (screen->snapshot.owner == res) {
+         screen->snapshot.owner = NULL;
+         screen->snapshot.active = screen->snapshot.valid = false;
+      }
+      mtx_unlock(&screen->mutex);
       pipe_resource_reference(&res->alias_parent, NULL);
       free(res);
       return;
@@ -4222,7 +4394,7 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    if (res->scalar_image.handle) {
       native_finish_draws_locked(screen);
       if (!native_compute_free_buffer(screen, &res->scalar_image))
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
    }
 #ifdef _WIN32
    /* The other pages of a pipelined back buffer (the frontend waited for
@@ -4239,14 +4411,14 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
          if (native_compute_free_buffer(screen, &res->deferred_mip_src_bo))
             screen->deferred_mip_spare_bytes -= MIN2(screen->deferred_mip_spare_bytes, b);
          else
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
       }
       if (res->deferred_mip_spare_bo.handle) {
          size_t b = res->deferred_mip_spare_bo.size;
          if (native_compute_free_buffer(screen, &res->deferred_mip_spare_bo))
             screen->deferred_mip_spare_bytes -= MIN2(screen->deferred_mip_spare_bytes, b);
          else
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
       }
       res->deferred_mip_pending = false;
    }
@@ -4413,7 +4585,7 @@ static void native_resource_destroy(struct pipe_screen *base, struct pipe_resour
    if (!pvr_native_bo_destroy(screen->fd, screen->vm, &res->bo))
       util_vma_heap_free(&screen->general, address, size);
    else
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
    mtx_unlock(&screen->mutex);
    free(res->depth_slices);
    free(res);
@@ -4509,7 +4681,7 @@ retry_prime:;
    }
 
    if (pvr_native_bo_destroy(screen->fd, screen->vm, &bo))
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
    else if (address)
       util_vma_heap_free(&screen->general, address, size);
    close(owned_fd);
@@ -4733,6 +4905,13 @@ bool pvr_native_owns_screen(const struct pipe_screen *screen)
    return screen && screen->resource_get_handle == native_resource_get_handle;
 }
 
+/* The next job of screen waits for the kernel driver's fence seq. */
+void pvr_native_add_wait_seq(struct pipe_screen *screen, uint64_t seq)
+{
+   if (pvr_native_owns_screen(screen))
+      pvr_native_os_add_wait_seq(((struct native_screen *)screen)->fd, seq);
+}
+
 /*
  * The frontend is about to present resource, a primary: finish what was
  * drawn into it and have the display engine show its storage from the next
@@ -4888,6 +5067,15 @@ bool pvr_native_share_rotate(struct pipe_context *ctx, struct pipe_resource *res
    return ok;
 }
 
+/* Whether other processes can map this image's pages under token (pvr_native_share_export succeeded for it). */
+bool pvr_native_share_exported(struct pipe_resource *resource, uint64_t token)
+{
+   if (!resource || !token || !pvr_native_owns_screen(resource->screen))
+      return false;
+   const struct native_resource *res = (const struct native_resource *)resource;
+   return !res->share_imported && res->share_token == token && res->share_handle;
+}
+
 /* A pipelined present of a blt-model back buffer (1.0.0.203): flush the
  * frontend, submit the recorded draws and offer the pages under token, all
  * without waiting for the GPU. *seq: the kernel driver's submit sequence
@@ -4936,10 +5124,11 @@ struct pipe_resource *pvr_native_share_import(struct pipe_screen *base, const st
       return NULL;
    struct native_screen *screen = (struct native_screen *)base;
    const unsigned cpp = util_format_get_blocksize(templ->format);
-   if (!native_shareable_color_format(templ->format) || templ->target != PIPE_TEXTURE_2D ||
+   if (!pvr_native_importable(templ) || templ->target != PIPE_TEXTURE_2D ||
        templ->last_level || templ->next || templ->array_size != 1 || templ->depth0 != 1 ||
        templ->nr_samples > 1 || !templ->width0 || !templ->height0 ||
-       templ->width0 > 8192 || templ->height0 > 8192 || !cpp ||
+       /* A video texture array is stacked: tall, sampled through plane views. */
+       templ->width0 > 8192 || templ->height0 > (cpp <= 2 ? 65536 : 8192) || !cpp ||
        stride < util_format_get_stride(templ->format, templ->width0) || stride % cpp || stride % 64)
       return NULL;
    uint32_t handle = 0;
@@ -4971,7 +5160,7 @@ struct pipe_resource *pvr_native_share_import(struct pipe_screen *base, const st
    }
    if (!res || !res->shared) {
       if (pvr_native_bo_destroy(screen->fd, screen->vm, &bo))
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
       else if (bo.address)
          util_vma_heap_free(&screen->general, bo.address, bo.size);
       mtx_unlock(&screen->mutex);
@@ -5223,7 +5412,7 @@ static bool native_replace_resource_storage_locked(struct native_screen *screen,
          uint64_t address = fresh.address;
          size_t fresh_size = fresh.size;
          if (pvr_native_bo_destroy(screen->fd, screen->vm, &fresh))
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
          else
             util_vma_heap_free(&screen->general, address, fresh_size);
          return false;
@@ -5361,6 +5550,22 @@ static void native_sync_cpu_cached(struct pipe_screen *screen, const struct pipe
       pvr_native_bo_sync(&res->bo);
 }
 
+/* Before the GPU reads or writes an image: only what the CPU wrote has to leave the caches.
+ * Every CPU write through a map is synchronized at its unmap, so a read-back image that is
+ * only read needs no sync here (1080p: 130000 lines, once per copy). */
+static void native_sync_cpu_written(struct pipe_screen *screen, struct pipe_resource *resource)
+{
+   if (!resource || !native_owns_resource(screen, resource))
+      return;
+   struct native_resource *res = (struct native_resource *)resource;
+   if (!res->cpu_cached || (res->cpu_clean_bo && res->cpu_clean_bo == res->bo.handle))
+      return;
+   pvr_native_bo_sync(&res->bo);
+   /* A map that is still open may go on writing. */
+   if (resource->target != PIPE_BUFFER && !res->texture_maps)
+      res->cpu_clean_bo = res->bo.handle;
+}
+
 static void *native_alloc_linear_staging(struct native_screen *screen, size_t bytes)
 {
    const size_t cache_max = 16u << 20;
@@ -5435,7 +5640,7 @@ static bool native_demote_fbc_for_partial_write(struct pipe_context *ctx,
                if (!pvr_native_bo_destroy(screen->fd, screen->vm, &old))
                   util_vma_heap_free(&screen->general, old_addr, old_size);
                else
-                  screen->lost = true;
+                  native_set_lost(screen, __LINE__);
             }
             res->bo = plain;
             res->image_size = plain_size;
@@ -5480,13 +5685,15 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
        (uint64_t)box->z + box->depth > util_num_layers(resource, level) ||
        (uint64_t)box->x + box->width > width || (uint64_t)box->y + box->height > height)
       return NULL;
-   /* An imported zero-copy surface has no CPU mapping: only a read through a
-    * GPU copy into a cached image (below). */
-   if (native_gpu_only(res) &&
-       ((usage & (PIPE_MAP_WRITE | PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
-                  PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DONTBLOCK)) ||
-        level || !native_blit_rgba8(resource->format)))
-      return NULL;
+   /* An imported zero-copy surface has no CPU mapping: the CPU gets a staging
+    * image, and the GPU copies the rectangle from and to the surface. */
+   if (native_gpu_only(res)) {
+      if ((usage & (PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_DONTBLOCK)) || level)
+         return NULL;
+      if ((usage & (PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED)) ||
+          (!res->scanout_fbc && !native_blit_rgba8(resource->format)))
+         return native_map_import(ctx, res, usage, box, out_transfer);
+   }
    if (resource->last_level && res->compression_header && !native_compute_decompress(ctx, res))
       return NULL;
    if ((usage & PIPE_MAP_WRITE) && res->compression_header && !res->scanout_fbc &&
@@ -5589,7 +5796,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
     * until the fragment fence. Only private, bounded BOs can be renamed.
     * CPU-only dynamic constants (native_cpu_only_constants) are copied into
     * each draw when it is recorded, so a concurrent map is already safe. */
-   bool rename_buffer = cpu_buffer && res->bo.map && !res->stream_upload &&
+   bool rename_buffer = cpu_buffer && res->bo.map && !res->stream_upload && !res->cpu_cached &&
                         !p_atomic_read(&res->gpu_write_binding) &&
                         res->bo.size <= native_retire_buffer_max &&
                         !native_cpu_only_constants(res);
@@ -5604,7 +5811,11 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
 #endif
    bool concurrent_buffer_map = resource->target == PIPE_BUFFER &&
                                 ((usage & PIPE_MAP_UNSYNCHRONIZED) || vertex_read ||
-                                 native_cpu_only_constants(res));
+                                 native_cpu_only_constants(res) ||
+                                 /* A Direct3D staging buffer that no queued copy job uses: small copies out
+                                  * of it are done by the CPU at once. ANGLE maps one for every update of
+                                  * its constants, and each map waited for everything the GPU had to do. */
+                                 ((resource->flags & PVR_NATIVE_RESOURCE_FLAG_COPY_ONLY) && !res->copy_queued));
    /* A full upload into private storage that has never been addressed by
     * a GPU job cannot conflict with the current batch or its predecessors. */
    bool full_upload = (usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_WRITE &&
@@ -5617,7 +5828,7 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
         (native_can_shadow_buffer(res) &&
          (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_UNSYNCHRONIZED) && res->buffer_written) ||
           ((usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_WRITE && !full_upload &&
-           res->base.width0 <= 65536 &&
+           native_shadow_busy_write(res) &&
            !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY | TC_TRANSFER_MAP_NO_INVALIDATE)) &&
            res->gpu_accessed && !res->texture_maps && !res->write_maps &&
            native_gpu_busy_locked(screen))))) &&
@@ -5741,6 +5952,8 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       }
       ready = vertex_buffer && (usage & PIPE_MAP_WRITE) ?
          native_wait_vertex_buffers_locked(screen) : native_finish_draws_locked(screen);
+      if (ready && !(vertex_buffer && (usage & PIPE_MAP_WRITE)))
+         res->copy_queued = false;
    }
 #ifdef HAVE_POWERVR
    ready = ready && native_wait_shared(res, usage & PIPE_MAP_WRITE ? POLLOUT : POLLIN);
@@ -5795,10 +6008,14 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
       return NULL;
    }
    /* The GPU jobs that wrote this image have finished: drop what the CPU
-    * caches still hold from before them. */
-   native_sync_cpu_cached(ctx->screen, resource);
+    * caches still hold from before them. Skip for read-only-by-GPU vertex/index
+    * buffers which the GPU never writes. */
+   if (!buffer || p_atomic_read(&res->gpu_write_binding))
+      native_sync_cpu_cached(ctx->screen, resource);
    struct pipe_transfer *transfer = &mapping->base;
    transfer->usage = usage;
+   if (usage & PIPE_MAP_WRITE)
+      res->cpu_clean_bo = 0;
    transfer->level = level;
    transfer->box = *box;
    /* A read-only map goes through a staging image that the GPU fills: make
@@ -5849,6 +6066,10 @@ static void *native_texture_map(struct pipe_context *ctx, struct pipe_resource *
          return linear->bo.map;
       }
       pipe_resource_reference(&mapping->staging, NULL);
+      if (native_gpu_only(res)) {
+         free(mapping);
+         return NULL;
+      }
    }
 #endif
    if (resolve || (res->scanout_fbc && !(usage & PIPE_MAP_WRITE))) {
@@ -6102,8 +6323,15 @@ static void native_texture_unmap(struct pipe_context *ctx, struct pipe_transfer 
          res->texture_maps--;
       mtx_unlock(&screen->mutex);
    }
-   if (transfer->usage & PIPE_MAP_WRITE)
-      native_sync_cpu_cached(ctx->screen, transfer->resource);
+   if (transfer->usage & PIPE_MAP_WRITE) {
+      if (buffer && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+         const struct native_resource *res = (const struct native_resource *)transfer->resource;
+         if (res->cpu_cached && transfer->box.width > 0)
+            pvr_native_bo_sync_range(&res->bo, (uint64_t)transfer->box.x, (uint64_t)transfer->box.width);
+      } else {
+         native_sync_cpu_cached(ctx->screen, transfer->resource);
+      }
+   }
    native_free_linear_staging(screen, mapping->linear);
    pipe_resource_reference(&transfer->resource, NULL);
    /* The usual consecutive maps can share one descriptor. Overlapping
@@ -6329,7 +6557,7 @@ static void native_buffer_subdata(struct pipe_context *ctx, struct pipe_resource
    const unsigned vertex_input = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
    bool vertex_buffer = (resource->bind & vertex_input) && !(resource->bind & ~vertex_input);
    bool cpu_buffer = native_cpu_buffer_binds(resource->bind);
-   bool rename_buffer = cpu_buffer && !res->stream_upload &&
+   bool rename_buffer = cpu_buffer && !res->stream_upload && !res->cpu_cached &&
                         !p_atomic_read(&res->gpu_write_binding) &&
                         res->bo.size <= native_retire_buffer_max;
    bool full_upload = !(usage & PIPE_MAP_DIRECTLY) && offset == 0 && size == resource->width0;
@@ -6351,11 +6579,14 @@ static void native_buffer_subdata(struct pipe_context *ctx, struct pipe_resource
       res->revision = ++screen->resource_revision;
       if (full_upload)
          res->cpu_vertex_revision = res->revision;
+      const bool sync_cached = res->cpu_cached;
       mtx_unlock(&screen->mutex);
+      if (sync_cached)
+         pvr_native_bo_sync_range(&res->bo, offset, size);
       return;
    }
    if (!screen->lost && !res->cpu_shadow_valid && rename_buffer && !full_upload &&
-       res->base.width0 <= 65536 &&
+       native_shadow_busy_write(res) &&
        !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY | TC_TRANSFER_MAP_NO_INVALIDATE)) &&
        !res->texture_maps && !res->write_maps && res->gpu_accessed &&
        native_gpu_busy_locked(screen)) {
@@ -6399,7 +6630,10 @@ static void native_buffer_subdata(struct pipe_context *ctx, struct pipe_resource
       if (full_upload)
          res->cpu_vertex_revision = res->revision;
    }
+   const bool sync_cached = ready && res->cpu_cached;
    mtx_unlock(&screen->mutex);
+   if (sync_cached)
+      pvr_native_bo_sync_range(&res->bo, offset, size);
 }
 
 static void native_transfer_flush_region(struct pipe_context *ctx, struct pipe_transfer *transfer,
@@ -6429,6 +6663,14 @@ static void native_transfer_flush_region(struct pipe_context *ctx, struct pipe_t
       native_mark_shadow_dirty_locked(screen, res, lo, hi);
       res->revision = ++screen->resource_revision;
       mtx_unlock(&screen->mutex);
+      return;
+   }
+   if (transfer->resource->target == PIPE_BUFFER && (transfer->usage & PIPE_MAP_WRITE)) {
+      const struct native_resource *res = (const struct native_resource *)transfer->resource;
+      if (res->cpu_cached && region->x >= 0 && region->width > 0 &&
+          region->width <= mapped->width - region->x) {
+         pvr_native_bo_sync_range(&res->bo, (uint64_t)(mapped->x + region->x), (uint64_t)region->width);
+      }
       return;
    }
    if (!mapping->linear || !(transfer->usage & PIPE_MAP_WRITE) ||
@@ -6584,6 +6826,7 @@ static bool native_copy_buffer_gpu(struct pipe_context *ctx, struct pipe_resourc
    }
    if (ok) {
       d->gpu_accessed = true;
+      s->copy_queued = d->copy_queued = true;
       /* The transfer writes through a temporary view, without a CPU map
        * to bump the original buffer's revision. */
       p_atomic_set(&d->gpu_write_binding, true);
@@ -6605,9 +6848,10 @@ static bool native_copy_buffer_gpu(struct pipe_context *ctx, struct pipe_resourc
  * picture, 178 ms for P010 (2026-12-14). Rows must start, end and be pitched
  * on 64 bytes; the rest stays on the CPU.
  *
- * The copy is waited for: the decoders write their targets through the BO
- * (the video engine, or the CPU for HEVC Main 10), not through a map that
- * would wait for the GPU to have read them.
+ * The copy is not waited for. The decoders write their targets through the BO,
+ * not through a map that would wait, so they wait for the readers of a slice
+ * themselves (SunxiDecodeWaitTarget; all GPU work in Direct3D 9). A decoder of
+ * another device knows nothing of this copy: an imported source is waited for.
  */
 static unsigned native_last_copy_slot(const struct native_screen *screen);
 static bool native_wait_copy_slot(struct native_screen *screen, unsigned slot);
@@ -6644,10 +6888,14 @@ static bool native_copy_linear_gpu(struct pipe_context *ctx, struct pipe_resourc
       const struct pipe_box box = { .width = (int)(row_bytes / 4), .height = source->height, .depth = 1 };
       ok = !native_transfer_copy_locked(screen, &dv, &sv, &box, &box, &box, false, false, false,
                                         PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, identity) &&
-           native_wait_copy_slot(screen, native_last_copy_slot(screen));
+           (!s->share_imported || native_wait_copy_slot(screen, native_last_copy_slot(screen)));
    }
    if (ok)
       d->gpu_accessed = true;
+#ifdef HAVE_POWERVR
+   /* The view it was written through does not say that others see it. */
+   screen->unpublished_writes |= ok && d->shared != NULL;
+#endif
    mtx_unlock(&screen->mutex);
    static int32_t outcomes[2];
    const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
@@ -6656,6 +6904,298 @@ static bool native_copy_linear_gpu(struct pipe_context *ctx, struct pipe_resourc
               source->width, source->height, cpp, ok ? "done" : "refused, CPU copy", n);
    return ok;
 }
+
+#ifdef _WIN32
+/* The format in which native_copy_drawn copies an image, or none. */
+static enum pipe_format native_drawn_copy_format(const struct native_resource *d, const struct native_resource *s)
+{
+   const enum pipe_format format = util_format_linear(s->base.format);
+   const bool same = format == util_format_linear(d->base.format);
+   /* Transfer jobs do not reach the levels and layers of an image. */
+   const bool parts = s->base.last_level || d->base.last_level || s->base.array_size > 1 || d->base.array_size > 1;
+   if (native_blit_rgba8(format) && !parts)
+      return same && ((s->compression_header && !s->scanout_fbc) || d->scanout_fbc) ? format : PIPE_FORMAT_NONE;
+   /* The rest is for what the GPU has written: other images are uploads. */
+   if (!(s->base.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE)) || s->cpu_cached ||
+       (d->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
+       (!parts && (format == PIPE_FORMAT_R8G8B8X8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM)))
+      return PIPE_FORMAT_NONE;
+   /* Compressed images only make sense in their own format. */
+   if (s->compression_header || d->compression_header)
+      return same && (native_format_supports_hdr32_fbc(format) || native_blit_rgba8(format)) &&
+             !s->scanout_fbc && !d->scanout_fbc ?
+             format : PIPE_FORMAT_NONE;
+   const unsigned cpp = util_format_get_blocksize(s->base.format);
+   if (cpp != util_format_get_blocksize(d->base.format) ||
+       util_format_is_compressed(s->base.format) || util_format_is_compressed(d->base.format) ||
+       util_format_is_depth_or_stencil(s->base.format) || util_format_is_depth_or_stencil(d->base.format))
+      return PIPE_FORMAT_NONE;
+   /* The bits of a texel, whatever they mean: channels of up to 16 bits are
+    * exact in the 32-bit floats of the sampler and the shader. */
+   switch (cpp) {
+   case 1: return PIPE_FORMAT_R8_UNORM;
+   case 2: return PIPE_FORMAT_R8G8_UNORM;
+   case 4: return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 8: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   /* Nothing computes with the floats on their way: NaN and denormals stay. */
+   case 16: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+   default: return PIPE_FORMAT_NONE;
+   }
+}
+
+/*
+ * Copies of a rectangle that a transfer job cannot do, drawn instead of going
+ * through CPU maps: out of a compressed render target (what applications and
+ * DWM draw to), and into the compressed buffers of the desktop. The copy on
+ * the CPU waited for all GPU work, decompressed the source into a temporary
+ * image, and moved the pixels twice: 5 to 15 ms for a CopyResource of a 640x720
+ * render target, 5 to 12 ms for each of the rectangles that DWM carries over
+ * from its last buffer, several for every frame it composes.
+ * Images that are not RGBA8 were worse, 10 ms (R10G10B10A2) to 311 ms
+ * (R16G16B16A16_FLOAT) for 1080p: they are copied as raw texels.
+ *
+ * The scissor limits the draw to the rectangle; the tiles it touches are loaded
+ * first, like for every other draw into the image. Nothing is waited for: a map
+ * of the destination and a present both cover the end of the submission chain.
+ */
+static bool native_copy_drawn(struct pipe_context *ctx, struct native_resource *d, unsigned dst_level,
+                              unsigned dstz, struct native_resource *s, unsigned src_level,
+                              unsigned dstx, unsigned dsty, const struct pipe_box *box)
+{
+   static const struct pipe_rasterizer_state scissored = {
+      .scissor = 1, .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+   };
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   const unsigned src_width = u_minify(s->base.width0, src_level), src_height = u_minify(s->base.height0, src_level);
+   const unsigned dst_width = u_minify(d->base.width0, dst_level), dst_height = u_minify(d->base.height0, dst_level);
+   if (s == d || native_drawn_copy_format(d, s) == PIPE_FORMAT_NONE ||
+       (s->base.target != PIPE_TEXTURE_2D && s->base.target != PIPE_TEXTURE_2D_ARRAY) ||
+       (d->base.target != PIPE_TEXTURE_2D && d->base.target != PIPE_TEXTURE_2D_ARRAY) ||
+       (unsigned)box->z >= s->base.array_size || dstz >= d->base.array_size ||
+       s->base.nr_samples > 1 || d->base.nr_samples > 1 || s->depth_texture || d->depth_texture ||
+       s->share_imported || d->share_imported || box->depth != 1 ||
+       !((d->base.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)) || d->cpu_cached) ||
+       (uint64_t)box->x + box->width > src_width || (uint64_t)box->y + box->height > src_height ||
+       (uint64_t)dstx + box->width > dst_width || (uint64_t)dsty + box->height > dst_height ||
+       !native_ensure_draw_copy(ctx, screen))
+      return false;
+   const bool whole = !d->base.last_level && d->base.array_size == 1 && !dstx && !dsty &&
+                      (unsigned)box->width == dst_width && (unsigned)box->height == dst_height;
+   mtx_lock(&screen->mutex);
+   struct native_context *copy = screen->draw_copy;
+   bool ok = !screen->lost && native_submit_draws_locked(screen) && native_materialize_clear(screen, s) &&
+             (whole || native_materialize_clear(screen, d)) &&
+             !s->write_maps && !d->write_maps && !d->texture_maps && s->bo.handle != d->bo.handle &&
+             !s->deferred_mip_pending && !d->deferred_mip_pending;
+   /* Again: what was queued may have changed how the images are stored. */
+   const enum pipe_format format = ok ? native_drawn_copy_format(d, s) : PIPE_FORMAT_NONE;
+   ok = format != PIPE_FORMAT_NONE;
+   if (ok) {
+      const struct pipe_sampler_state sampler = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST, .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      struct pipe_sampler_view view = {
+         .texture = &s->base, .format = format, .target = PIPE_TEXTURE_2D,
+         .u.tex = {.first_level = src_level, .last_level = src_level, .first_layer = box->z, .last_layer = box->z},
+         .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      copy->color[0] = &d->base;
+      copy->color_slice[0] = (struct native_color_slice){.format = format, .level = dst_level, .layer = dstz};
+      /* The view is at the same place as that of the last copy. */
+      copy->frag_tex_cache_valid = 0;
+      copy->rasterizer = &scissored;
+      copy->scissor = (struct pipe_scissor_state){
+         .minx = dstx, .miny = dsty, .maxx = dstx + box->width, .maxy = dsty + box->height,
+      };
+      /* The source as a whole, moved so that the rectangle lands on its place. */
+      copy->has_viewport = true;
+      copy->viewport = (struct pipe_viewport_state){
+         .scale = {src_width * 0.5f, src_height * 0.5f, 1},
+         .translate = {src_width * 0.5f + (float)dstx - (float)box->x,
+                       src_height * 0.5f + (float)dsty - (float)box->y, 0},
+      };
+      copy->fragment_samplers = (struct native_sampler_bindings){ .samplers = {&sampler}, .textures = {&view} };
+      /* Nothing of the old contents is left: they need not be loaded. */
+      if (whole)
+         d->pristine_clear = true;
+      ok = native_draw_locked(screen, copy, NULL, &(struct pipe_draw_start_count_bias){.count = 3},
+                              PVR_NATIVE_TRI_LIST, NULL, NULL, 0, 0, 0, 0) &&
+           native_submit_draws_locked(screen);
+      copy->color[0] = NULL;
+      copy->color_slice[0] = (struct native_color_slice){0};
+      copy->rasterizer = NULL;
+      copy->has_viewport = false;
+      copy->viewport = (struct pipe_viewport_state){0};
+      copy->fragment_samplers = (struct native_sampler_bindings){0};
+      if (ok)
+         d->gpu_accessed = true;
+   }
+   mtx_unlock(&screen->mutex);
+   static int32_t outcomes[2];
+   const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
+   if (n <= 2 || !(n & 1023))
+      fprintf(stderr, "PowerVR native copy of %dx%d from or to a compressed image: %s (#%d)\n",
+              box->width, box->height, ok ? "drawn" : "refused", n);
+   return ok;
+}
+
+/*
+ * A copy of a whole depth image, into another one or into a colour image of
+ * the same texel size. The hardware copies the stored bits as a colour image,
+ * the way native_make_depth_plain_locked does. The copy on the CPU waited for
+ * all GPU work and moved every texel through write-combined mappings: 41 ms
+ * for 1080p of D24S8.
+ */
+static bool native_copy_depth_gpu(struct pipe_context *ctx, struct native_resource *d, unsigned dst_level,
+                                  unsigned dstx, unsigned dsty, unsigned dstz, struct native_resource *s,
+                                  unsigned src_level, const struct pipe_box *box)
+{
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   const enum pipe_format format = s->base.format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R16_UNORM :
+                                   s->base.format == PIPE_FORMAT_Z32_FLOAT ? PIPE_FORMAT_R32_FLOAT :
+                                   s->base.format == PIPE_FORMAT_Z24X8_UNORM ||
+                                   s->base.format == PIPE_FORMAT_Z24_UNORM_S8_UINT ? PIPE_FORMAT_R8G8B8A8_UNORM :
+                                   PIPE_FORMAT_NONE;
+   const bool depth = util_format_is_depth_or_stencil(d->base.format);
+   const unsigned external = PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
+   const unsigned width = s->base.width0, height = s->base.height0;
+   if (format == PIPE_FORMAT_NONE || s == d || src_level || dst_level || dstx || dsty || box->x || box->y ||
+       (depth ? d->base.format != s->base.format :
+                util_format_is_compressed(d->base.format) ||
+                util_format_get_blocksize(d->base.format) != util_format_get_blocksize(format)) ||
+       (s->base.target != PIPE_TEXTURE_2D && s->base.target != PIPE_TEXTURE_2D_ARRAY) ||
+       (d->base.target != PIPE_TEXTURE_2D && d->base.target != PIPE_TEXTURE_2D_ARRAY) ||
+       s->base.last_level || d->base.last_level || s->base.nr_samples > 1 || d->base.nr_samples > 1 ||
+       ((s->base.bind | d->base.bind) & external) || s->share_imported || d->share_imported ||
+       d->base.width0 != width || d->base.height0 != height || (unsigned)box->width != width ||
+       (unsigned)box->height != height || box->depth != 1 ||
+       (unsigned)box->z >= s->base.array_size || dstz >= d->base.array_size ||
+       /* Smaller depth images are not stored as colour images are (native_zs_side). */
+       MIN2(width, height) <= 16)
+      return false;
+   mtx_lock(&screen->mutex);
+   struct native_depth_slice *from = native_depth_slice(s, 0, box->z);
+   struct native_depth_slice *to = depth ? native_depth_slice(d, 0, dstz) : NULL;
+   bool ok = !screen->lost && native_submit_draws_locked(screen) && !from->shadow_offset &&
+             !(to && to->shadow_offset) && !s->texture_maps && !s->write_maps && !d->texture_maps && !d->write_maps &&
+             native_ensure_bo_locked(screen, s) && native_ensure_bo_locked(screen, d) &&
+             native_resolve_depth_slice(screen, s, 0, box->z);
+   /* A colour image has to be stored plainly, and to hold what it was cleared
+    * to if other layers of it stay. */
+   ok = ok && (depth || ((d->base.array_size == 1 || native_materialize_clear(screen, d)) &&
+                         !d->compression_header && !d->scanout_fbc && !d->deferred_mip_pending));
+   if (ok) {
+      struct native_resource view = *d;
+      view.base.format = format;
+      view.depth_compressed = false;
+      view.depth_header = 0;
+      view.pending_clear = view.pristine_clear = false;
+      view.cpu_shadow = NULL;
+      const struct pipe_box source = { .z = box->z, .width = (int)width, .height = (int)height, .depth = 1 };
+      const struct pipe_box target = { .z = (int)dstz, .width = (int)width, .height = (int)height, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &view, s, &source, &target, &target, false, false, false,
+                                        format, format, NULL);
+   }
+   if (ok) {
+      if (to) {
+         /* All of it is new, as after a full clear. */
+         d->depth_compressed = false;
+         to->pending_clear = to->pending_stencil_clear = false;
+         to->valid = true;
+         if (pvr_native_zs_packed(d->base.format))
+            to->stencil_valid = true;
+         to->stored_revision = 0;
+      } else {
+         d->pending_clear = d->pristine_clear = false;
+      }
+      d->revision = ++screen->resource_revision;
+      d->gpu_accessed = true;
+      d->cpu_clean_bo = 0;
+   }
+   mtx_unlock(&screen->mutex);
+   static int32_t outcomes[2];
+   const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
+   if (n <= 2 || !(n & 1023))
+      fprintf(stderr, "PowerVR native copy of a %ux%u depth image: %s (#%d)\n",
+              width, height, ok ? "on the GPU" : "refused", n);
+   return ok;
+}
+
+/*
+ * Copies of a rectangle between two linear 32-bit images where the destination
+ * is one that others see (a swap chain buffer, a shared surface). Every partial
+ * present of a flip-model swap chain is such a copy: the runtime or the
+ * application carries what did not change over from the last buffer. The
+ * transfer job takes no external destination as such, and the copy on the CPU
+ * waited for all GPU work first and then moved the pixels through
+ * write-combined mappings: 5 ms for four rows of a 1080p buffer, 9 to 12 ms for
+ * all of it, on the thread that draws.
+ *
+ * Copied through plain views of the same pages, and not waited for: a present
+ * covers the end of the submission chain, whether that is a render or a copy,
+ * as it does for draws. Imported images keep the old path, their pages belong
+ * to another device's chain.
+ */
+static bool native_copy_external_gpu(struct pipe_context *ctx, struct pipe_resource *dst, unsigned dst_level,
+                                     unsigned dstx, unsigned dsty, unsigned dstz, struct pipe_resource *src,
+                                     unsigned src_level, const struct pipe_box *source)
+{
+   struct native_resource *s = (struct native_resource *)src, *d = (struct native_resource *)dst;
+   const unsigned external = PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
+   if (!(dst->bind & external) || s == d || src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
+       src_level || dst_level || src->last_level || dst->last_level || dstz || source->z || source->depth != 1 ||
+       util_format_get_blocksize(src->format) != 4 || util_format_get_blocksize(dst->format) != 4 ||
+       util_format_is_compressed(src->format) || util_format_is_compressed(dst->format) ||
+       util_format_is_depth_or_stencil(src->format) || util_format_is_depth_or_stencil(dst->format) ||
+       src->nr_samples > 1 || dst->nr_samples > 1 || s->share_imported || d->share_imported ||
+       s->cpu_cached || d->cpu_cached || s->depth_texture || d->depth_texture ||
+       (uint64_t)source->x + source->width > src->width0 || (uint64_t)source->y + source->height > src->height0 ||
+       (uint64_t)dstx + source->width > dst->width0 || (uint64_t)dsty + source->height > dst->height0)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   static const unsigned char identity[4] = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+   mtx_lock(&screen->mutex);
+   /* What is queued may still change the layout or carry out a clear. */
+   bool ok = !screen->lost && native_submit_draws_locked(screen) &&
+             native_materialize_clear(screen, s) && native_materialize_clear(screen, d) &&
+             s->bo.handle && d->bo.handle && s->bo.handle != d->bo.handle &&
+             !s->twiddled && !d->twiddled && !s->compression_header && !d->compression_header &&
+             !s->scanout_fbc && !d->scanout_fbc && s->stride && d->stride && !((s->stride | d->stride) & 63) &&
+             !s->write_maps && !d->write_maps && !d->texture_maps;
+   if (ok) {
+      struct native_resource sv = native_buffer_view(s, 0, src->width0, src->height0, s->stride);
+      struct native_resource dv = native_buffer_view(d, 0, dst->width0, dst->height0, d->stride);
+      const struct pipe_box from = { .x = source->x, .y = source->y, .width = source->width,
+                                     .height = source->height, .depth = 1 };
+      const struct pipe_box to = { .x = (int)dstx, .y = (int)dsty, .width = source->width,
+                                   .height = source->height, .depth = 1 };
+      ok = !native_transfer_copy_locked(screen, &dv, &sv, &from, &to, &to, false, false, false,
+                                        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, identity);
+   }
+   if (ok) {
+      /* As the write of a draw, which the views do not record. */
+      d->gpu_accessed = true;
+      d->pristine_clear = false;
+      if (native_tracks_uploaded_alpha(d))
+         native_record_alpha_write(screen, d, 1, 0);
+      else
+         d->revision = ++screen->resource_revision;
+#ifdef HAVE_POWERVR
+      screen->unpublished_writes |= d->shared != NULL;
+#endif
+   }
+   mtx_unlock(&screen->mutex);
+   static int32_t outcomes[2];
+   const int32_t n = p_atomic_inc_return(&outcomes[ok ? 0 : 1]);
+   if (n <= 2 || !(n & 1023))
+      fprintf(stderr, "PowerVR native copy of %dx%d into an external linear image on the GPU: %s (#%d)\n",
+              source->width, source->height, ok ? "queued" : "refused", n);
+   return ok;
+}
+#endif
 
 static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_resource *dst,
                                          unsigned dst_level, unsigned dstx, unsigned dsty, unsigned dstz,
@@ -6670,8 +7210,8 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
        !native_owns_resource(ctx->screen, src) || !native_owns_resource(ctx->screen, dst))
       return;
    native_const_shadow_flush((struct native_resource *)src);
-   native_sync_cpu_cached(ctx->screen, src);
-   native_sync_cpu_cached(ctx->screen, dst);
+   native_sync_cpu_written(ctx->screen, src);
+   native_sync_cpu_written(ctx->screen, dst);
    unsigned cpp = buffer ? 1 : util_format_get_blocksize(src->format);
    struct pipe_box target = {
       .x = (int)dstx, .y = (int)dsty, .z = (int)dstz,
@@ -6708,10 +7248,26 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
       rows = nblocksy;
       bytes = (size_t)nblocksx * cpp;
    }
-   if (!buffer && src->format == dst->format && native_blit_rgba8(src->format)) {
+#ifdef _WIN32
+   if (!buffer &&
+       (native_copy_drawn(ctx, (struct native_resource *)dst, dst_level, dstz, (struct native_resource *)src,
+                          src_level, dstx, dsty, source) ||
+        native_copy_depth_gpu(ctx, (struct native_resource *)dst, dst_level, dstx, dsty, dstz,
+                              (struct native_resource *)src, src_level, source) ||
+        native_copy_external_gpu(ctx, dst, dst_level, dstx, dsty, dstz, src, src_level, source)))
+      return;
+#endif
+   /* A read-back into a cached staging image (Windows) also takes the formats that differ from
+    * RGBA8 only in what the fourth byte or the values mean: Direct3D 9 back buffers are
+    * B8G8R8X8, and the copy on the CPU went through a temporary image (12 ms for 1080p). */
+   const enum pipe_format copy_format = util_format_linear(src->format);
+   const bool readback_format = !buffer && ((struct native_resource *)dst)->cpu_cached &&
+      (native_blit_rgba8(copy_format) || copy_format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+       copy_format == PIPE_FORMAT_R8G8B8X8_UNORM);
+   if (!buffer && src->format == dst->format && (native_blit_rgba8(src->format) || readback_format)) {
       const struct pipe_blit_info blit = {
-         .src = {.resource = src, .level = src_level, .box = *source, .format = src->format},
-         .dst = {.resource = dst, .level = dst_level, .box = target, .format = dst->format},
+         .src = {.resource = src, .level = src_level, .box = *source, .format = copy_format},
+         .dst = {.resource = dst, .level = dst_level, .box = target, .format = copy_format},
          .mask = PIPE_MASK_RGBA, .filter = PIPE_TEX_FILTER_NEAREST,
       };
 #ifdef _WIN32
@@ -6741,7 +7297,9 @@ static void native_resource_copy_region(struct pipe_context *ctx, struct pipe_re
           * which the draw is the small part. Draw into the staging image
           * itself. */
          static int32_t draws[2];
-         const bool drawn = native_try_copy_color(ctx, dst, src);
+         const bool drawn = copy_format != src->format ?
+            native_copy_color_region((struct native_screen *)ctx->screen, (struct native_resource *)dst, image, source) :
+            native_try_copy_color(ctx, dst, src);
          const int32_t n = p_atomic_inc_return(&draws[drawn]);
          if (n <= 4 || !(n & 1023))
             fprintf(stderr, "PowerVR native copy of a compressed image into a cached staging image: %s (#%d), "
@@ -6942,7 +7500,7 @@ static bool native_wait_copy_slot(struct native_screen *screen, unsigned slot)
    if (!screen->copy_slots[slot].pending)
       return true;
    if (native_wait_transfer_sync(screen, screen->copy_slots[slot].sync)) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return false;
    }
    if (!screen->timestamp_tail && screen->copy_is_tail && slot == native_last_copy_slot(screen))
@@ -7252,7 +7810,7 @@ static int native_transfer_copy_locked(struct native_screen *screen, struct nati
    };
    int ret = native_submit_transfer_job(screen, &job);
    if (ret) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return -EIO;
    }
 
@@ -7311,12 +7869,134 @@ static bool native_copy_color_region(struct native_screen *screen, struct native
    return copied;
 }
 
+/* A rectangle of an imported linear surface: rows seen as BGRA8 texels, which
+ * copies every format bit for bit. The rectangle starts on 64 bytes, as the
+ * address of a render target does, and ends on a whole texel; what the caller
+ * did not map of it is read first. */
+static struct pipe_box native_import_rows(const struct native_resource *image, const struct pipe_box *box,
+                                          uint64_t *offset, unsigned *skip)
+{
+   const unsigned cpp = util_format_get_blocksize(image->base.format);
+   const unsigned first = box->x * cpp, start = first & ~63u;
+   *offset = (uint64_t)box->y * image->stride + start;
+   *skip = first - start;
+   return (struct pipe_box){
+      .width = DIV_ROUND_UP((box->x + box->width) * cpp - start, 4), .height = box->height, .depth = 1,
+   };
+}
+
+static bool native_transfer_import_region(struct pipe_context *ctx, struct native_transfer *map,
+                                          struct native_resource *image, const struct pipe_box *box, bool write)
+{
+   static const unsigned char identity[4] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
+   const enum pipe_format raw = PIPE_FORMAT_B8G8R8A8_UNORM;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *staging = (struct native_resource *)map->staging;
+   const struct pipe_box *mapped = &map->base.box;
+   const unsigned cpp = util_format_get_blocksize(image->base.format);
+   const size_t bytes = (size_t)box->width * cpp;
+   uint64_t offset;
+   unsigned skip;
+   const struct pipe_box rows = native_import_rows(image, box, &offset, &skip);
+   uint8_t *cpu = (uint8_t *)map->linear + (size_t)(box->y - mapped->y) * map->base.stride +
+                  (size_t)(box->x - mapped->x) * cpp;
+   uint8_t *pixels = (uint8_t *)staging->bo.map + skip;
+
+   mtx_lock(&screen->mutex);
+   bool ok = native_finish_draws_locked(screen) && native_materialize_clear(screen, image);
+   struct native_resource view = native_buffer_view(image, offset, rows.width, rows.height, image->stride);
+   if (ok && (!write || skip || (skip + bytes) & 3))
+      ok = !native_transfer_copy_locked(screen, staging, &view, &rows, &rows, &rows, false, false, false,
+                                        raw, raw, identity) &&
+           native_finish_draws_locked(screen);
+   mtx_unlock(&screen->mutex);
+   if (ok && !write)
+      native_sync_cpu_cached(ctx->screen, &staging->base);
+   for (int row = 0; ok && row < box->height; row++) {
+      uint8_t *staging_row = pixels + (size_t)row * staging->stride;
+      uint8_t *cpu_row = cpu + (size_t)row * map->base.stride;
+      memcpy(write ? staging_row : cpu_row, write ? cpu_row : staging_row, bytes);
+   }
+   if (ok && write) {
+      mtx_lock(&screen->mutex);
+      ok = !native_transfer_copy_locked(screen, &view, staging, &rows, &rows, &rows, false, false, false,
+                                        raw, raw, identity) &&
+           native_finish_draws_locked(screen);
+      image->gpu_accessed = true;
+      image->pristine_clear = false;
+      if (native_tracks_uploaded_alpha(image))
+         native_record_alpha_write(screen, image, 1, 0);
+      else
+         image->revision = ++screen->resource_revision;
+      mtx_unlock(&screen->mutex);
+   }
+   if (!ok) {
+      static int32_t failed;
+      const int32_t n = p_atomic_inc_return(&failed);
+      if (n <= 4 || !(n & 1023))
+         fprintf(stderr, "PowerVR native CPU %s of an imported surface failed (#%d), %s, %dx%d\n",
+                 write ? "write" : "read", n, util_format_name(image->base.format), box->width, box->height);
+   }
+   return ok;
+}
+
+static void *native_map_import(struct pipe_context *ctx, struct native_resource *res, unsigned usage,
+                               const struct pipe_box *box, struct pipe_transfer **out_transfer)
+{
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   const enum pipe_format format = res->base.format;
+   struct pipe_box rows;
+   if (res->compression_header) {
+      const enum pipe_format plain = util_format_linear(format);
+      if (!native_blit_rgba8(plain) && plain != PIPE_FORMAT_R8G8B8X8_UNORM && plain != PIPE_FORMAT_B8G8R8X8_UNORM)
+         return NULL;
+      rows = native_staging_tiles(&res->base, box);
+   } else {
+      uint64_t offset;
+      unsigned skip;
+      rows = native_import_rows(res, box, &offset, &skip);
+   }
+   if (rows.width > 8192 || rows.height > 8192)
+      return NULL;
+   const struct pipe_resource temp = {
+      .target = PIPE_TEXTURE_2D, .format = res->compression_header ? format : PIPE_FORMAT_B8G8R8A8_UNORM,
+      .width0 = rows.width, .height0 = rows.height, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR,
+      .usage = usage & PIPE_MAP_WRITE ? PIPE_USAGE_DEFAULT : PIPE_USAGE_STAGING,
+   };
+   struct native_transfer *mapping = calloc(1, sizeof(*mapping));
+   if (!mapping)
+      return NULL;
+   struct pipe_transfer *transfer = &mapping->base;
+   transfer->usage = usage;
+   transfer->box = *box;
+   transfer->stride = box->width * util_format_get_blocksize(format);
+   transfer->layer_stride = (uintptr_t)transfer->stride * box->height;
+   mapping->regional_fbc = true;
+   mapping->staging = native_resource_create(ctx->screen, &temp);
+   mapping->linear = native_alloc_linear_staging(screen, transfer->layer_stride);
+   const bool preserve = (usage & PIPE_MAP_READ) ||
+                         !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE));
+   if (!mapping->staging || !((struct native_resource *)mapping->staging)->bo.map || !mapping->linear ||
+       (preserve && !native_transfer_fbc_region(ctx, mapping, res, box, false))) {
+      pipe_resource_reference(&mapping->staging, NULL);
+      native_free_linear_staging(screen, mapping->linear);
+      free(mapping);
+      return NULL;
+   }
+   pipe_resource_reference(&transfer->resource, &res->base);
+   *out_transfer = transfer;
+   return mapping->linear;
+}
+
 /* Keep the resource's GPU address and FBC layout stable across CPU maps.
  * Read fresh edge pixels at writeback, under the same lock as the store. Two
  * disjoint maps or explicit flushes may touch the same compression block. */
 static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_transfer *map,
                                        struct native_resource *image, const struct pipe_box *box, bool write)
 {
+   if (native_gpu_only(image) && !image->compression_header)
+      return native_transfer_import_region(ctx, map, image, box, write);
    struct native_screen *screen = (struct native_screen *)ctx->screen;
    struct native_resource *staging = (struct native_resource *)map->staging;
    struct pipe_box tiles = native_staging_tiles(&image->base, box);
@@ -7351,7 +8031,7 @@ static bool native_transfer_fbc_region(struct pipe_context *ctx, struct native_t
               native_finish_draws_locked(screen);
    }
    if (!ok && write)
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
    mtx_unlock(&screen->mutex);
    return ok;
 }
@@ -7949,13 +8629,22 @@ finish:
    return ready;
 }
 
+static bool native_get_query_result(struct pipe_context *base, struct pipe_query *q, bool wait,
+                                    union pipe_query_result *result);
+
 static bool native_render_condition_passes(const struct native_context *ctx)
 {
    /* EndQuery waits for the final render before marking the counter ready.
     * A whole-query predicate is valid for the by-region modes as well. */
    const struct native_query *query = ctx->render_predicate;
-   return !query || !query->complete ||
-          (query->samples != 0) != ctx->render_predicate_inverted;
+   if (!query || !query->complete)
+      return true;
+   if (query->generated) {
+      union pipe_query_result result;
+      return !native_get_query_result((struct pipe_context *)&ctx->base, (struct pipe_query *)query, true, &result) ||
+             result.b != ctx->render_predicate_inverted;
+   }
+   return (query->samples != 0) != ctx->render_predicate_inverted;
 }
 
 static void native_blit(struct pipe_context *ctx, const struct pipe_blit_info *blit)
@@ -7991,7 +8680,7 @@ static void native_blit(struct pipe_context *ctx, const struct pipe_blit_info *b
       return;
    struct native_screen *screen = (struct native_screen *)ctx->screen;
    mtx_lock(&screen->mutex);
-   screen->lost = true;
+   native_set_lost(screen, __LINE__);
    mtx_unlock(&screen->mutex);
    fprintf(stderr, "PowerVR native blit rejected: %s/%s %ux%u samples %u target %u layer %d -> "
            "%s/%s %ux%u samples %u target %u layer %d mask %x swizzle %u\n",
@@ -8027,7 +8716,7 @@ static void native_mipmap_morton_rgba8(const uint32_t *src, uint32_t *dst,
    for (unsigned y = 0; y < tiled_height; y += tile) {
       for (unsigned x = 0; x < tiled_width; x += tile) {
          unsigned index = native_twiddled_index(x, y, side);
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
          for (unsigned i = index; i < index + tile * tile; i += 4) {
             uint32x4x4_t quad = vld4q_u32(src + i * 4);
             uint8x16_t a = vreinterpretq_u8_u32(quad.val[0]);
@@ -8274,11 +8963,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
             break;
          gpu_last = level;
       }
-      bool try_cdm_mip = !debug_get_bool_option("PVR_NATIVE_NO_CDM_MIP", false);
-#ifdef _WIN32
-      if (pvr_native_os_switch("nocdmmip"))
-         try_cdm_mip = false;
-#endif
+      bool try_cdm_mip = debug_get_bool_option("PVR_NATIVE_CDM_MIP", true);
       if (try_cdm_mip && !res->compression_header && !res->texture_maps &&
           native_blit_rgba8(format) && first_layer == 0 && last_layer == 0) {
          /* Hybrid split: TPU+PBE TQ3D is 2x faster on large (>256x256) L0->L1/L2
@@ -8296,7 +8981,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
              native_prepare_mip_cdm(screen)) {
             int head_ret = 0;
             if (split > base)
-               head_ret = native_transfer_mips_locked(screen, res, base, split, split, NULL);
+               head_ret = native_transfer_mips_locked(screen, res, base, split, split, NULL, true);
             if (!head_ret)
                cdm_ret = native_cdm_mips_locked(screen, res, split, last);
             else if (head_ret != -ENOTSUP)
@@ -8304,7 +8989,7 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
          }
          if (cdm_ret != -ENOTSUP) {
             if (cdm_ret)
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
             native_record_alpha_mips(screen, res, base, last, !cdm_ret);
             res->pristine_clear = false;
          }
@@ -8342,10 +9027,10 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
                return false;
             }
          }
-         int transfer = native_transfer_mips_locked(screen, res, base, last, transfer_last, NULL);
+         int transfer = native_transfer_mips_locked(screen, res, base, last, transfer_last, NULL, false);
          if (transfer != -ENOTSUP) {
             if (transfer)
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
             bool bounded = !transfer && !base && res->mip_base_revision == res->revision;
             native_record_alpha_mips(screen, res, base, last, !transfer);
             if (bounded) {
@@ -8404,6 +9089,36 @@ static bool native_generate_mipmap(struct pipe_context *ctx, struct pipe_resourc
    return true;
 }
 
+/* A view that takes the texels of an image for those of another colour format
+ * of the same size: what Direct3D's TYPELESS images are made for. */
+static bool native_alias_format(enum pipe_format view, enum pipe_format image)
+{
+   if (view == image || util_format_linear(view) == util_format_linear(image))
+      return false;
+   const struct util_format_description *a = util_format_description(view);
+   const struct util_format_description *b = util_format_description(image);
+   return a->block.bits == b->block.bits &&
+          a->block.width == 1 && a->block.height == 1 && b->block.width == 1 && b->block.height == 1 &&
+          (a->colorspace == UTIL_FORMAT_COLORSPACE_RGB || a->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) &&
+          (b->colorspace == UTIL_FORMAT_COLORSPACE_RGB || b->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
+}
+
+/* Compressed storage only makes sense in the image's own format: from the
+ * first such view on, the image is a plain one. Not under the screen lock. */
+static bool native_allow_alias(struct pipe_context *ctx, struct native_resource *res)
+{
+   if (res->aliased)
+      return true;
+   if (!native_compute_decompress(ctx, res))
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   mtx_lock(&screen->mutex);
+   res->compress_on_clear = false;
+   res->aliased = true;
+   mtx_unlock(&screen->mutex);
+   return true;
+}
+
 static bool native_color_attachment_supported(struct pipe_screen *screen,
                                                const struct pipe_framebuffer_state *fb,
                                                const struct pipe_surface *surface)
@@ -8422,7 +9137,10 @@ static bool native_color_attachment_supported(struct pipe_screen *screen,
    return color && native_owns_resource(screen, color) &&
           (color->bind & PIPE_BIND_RENDER_TARGET) &&
           pvr_native_render_format_supported(surface->format) &&
-          (surface->format == color->format || surface->format == util_format_linear(color->format)) &&
+          /* Either may be the sRGB format of the other: Direct3D draws to sRGB
+           * views of UNORM and TYPELESS images. */
+          (util_format_linear(surface->format) == util_format_linear(color->format) ||
+           native_alias_format(surface->format, color->format)) &&
           surface->level <= color->last_level &&
           surface->first_layer <= surface->last_layer &&
           surface->last_layer < util_num_layers(color, surface->level) &&
@@ -8456,7 +9174,8 @@ static void native_set_framebuffer(struct pipe_context *base, const struct pipe_
                  c0->nr_samples == prev_c0->nr_samples &&
                  c0->nr_storage_samples == prev_c0->nr_storage_samples &&
                  c0->last_level == prev_c0->last_level &&
-                 s0->format == ps0->format && s0->level == ps0->level &&
+                 s0->format == ps0->format && !native_alias_format(s0->format, c0->format) &&
+                 s0->level == ps0->level &&
                  s0->first_layer == ps0->layer && s0->last_layer == ps0->layer &&
                  !s0->nr_samples && !ps0->samples)) {
          if (c0 == prev_c0)
@@ -8508,7 +9227,9 @@ static void native_set_framebuffer(struct pipe_context *base, const struct pipe_
       const struct pipe_surface *surface = &fb->cbufs[i];
       if (!surface->texture)
          continue;
-      supported = native_color_attachment_supported(base->screen, fb, surface);
+      supported = native_color_attachment_supported(base->screen, fb, surface) &&
+                  (!native_alias_format(surface->format, surface->texture->format) ||
+                   native_allow_alias(base, (struct native_resource *)surface->texture));
       if (!supported)
          break;
       colors[i] = surface->texture;
@@ -8604,6 +9325,7 @@ static void native_set_framebuffer(struct pipe_context *base, const struct pipe_
 
 static ATTRIBUTE_NOINLINE int native_clear_locked(struct native_screen *screen, struct native_resource *color,
                                struct native_color_slice slice, const uint32_t *rgba,
+                               unsigned clear_x, unsigned clear_y,
                                unsigned clear_width, unsigned clear_height)
 {
    if (color->cpu_shadow)
@@ -8626,7 +9348,7 @@ static ATTRIBUTE_NOINLINE int native_clear_locked(struct native_screen *screen, 
          return -EIO;
       struct native_copy_transfer_data *data = (struct native_copy_transfer_data *)screen->copy_pds.map + slot;
       const unsigned pds_offset = copy_program_offset + slot * sizeof(*data);
-      if (!pvr_native_encode_clear(stream, data->eot, &surface, rgba, 0, 0, clear_width, clear_height,
+      if (!pvr_native_encode_clear(stream, data->eot, &surface, rgba, clear_x, clear_y, clear_width, clear_height,
                                    pds_offset + offsetof(struct native_copy_transfer_data, eot),
                                    program_offset, program_offset))
          return -EINVAL;
@@ -8660,7 +9382,7 @@ static ATTRIBUTE_NOINLINE int native_clear_locked(struct native_screen *screen, 
    if (!native_finish_draws_locked(screen))
       return -EIO;
    uint32_t *eot_data = (uint32_t *)((uint8_t *)screen->pds.map + data_offset);
-   if (!pvr_native_encode_clear(stream, eot_data, &surface, rgba, 0, 0, clear_width, clear_height,
+   if (!pvr_native_encode_clear(stream, eot_data, &surface, rgba, clear_x, clear_y, clear_width, clear_height,
                                 program_offset + data_offset, program_offset, program_offset))
       return -EINVAL;
 
@@ -8744,7 +9466,7 @@ static bool native_materialize_clear_locked(struct native_screen *screen,
    if (target->snapshot_copy)
       target->snapshot_copy->storage_revision = 0;
    screen->lost = native_clear_locked(screen, target, (struct native_color_slice){0},
-                                     target->clear_color, target->base.width0, target->base.height0) != 0;
+                                     target->clear_color, 0, 0, target->base.width0, target->base.height0) != 0;
    target->pending_clear = false;
    if (target->base.last_level)
       target->pristine_clear = false;
@@ -8857,7 +9579,7 @@ static void native_fence_server_sync(struct pipe_context *base, struct pipe_fenc
 
    if (!native_fence_finish(base->screen, base, fence, OS_TIMEOUT_INFINITE)) {
       mtx_lock(&screen->mutex);
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       mtx_unlock(&screen->mutex);
    }
 }
@@ -9166,8 +9888,10 @@ static void native_render_fini(struct native_screen *screen)
    render->last_crop_target = NULL;
    render->last_crop_primary = NULL;
    render->allocated_targets = 0;
-   pvr_native_rt_destroy(fd, vm, &render->overlap_target.rt);
-   pvr_native_rt_destroy(fd, vm, &render->crop_overlap_target.rt);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->overlap_targets); i++)
+      pvr_native_rt_destroy(fd, vm, &render->overlap_targets[i].rt);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->crop_overlap_targets); i++)
+      pvr_native_rt_destroy(fd, vm, &render->crop_overlap_targets[i].rt);
    pvr_native_free_list_destroy(fd, vm, &render->global);
    for (unsigned i = 0; i < ARRAY_SIZE(render->slots); i++) {
       const struct native_render_slot *slot = &render->slots[i];
@@ -9260,6 +9984,7 @@ static ATTRIBUTE_NOINLINE bool native_render_init(struct native_screen *screen)
                             flags, &render->usc))
       goto fail;
    memset(render->border.map, 0, border_size);
+   render->border_count = render->border_next = 0;
 
    uint64_t next = render->va + commands_size + border_size;
    render->contexts_va = next;
@@ -9428,11 +10153,23 @@ native_overlapping_render_target(struct native_screen *screen,
       return base;
 
    const bool cropped = base->cropped;
-   struct native_render_target *extra = cropped ? &render->crop_overlap_target : &render->overlap_target;
+   struct native_render_target *pool = cropped ? render->crop_overlap_targets : render->overlap_targets;
+   const unsigned pool_count = cropped ? ARRAY_SIZE(render->crop_overlap_targets) : ARRAY_SIZE(render->overlap_targets);
+   const unsigned pool_va_base = cropped ? ARRAY_SIZE(render->overlap_targets) : 0u;
    unsigned *want_w = cropped ? &render->crop_overlap_want_width : &render->overlap_want_width;
    unsigned *want_h = cropped ? &render->crop_overlap_want_height : &render->overlap_want_height;
    unsigned *want_streak = cropped ? &render->crop_overlap_want_streak : &render->overlap_want_streak;
-   if (extra->width != base->width || extra->height != base->height) {
+
+   struct native_render_target *extra = NULL;
+   for (unsigned i = 0; i < pool_count; i++) {
+      if (pool[i].rt.handle && pool[i].width == base->width && pool[i].height == base->height) {
+         extra = &pool[i];
+         extra->last_used = ++render->rt_sequence;
+         break;
+      }
+   }
+
+   if (!extra) {
       if (*want_w == base->width && *want_h == base->height) {
          if (*want_streak < 8)
             (*want_streak)++;
@@ -9442,6 +10179,22 @@ native_overlapping_render_target(struct native_screen *screen,
          *want_streak = 1;
       }
       if (*want_streak >= 8) {
+         unsigned victim = 0;
+         int empty = -1, oldest_idle = -1;
+         native_poll_render_slots_locked(screen);
+         for (unsigned i = 0; i < pool_count; i++) {
+            if (!pool[i].rt.handle) {
+               empty = (int)i;
+               break;
+            }
+            if (pool[i].last_used < pool[victim].last_used)
+               victim = i;
+            if (!native_render_target_busy_locked(render, &pool[i]) &&
+                (oldest_idle < 0 || pool[i].last_used < pool[oldest_idle].last_used))
+               oldest_idle = (int)i;
+         }
+         const unsigned idx = empty >= 0 ? (unsigned)empty : (oldest_idle >= 0 ? (unsigned)oldest_idle : victim);
+         extra = &pool[idx];
          if (extra->rt.handle) {
             /* Drain in-flight renders sharing render->global before destroying
              * and recreating an overlap HWRT dataset on scene size transitions. */
@@ -9453,7 +10206,7 @@ native_overlapping_render_target(struct native_screen *screen,
                return base;
             extra->width = extra->height = 0;
          }
-         uint64_t next = render->rt_start + (ARRAY_SIZE(render->targets) + (cropped ? 1 : 0)) * rt_slot_size;
+         uint64_t next = render->rt_start + (ARRAY_SIZE(render->targets) + pool_va_base + idx) * rt_slot_size;
          uint64_t limit = next + rt_slot_size;
          if (limit <= render->va + render_va_size &&
              !pvr_native_rt_create(screen->fd, screen->vm, &next, limit,
@@ -9462,11 +10215,15 @@ native_overlapping_render_target(struct native_screen *screen,
             extra->width = base->width;
             extra->height = base->height;
             extra->cropped = cropped;
+            extra->last_used = ++render->rt_sequence;
+            *want_streak = 0;
+         } else {
+            extra = NULL;
          }
       }
    }
 
-   if (extra->rt.handle && (base->index & 2) &&
+   if (extra && extra->rt.handle && (base->index & 2) &&
        extra->width == base->width && extra->height == base->height)
       return extra;
 #endif
@@ -9612,6 +10369,58 @@ static void native_free_shader_pair(struct native_shader_pair *pair)
    *pair = (struct native_shader_pair){0};
 }
 
+/* A constant-specialized program that the compiler thread is making. The draws
+ * go on with the program they have, which is always right. */
+struct native_specialize_job {
+   struct util_queue_fence done;
+   struct native_screen *screen;
+   const nir_shader *vs, *fs;
+   const struct native_vertex_elements *elements;
+   struct pipe_blend_state blend;
+   struct pvr_native_color_layout color;
+   struct pipe_poly_stipple stipple;
+   struct pvr_native_sampler_modes sampler_modes;
+   struct pvr_native_shadow_state shadow;
+   struct pvr_native_specialization specialization;
+   unsigned vertex_dwords, fragment_dwords, single_level_filter;
+   int texture_alpha;
+   float fixed_point_size;
+   bool normalized_samples, halfz, default_depth_range, points, flip_point_coord, stippled, promote_ubos, blended;
+   /* What it has to be better than, and which of the variant's programs it becomes. */
+   bool expensive, refined, ok;
+   unsigned fragment_byte_limit;
+   struct native_shader_pair pair;
+};
+
+static void native_run_specialize_job(void *data)
+{
+   struct native_specialize_job *job = data;
+   struct native_screen *screen = job->screen;
+   job->ok = pvr_native_compile_pair(job->screen->compiler, job->vs, job->fs, job->elements->formats,
+                                     job->vertex_dwords, job->fragment_dwords, job->blended ? &job->blend : NULL, &job->color,
+                                     job->texture_alpha, job->normalized_samples, job->sampler_modes,
+                                     job->single_level_filter, &job->shadow, job->halfz,
+                                     job->default_depth_range, job->points, job->flip_point_coord,
+                                     job->fixed_point_size, job->stippled ? &job->stipple : NULL,
+                                     &job->specialization, true, job->promote_ubos, NULL,
+                                     &job->pair.vs, &job->pair.fs, &job->pair.resources);
+   /* The next one can start, also when nobody draws with this one again. */
+   p_atomic_dec(&screen->specialize_jobs);
+}
+
+/* Before the variant or a state it was made from goes away. */
+static void native_cancel_specialize_job(struct native_shader_variant *variant)
+{
+   struct native_specialize_job *job = variant->specializing;
+   if (!job)
+      return;
+   util_queue_fence_wait(&job->done);
+   util_queue_fence_destroy(&job->done);
+   native_free_shader_pair(&job->pair);
+   variant->specializing = NULL;
+   free(job);
+}
+
 static void native_free_mesh_pairs(struct native_shader_variant *variant)
 {
    native_free_shader_pair(&variant->varying_pair);
@@ -9679,6 +10488,7 @@ static void native_discard_shader_variants(struct native_context *ctx, const voi
       struct native_shader_variant *variant = ctx->variants[i];
       if (!state || state == variant->vs || state == variant->gs || state == variant->fs ||
           state == variant->elements || state == variant->blend) {
+         native_cancel_specialize_job(variant);
          native_free_shader_pair(&variant->compiled);
          native_free_mesh_pairs(variant);
          variant->mesh_parent = NULL;
@@ -9816,6 +10626,7 @@ static void native_set_stream_output_targets(struct pipe_context *base, unsigned
 
    ctx->xfb_count = count;
    ctx->xfb_vertices = mode == MESA_PRIM_POINTS ? 1 : mode == MESA_PRIM_LINES ? 2 : 3;
+   ctx->xfb_any_mode = mode == MESA_PRIM_UNKNOWN;
 }
 
 static uint32_t native_stream_output_offset(struct pipe_stream_output_target *target)
@@ -10192,6 +11003,13 @@ static void native_delete_shader(struct pipe_context *base, void *shader)
       native_bind_tcs(base, NULL);
    if (ctx->tes == shader)
       native_bind_tes(base, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->generated_gs); i++) {
+      if (shader && ctx->generated_gs[i].key.from == shader) {
+         nir_shader *gs = ctx->generated_gs[i].gs;
+         memset(&ctx->generated_gs[i], 0, sizeof(ctx->generated_gs[i]));
+         native_delete_shader(base, gs);
+      }
+   }
    native_discard_shader_variants(ctx, shader);
    if (ctx->clip_cache) {
       free(ctx->clip_cache);
@@ -10360,29 +11178,32 @@ static void native_set_viewport(struct pipe_context *base, unsigned start, unsig
                                  const struct pipe_viewport_state *viewport)
 {
    struct native_context *ctx = (struct native_context *)base;
-   bool invalid = start || count != 1 ||
+   bool invalid = start || !count || count > PIPE_MAX_VIEWPORTS ||
       viewport->swizzle_x != PIPE_VIEWPORT_SWIZZLE_POSITIVE_X ||
       viewport->swizzle_y != PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y ||
       viewport->swizzle_z != PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z ||
       viewport->swizzle_w != PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
    if (invalid == ctx->invalid_viewport && ctx->has_viewport == !invalid &&
-       (invalid || !memcmp(&ctx->viewport, viewport, sizeof(*viewport))))
+       (invalid || !memcmp(ctx->viewports, viewport, count * sizeof(*viewport))))
       return;
    ctx->draw_generation++;
    ctx->invalid_viewport = invalid;
    ctx->has_viewport = !invalid;
-   if (ctx->has_viewport)
+   if (ctx->has_viewport) {
       ctx->viewport = *viewport;
+      memcpy(ctx->viewports, viewport, count * sizeof(*viewport));
+   }
 }
 
 static void native_set_scissor(struct pipe_context *base, unsigned start, unsigned count,
                                const struct pipe_scissor_state *scissor)
 {
    struct native_context *ctx = (struct native_context *)base;
-   if (!start && count == 1) {
-      if (!memcmp(&ctx->scissor, scissor, sizeof(*scissor)))
+   if (!start && count && count <= PIPE_MAX_VIEWPORTS) {
+      if (!memcmp(ctx->scissors, scissor, count * sizeof(*scissor)))
          return;
       ctx->scissor = *scissor;
+      memcpy(ctx->scissors, scissor, count * sizeof(*scissor));
    }
    ctx->draw_generation++;
 }
@@ -10845,7 +11666,7 @@ static bool native_uniforms_match(const struct pvr_native_constant_stage *stage,
                                   const uint32_t *words, unsigned count)
 {
    unsigned i = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
    /* A block of 16 words matches if every known word is equal. */
    const uint8_t *known = (const uint8_t *)stage->known;
    for (; i + 16 <= count; i += 16) {
@@ -10958,13 +11779,29 @@ static unsigned native_sampler_swizzle(enum pipe_format format, unsigned compone
    return util_format_description(format)->swizzle[component];
 }
 
+/* The descriptor's address is a multiple of 16 bytes. A view may start at any
+ * texel: how many texels it starts after such an address. */
+static unsigned native_texel_buffer_start(enum pipe_format format, unsigned offset)
+{
+   const unsigned cpp = util_format_get_blocksize(format);
+   const unsigned step = native_texel_buffer_alignment / MIN2(cpp & -cpp, native_texel_buffer_alignment);
+   return offset % native_texel_buffer_alignment ? offset / cpp % step : 0;
+}
+
 static unsigned native_texel_buffer_count(const struct pipe_resource *resource,
                                          enum pipe_format format, unsigned offset, unsigned size)
 {
-   if (offset & (native_texel_buffer_alignment - 1) || offset > resource->width0)
+   const unsigned cpp = util_format_get_blocksize(format);
+   if ((offset % cpp && offset % native_texel_buffer_alignment) || offset > resource->width0)
       return 0;
-   unsigned cpp = util_format_get_blocksize(format);
-   return MIN2(MIN2(size, resource->width0 - offset) / cpp, native_texel_buffer_elements);
+   return MIN2(MIN2(size, resource->width0 - offset) / cpp,
+               native_texel_buffer_elements - native_texel_buffer_start(format, offset));
+}
+
+/* PCO_IMAGE_META_BUFFER_ELEMS of a view with that many texels. */
+static uint32_t native_texel_buffer_word(enum pipe_format format, unsigned offset, unsigned count)
+{
+   return count | native_texel_buffer_start(format, offset) << PCO_IMAGE_META_BUFFER_START_SHIFT;
 }
 
 static struct pipe_sampler_view *native_create_sampler_view(struct pipe_context *base,
@@ -10987,17 +11824,23 @@ static struct pipe_sampler_view *native_create_sampler_view(struct pipe_context 
                      templ->format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
                      pvr_native_zs_float(templ->format);
    bool srgb_view = util_format_linear(templ->format) == util_format_linear(texture->format);
+   bool alias_view = !opaque_view && native_alias_format(templ->format, texture->format);
    bool array = native_texture_is_array(texture->target);
-   bool cube_face = texture->target == PIPE_TEXTURE_CUBE && templ->target == PIPE_TEXTURE_2D &&
-                    templ->u.tex.first_layer == templ->u.tex.last_layer;
-   bool valid_layers = array || cube_face ?
+   /* The layers of cubes and arrays of images lie the same way: each can be seen as the others, or one layer of it alone. */
+   bool layered = texture->target == PIPE_TEXTURE_CUBE || texture->target == PIPE_TEXTURE_2D_ARRAY || texture->target == PIPE_TEXTURE_CUBE_ARRAY;
+   const unsigned view_layers = templ->u.tex.last_layer - templ->u.tex.first_layer + 1;
+   bool relayered = texture->target != PIPE_BUFFER && layered && texture->nr_samples <= 1 &&
+                    (templ->target == PIPE_TEXTURE_2D ? view_layers == 1 :
+                     templ->target == PIPE_TEXTURE_CUBE ? view_layers == 6 :
+                     templ->target == PIPE_TEXTURE_CUBE_ARRAY ? view_layers % 6 == 0 : templ->target == PIPE_TEXTURE_2D_ARRAY);
+   bool valid_layers = array || relayered ?
       templ->u.tex.first_layer <= templ->u.tex.last_layer && templ->u.tex.last_layer < texture->array_size :
       !templ->u.tex.first_layer &&
       (templ->u.tex.last_layer == texture->array_size - 1 ||
        (texture->target == PIPE_TEXTURE_3D && templ->u.tex.last_layer == texture->depth0 - 1));
    if (templ->target == PIPE_TEXTURE_CUBE_ARRAY && valid_layers)
-      valid_layers = templ->u.tex.first_layer % 6 == 0 && (templ->u.tex.last_layer + 1) % 6 == 0;
-   if (!native_owns_resource(base->screen, texture) || (templ->target != texture->target && !cube_face))
+      valid_layers = view_layers % 6 == 0;
+   if (!native_owns_resource(base->screen, texture) || (templ->target != texture->target && !relayered))
       return NULL;
    if (texture->target == PIPE_BUFFER) {
       if (pvr_native_tpu_format(templ->format) < 0 ||
@@ -11006,12 +11849,15 @@ static struct pipe_sampler_view *native_create_sampler_view(struct pipe_context 
    } else if ((texture->target != PIPE_TEXTURE_1D && texture->target != PIPE_TEXTURE_2D &&
         texture->target != PIPE_TEXTURE_RECT && texture->target != PIPE_TEXTURE_3D &&
         texture->target != PIPE_TEXTURE_CUBE && !array) ||
-       (!opaque_view && !packed_depth_view && !stencil_view && !srgb_view) ||
+       (!opaque_view && !packed_depth_view && !stencil_view && !srgb_view && !alias_view) ||
        (depth_view || stencil_view ? (!((struct native_resource *)texture)->depth_texture ||
                      !((struct native_resource *)texture)->bo.map) :
                      pvr_native_tpu_format(templ->format) < 0) ||
        templ->is_tex2d_from_buf || templ->u.tex.first_level > templ->u.tex.last_level ||
        templ->u.tex.last_level > texture->last_level || !valid_layers)
+      return NULL;
+   if (alias_view && texture->target != PIPE_BUFFER &&
+       !native_allow_alias(base, (struct native_resource *)texture))
       return NULL;
    struct pipe_sampler_view *view = malloc(sizeof(*view));
    if (!view)
@@ -11084,6 +11930,28 @@ static unsigned native_wrap(unsigned wrap)
    }
 }
 
+/* The entry of the border table for the colour of a sampler. More than 63
+ * colours take turns. */
+static unsigned native_border_index(struct native_context *ctx, struct native_screen *screen,
+                                    const struct pipe_sampler_state *sampler)
+{
+   struct native_render *render = &screen->render;
+   for (unsigned i = 1; i <= render->border_count; i++)
+      if (!memcmp(&render->border_colors[i], &sampler->border_color, sizeof(sampler->border_color)))
+         return i;
+   unsigned index = render->border_count + 1;
+   if (index < ARRAY_SIZE(render->border_colors)) {
+      render->border_count = index;
+   } else {
+      if (!native_finish_draws_locked(screen))
+         return 0;
+      index = 1 + render->border_next++ % (ARRAY_SIZE(render->border_colors) - 1);
+      ctx->draw_generation++;
+   }
+   render->border_colors[index] = sampler->border_color;
+   return index;
+}
+
 static bool native_sampler_border(struct native_screen *screen, const struct pipe_sampler_view *view,
                                   const struct pipe_sampler_state *sampler, unsigned index)
 {
@@ -11129,7 +11997,7 @@ static bool native_sampler_border(struct native_screen *screen, const struct pip
    }
    if (!memcmp(entry, packed, sizeof(packed)))
       return true;
-   /* Earlier draws may still be using this stage and slot's border entry. */
+   /* Earlier draws may still be using this entry. */
    if (!native_finish_draws_locked(screen))
       return false;
    memcpy(entry, packed, sizeof(packed));
@@ -11142,10 +12010,11 @@ static bool native_texel_buffer_state(const struct native_resource *buffer, enum
 {
    if (!count)
       return false;
+   const unsigned start = native_texel_buffer_start(format, offset);
    const struct pvr_native_texture_info info = {
-      .address = buffer->bo.address + offset,
+      .address = buffer->bo.address + offset - start * util_format_get_blocksize(format),
       .format = format,
-      .width = native_texel_buffer_width, .height = DIV_ROUND_UP(count, native_texel_buffer_width),
+      .width = native_texel_buffer_width, .height = DIV_ROUND_UP(start + count, native_texel_buffer_width),
       .pitch = native_texel_buffer_width * util_format_get_blocksize(format),
       .levels = 1, .wrap_s = 2, .wrap_t = 2,
       .swizzle = {swizzle[0], swizzle[1], swizzle[2], swizzle[3]},
@@ -11274,8 +12143,6 @@ static bool native_texture_state(struct native_screen *screen, struct native_con
    if (!sampler ||
        depth_write_hazard ||
        sampler->min_mip_filter > PIPE_TEX_MIPFILTER_NONE ||
-       (sampler->compare_mode && view->format != PIPE_FORMAT_Z16_UNORM &&
-        view->format != PIPE_FORMAT_Z24X8_UNORM && !pvr_native_zs_float(view->format)) ||
        !isfinite(sampler->lod_bias) ||
        sampler->reduction_mode ||
        (sampler->unnormalized_coords && view->target != PIPE_TEXTURE_RECT &&
@@ -11342,7 +12209,16 @@ static bool native_texture_state(struct native_screen *screen, struct native_con
    float lod_limit = base_only ? 0.25f : (float)last;
    float max_lod = CLAMP(sampler->max_lod, 0.0f, lod_limit);
    float min_lod = CLAMP(sampler->min_lod, 0, max_lod);
-   bool cube_face = tex->base.target == PIPE_TEXTURE_CUBE && view->target == PIPE_TEXTURE_2D;
+   const float resource_lod = tex->min_lod - view->u.tex.first_level;
+   if (unlikely(resource_lod > 0.0f && last)) {
+      min_lod = CLAMP(MAX2(min_lod, resource_lod), 0.0f, (float)last);
+      max_lod = MAX2(max_lod, min_lod);
+      force_base_mag = false;
+   }
+   /* One layer, or the six of a cube, of something with more. */
+   bool cube_face = (tex->base.target == PIPE_TEXTURE_CUBE || tex->base.target == PIPE_TEXTURE_2D_ARRAY ||
+                     tex->base.target == PIPE_TEXTURE_CUBE_ARRAY) &&
+                    (view->target == PIPE_TEXTURE_2D || view->target == PIPE_TEXTURE_CUBE);
    size_t layer_offset = array || cube_face ? view->u.tex.first_layer * tex->image_layer_stride : 0;
    struct pvr_native_texture_info info = {
       .address = (snapshot ? screen->snapshot.bo.address + compression_header :
@@ -11389,13 +12265,8 @@ static bool native_texture_state(struct native_screen *screen, struct native_con
       info.min_linear = info.mag_linear = info.mip_linear = false;
    }
    if ((info.wrap_s | info.wrap_t | info.wrap_r) & 4) {
-      info.border_index = compute ? (1 + (slot & 31)) :
-         (1 + slot +
-          (bindings == &ctx->fragment_samplers ? PVR_NATIVE_SAMPLERS :
-           bindings == &ctx->geometry_samplers ? 3 * PVR_NATIVE_SAMPLERS : 0));
-      if (info.border_index > 63)
-         info.border_index = 1 + (info.border_index - 1) % 63;
-      if (!native_sampler_border(screen, view, sampler, info.border_index))
+      info.border_index = native_border_index(ctx, screen, sampler);
+      if (!info.border_index || !native_sampler_border(screen, view, sampler, info.border_index))
          return false;
    }
    const struct util_format_description *fmt_desc = is_zs ? NULL : util_format_description(view->format);
@@ -11455,7 +12326,8 @@ static bool native_texture_metadata(const struct native_sampler_bindings *bindin
          return false;
       const struct native_resource *resource = (const struct native_resource *)view->texture;
       if (view->target == PIPE_BUFFER)
-         *strides++ = native_texel_buffer_count(&resource->base, view->format, view->u.buf.offset, view->u.buf.size);
+         *strides++ = native_texel_buffer_word(view->format, view->u.buf.offset,
+            native_texel_buffer_count(&resource->base, view->format, view->u.buf.offset, view->u.buf.size));
       else if (native_texture_is_array(view->target))
          *strides++ = resource->image_layer_stride;
       else
@@ -11482,7 +12354,7 @@ static unsigned native_vertex_streams(const struct native_context *ctx,
       unsigned stride = ve->attrs[i].stride;
       unsigned dwords = ve->attrs[i].dwords;
       unsigned divisor = stride ? ve->attrs[i].divisor : 0;
-      uint64_t first_index = divisor ? start_instance : draw->start;
+      int64_t first_index = divisor ? start_instance : (int64_t)draw->start + draw->index_bias;
       unsigned last_relative_index = divisor ? (instances - 1) / divisor : draw->count - 1;
       /* Each replay is a single hardware instance. Resolve its logical
        * instance-rate attribute before the PDS starts its counter at zero. */
@@ -11491,11 +12363,12 @@ static unsigned native_vertex_streams(const struct native_context *ctx,
          assert(instances == 1);
          first_index += draw_instance / divisor;
       }
-      uint64_t first = (uint64_t)ctx->vertex_offset[buffer] + ve->attrs[i].offset + (uint64_t)first_index * stride;
-      uint64_t end = first + (uint64_t)last_relative_index * stride + dwords * 4;
-      if (end > res->base.width0 && !zero_address)
+      /* Below zero with a base vertex in the address: no index reaches that far. */
+      int64_t first = (int64_t)ctx->vertex_offset[buffer] + ve->attrs[i].offset + first_index * stride;
+      int64_t end = first + (int64_t)last_relative_index * stride + dwords * 4;
+      if (end > (int64_t)res->base.width0 && !zero_address)
          return 0;
-      unsigned size = first < res->base.width0 ? res->base.width0 - first : 0;
+      unsigned size = first < (int64_t)res->base.width0 ? res->base.width0 - first : 0;
       uint64_t address = size >= dwords * 4 ? res->bo.address + first : zero_address;
       if (replay_attribute)
          stride = divisor = 0;
@@ -11504,7 +12377,7 @@ static unsigned native_vertex_streams(const struct native_context *ctx,
          size = dwords * 4;
          stride = divisor = 0;
       }
-      *robust_fetch |= end > res->base.width0;
+      *robust_fetch |= end > (int64_t)res->base.width0;
       if (!zero_address && buffer == last_buffer && streams[count - 1].stride == stride &&
           streams[count - 1].divisor == divisor &&
           streams[count - 1].address + streams[count - 1].dwords * 4 == address &&
@@ -11942,7 +12815,7 @@ static bool native_upload_packed_vertices(struct native_screen *screen,
             size_t vsize = victim->bo.size;
             uint64_t vaddr = victim->bo.address;
             if (pvr_native_bo_destroy(screen->fd, screen->vm, &victim->bo)) {
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
                ok = false;
                break;
             }
@@ -12387,6 +13260,7 @@ static struct native_shader_variant *native_shader_variant(struct native_context
    if (index == ARRAY_SIZE(ctx->variants)) {
       ctx->variant_cache_epoch++;
       variant = ctx->variants[--index];
+      native_cancel_specialize_job(variant);
       native_free_shader_pair(&variant->compiled);
       native_free_mesh_pairs(variant);
       variant->mesh_parent = NULL;
@@ -12433,7 +13307,7 @@ static bool native_pair_vertex_constraint(const struct native_context *ctx,
 {
    const struct native_shader_variant *variant = ctx->variants[0];
    *known = NULL;
-   if (!variant)
+   if (!variant || variant->specializing)
       return false;
    if (pair == &variant->compiled)
       return variant->uniform_observations >= 3 && !variant->specialized.vs;
@@ -12452,7 +13326,7 @@ static bool native_pair_fragment_constraint(const struct native_context *ctx,
    const struct native_shader_variant *variant = ctx->variants[0];
    *known = NULL;
    *refined_words = NULL;
-   if (!variant || !fd)
+   if (!variant || variant->specializing || !fd)
       return false;
    /* Do not bypass material specialization when native_stable_fragment_pair would act. */
    unsigned pair_fs_bytes = pair->fs_bytes;
@@ -12523,7 +13397,8 @@ static void native_shadow_key(const struct native_sampler_bindings *bindings,
                                  sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
          key[i] = sampler->compare_func | view->swizzle_r << 3 | view->swizzle_g << 6 |
                   view->swizzle_b << 9 | view->swizzle_a << 12 |
-                  (pvr_native_zs_float(view->format) ? PVR_NATIVE_SHADOW_FLOAT : 0) |
+                  (pvr_native_zs_float(view->format) || util_format_is_float(view->format) ?
+                     PVR_NATIVE_SHADOW_FLOAT : 0) |
                   (min_linear ? PVR_NATIVE_SHADOW_MIN_LINEAR : 0) |
                   (mag_linear ? PVR_NATIVE_SHADOW_MAG_LINEAR : 0) |
                   (mip_linear ? PVR_NATIVE_SHADOW_MIP_LINEAR : 0) |
@@ -12598,6 +13473,65 @@ static bool native_samples_opaque_alpha(const struct pipe_sampler_view *view,
    unsigned levels = BITFIELD_RANGE(view->u.tex.first_level,
                                     view->u.tex.last_level - view->u.tex.first_level + 1);
    return (native_opaque_alpha_levels(res) & levels) == levels;
+}
+
+/* Has the compiler thread finished the variant's specialized program? If so it is taken over. */
+static bool native_adopt_specialized(struct native_shader_variant *variant, unsigned inline_vd, unsigned inline_fd)
+{
+   struct native_specialize_job *job = variant->specializing;
+   if (!util_queue_fence_is_signalled(&job->done))
+      return false;
+   if (job->ok && native_shader_layout(&job->pair, job->elements, inline_vd, inline_fd) &&
+       (!job->expensive ||
+        (variant->compiled.has_loops && !job->pair.has_loops && job->pair.fs_bytes <= 512) ||
+        job->pair.fs_bytes < job->fragment_byte_limit)) {
+      struct native_shader_pair *pair = job->refined ? &variant->refined : &variant->specialized;
+      assert(!pair->vs);
+      *pair = job->pair;
+      job->pair = (struct native_shader_pair){0};
+   }
+   native_cancel_specialize_job(variant);
+   return true;
+}
+
+static bool native_start_specialize_job(struct native_screen *screen, struct native_context *ctx,
+                                        struct native_shader_variant *variant,
+                                        const struct native_vertex_elements *ve,
+                                        const struct pvr_native_color_layout *color,
+                                        const struct pipe_poly_stipple *stipple,
+                                        const struct pvr_native_specialization *spec,
+                                        bool flip_point_coord, bool expensive, bool refined,
+                                        unsigned fragment_byte_limit)
+{
+   struct native_specialize_job *job = calloc(1, sizeof(*job));
+   if (!job)
+      return false;
+   *job = (struct native_specialize_job){
+      .screen = screen, .vs = variant->vs, .fs = variant->fs, .elements = ve,
+      .color = *color, .sampler_modes = variant->sampler_modes, .shadow = variant->shadow,
+      .specialization = *spec,
+      .vertex_dwords = variant->vertex_dwords, .fragment_dwords = variant->fragment_dwords,
+      .single_level_filter = variant->single_level_filter, .texture_alpha = variant->texture_alpha,
+      .fixed_point_size = variant->fixed_point_size, .normalized_samples = variant->normalized_samples,
+      .halfz = variant->halfz, .default_depth_range = variant->default_depth_range,
+      .points = variant->points, .flip_point_coord = flip_point_coord, .stippled = stipple != NULL,
+      .promote_ubos = variant->promote_ubos,
+      .expensive = expensive, .refined = refined, .fragment_byte_limit = fragment_byte_limit,
+   };
+   if ((job->blended = ctx->blend != NULL))
+      job->blend = *ctx->blend;
+   if (stipple)
+      job->stipple = *stipple;
+   util_queue_fence_init(&job->done);
+   p_atomic_inc(&screen->specialize_jobs);
+   if (!pco_queue_on_compiler(screen->compiler, &job->done, native_run_specialize_job, job)) {
+      p_atomic_dec(&screen->specialize_jobs);
+      util_queue_fence_destroy(&job->done);
+      free(job);
+      return false;
+   }
+   variant->specializing = job;
+   return true;
 }
 
 static struct native_shader_pair *native_select_shader_pair(struct native_screen *screen,
@@ -12880,6 +13814,11 @@ variant_ready:
    if (!variant->compiled.resources.textures.fragment && inline_fd && inline_fd <= 16)
       specialization_threshold = 96;
    bool specialize_expensive_fragment = generic_fragment_bytes >= specialization_threshold;
+   if (variant->specializing && !native_adopt_specialized(variant, inline_vd, inline_fd))
+      return variant->specialized.vs &&
+             native_uniforms_match(&variant->specialization.vertex, vertex, inline_vd) &&
+             native_uniforms_match(&variant->specialization.fragment, fragment, inline_fd) ?
+             &variant->specialized : &variant->compiled;
    struct pvr_native_specialization *spec = &variant->specialization;
    struct pvr_native_specialization refinement;
    struct native_shader_pair *pair = &variant->specialized;
@@ -12904,6 +13843,10 @@ variant_ready:
              variant->fragment_refinement_draws >= native_fragment_refinement_window)
             return &variant->specialized;
          fragment_byte_limit = variant->specialized.fs_bytes;
+         /* The last look at the values starts the compile: only when the compiler thread takes it. */
+         if (variant->fragment_refinement_draws + 1 == native_fragment_refinement_window &&
+             p_atomic_read(&screen->specialize_jobs))
+            return &variant->specialized;
          if (fragment_byte_limit < specialization_threshold ||
              !native_observe_refined_fragment(variant, fragment, inline_fd))
             return &variant->specialized;
@@ -12944,6 +13887,8 @@ variant_ready:
    if (pair == &variant->specialized) {
       if (variant->uniform_observations >= 3)
          return &variant->compiled;
+      if (variant->uniform_observations == 2 && p_atomic_read(&screen->specialize_jobs))
+         return &variant->compiled;
       bool first = variant->uniform_observations == 0;
       bool useful_vs = native_observe_uniforms(&spec->vertex, vertex, inline_vd, first, false);
       bool useful_fs = native_observe_uniforms(&spec->fragment, fragment, inline_fd, first, specialize_expensive_fragment);
@@ -12954,6 +13899,9 @@ variant_ready:
    const bool flip_point_coord_s = points && rast &&
                                    rast->sprite_coord_mode == PIPE_SPRITE_COORD_LOWER_LEFT;
    const struct pipe_poly_stipple *stipple_s = stipple_tri ? &ctx->polygon_stipple : NULL;
+   if (native_start_specialize_job(screen, ctx, variant, ve, color, stipple_s, spec, flip_point_coord_s,
+                                   specialize_expensive_fragment, pair == &variant->refined, fragment_byte_limit))
+      return variant->specialized.vs ? &variant->specialized : &variant->compiled;
    if (pvr_native_compile_pair(screen->compiler, ctx->vs, ctx->fs, ve->formats, vd, fd, ctx->blend, color,
                                variant->texture_alpha, variant->normalized_samples, variant->sampler_modes,
                                variant->single_level_filter, &variant->shadow, halfz, default_depth_range,
@@ -13761,7 +14709,7 @@ static bool native_wait_render_slot(struct native_screen *screen, struct native_
    }
    struct timespec now;
    if (clock_gettime(CLOCK_MONOTONIC, &now)) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return native_draw_failure("monotonic clock");
    }
    struct drm_syncobj_wait wait = {
@@ -14145,8 +15093,7 @@ static bool native_submit_draws_inner_locked(struct native_screen *screen)
    struct native_render_target *target =
       native_overlapping_render_target(screen, base_target, dependency);
    /* The overlap dataset shares its slot index with its paired base dataset. */
-   struct native_render_target *indexed =
-      (target == &render->overlap_target || target == &render->crop_overlap_target) ? base_target : target;
+   struct native_render_target *indexed = base_target;
    ready = ready && native_priority_render_init(screen, priority);
    int ret = ready ? pvr_native_render_submit_after(screen->fd, render->contexts[priority].handle,
       (struct drm_pvr_hwrt_data_ref){.set_handle = target->rt.handle,
@@ -14160,7 +15107,7 @@ static bool native_submit_draws_inner_locked(struct native_screen *screen)
    screen->published_color_revision = 0;
 #endif
    if (ret) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return native_draw_failure("DRM submission");
    }
    native_fence_retired_textures_locked(screen, slot->fragment_sync, render->submit_serial + 1);
@@ -14286,7 +15233,7 @@ static bool native_submit_draws_inner_locked(struct native_screen *screen)
 #endif
          if (native_transfer_copy_locked(screen, dst, &stage_res, &copy_box, &copy_box, &copy_box,
                                          false, false, false, copy_fmt, copy_fmt, NULL)) {
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
             return false;
          }
 #ifdef HAVE_POWERVR
@@ -14374,7 +15321,7 @@ static bool native_wait_vertex_buffers_locked(struct native_screen *screen)
    if (!slot->busy || !slot->geometry_pending)
       return true;
    if (native_wait_transfer_sync(screen, slot->geometry_sync)) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return native_draw_failure("geometry completion");
    }
    /* The submission chain orders all earlier geometry before this job. */
@@ -14388,7 +15335,7 @@ static bool native_finish_draws_locked(struct native_screen *screen)
    bool submitted = native_submit_draws_locked(screen);
    if (screen->timestamp_tail) {
       if (native_wait_transfer_sync(screen, screen->timestamp_tail)) {
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
          return false;
       }
       native_retire_render_tail(screen);
@@ -14454,7 +15401,7 @@ native_make_export_linear_locked(struct native_screen *screen, struct native_res
          plain.bo = old;
       }
       if (!native_compute_free_buffer(screen, &plain.bo))
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
       if (!ok)
          return false;
    }
@@ -14803,7 +15750,8 @@ native_write_images(struct native_screen *screen, const struct pipe_image_view v
          }
          memcpy(shared + slot, words, 4 * sizeof(uint32_t));
          shared[slot + 4 + PCO_IMAGE_META_LAYER_SIZE] = 0;
-         shared[slot + 4 + PCO_IMAGE_META_BUFFER_ELEMS] = count;
+         shared[slot + 4 + PCO_IMAGE_META_BUFFER_ELEMS] =
+            native_texel_buffer_word(view->format, view->u.buf.offset, count);
          shared[slot + 4 + PCO_IMAGE_META_Z_SLICE] = 0;
          shared[slot + 4 + PCO_IMAGE_META_PCK_INFO] = pack | PCO_IMAGE_META_NATIVE_BOUND;
          continue;
@@ -14826,7 +15774,7 @@ native_write_images(struct native_screen *screen, const struct pipe_image_view v
       bool slice = volume && view->u.tex.is_2d_view_of_3d;
       unsigned depth = volume ? u_minify(res->base.depth0, level) : 0;
       if (!layers || (volume ? view->u.tex.last_layer >= depth ||
-                              (slice ? layers != 1 : first || layers != depth) :
+                              (slice && layers != 1) :
                               view->u.tex.last_layer >= res->base.array_size))
          return false;
 
@@ -14856,6 +15804,8 @@ native_write_images(struct native_screen *screen, const struct pipe_image_view v
       memcpy(shared + slot, words, 4 * sizeof(uint32_t));
       uint32_t *meta = shared + slot + 4;
       meta[PCO_IMAGE_META_2D_LAYOUT] = 0;
+      if (volume && !slice)
+         meta[PCO_IMAGE_META_3D_WINDOW] = first | layers << 16;
       if (!volume && (view->format == PIPE_FORMAT_R32_UINT || view->format == PIPE_FORMAT_R32_SINT)) {
          unsigned side = util_next_power_of_two(MIN2(tex.width, tex.height));
          meta[PCO_IMAGE_META_2D_LAYOUT] = tex.twiddled ? 0u - side : tex.pitch;
@@ -14893,10 +15843,18 @@ native_compute_write_textures(struct native_screen *screen, struct native_contex
    return true;
 }
 
-static void native_write_buffer_descriptor(uint32_t *desc, const struct native_uniform_buffer *binding)
+/* The page of zeros after the texture border table. */
+static uint64_t native_zero_address(const struct native_screen *screen)
+{
+   const uint64_t border = screen->render.border.address;
+   return border ? border + native_border_table_bytes : 0;
+}
+
+/* Without a buffer the size is 0, and loads read the start: zeros. */
+static void native_write_buffer_descriptor(uint32_t *desc, const struct native_uniform_buffer *binding, uint64_t zero)
 {
    const struct native_resource *res = (const struct native_resource *)binding->buffer;
-   uint64_t address = res ? res->bo.address + binding->offset : 0;
+   uint64_t address = res ? res->bo.address + binding->offset : zero;
    desc[0] = address;
    desc[1] = address >> 32;
    desc[2] = binding->size;
@@ -14905,12 +15863,12 @@ static void native_write_buffer_descriptor(uint32_t *desc, const struct native_u
 
 static void
 native_compute_write_buffers(uint32_t *words, const uint32_t *locations,
-                             const struct native_uniform_buffer *buffers, unsigned count)
+                             const struct native_uniform_buffer *buffers, unsigned count, uint64_t zero)
 {
    for (unsigned i = 0; i < count; i++) {
       if (locations[i] == UINT32_MAX)
          continue;
-      native_write_buffer_descriptor(words + locations[i], &buffers[i]);
+      native_write_buffer_descriptor(words + locations[i], &buffers[i], zero);
    }
 }
 
@@ -15053,7 +16011,7 @@ native_compute_execute(struct native_screen *screen, enum native_priority priori
       ret = native_wait_transfer_sync(screen, screen->compute_sync);
    if (ret) {
       fprintf(stderr, "PowerVR native compute job failed: %s\n", strerror(-ret));
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return false;
    }
    return true;
@@ -15211,9 +16169,9 @@ native_launch_grid(struct pipe_context *base, const struct pipe_grid_info *grid)
       goto done;
    }
    native_compute_write_buffers(commands->descriptors, cs->resources.ubo,
-                                ctx->compute_ubos, ARRAY_SIZE(ctx->compute_ubos));
+                                ctx->compute_ubos, ARRAY_SIZE(ctx->compute_ubos), native_zero_address(screen));
    native_compute_write_buffers(commands->descriptors, cs->resources.ssbo,
-                                ctx->compute_ssbos, ARRAY_SIZE(ctx->compute_ssbos));
+                                ctx->compute_ssbos, ARRAY_SIZE(ctx->compute_ssbos), native_zero_address(screen));
    uint32_t shared_init_usc = 0;
    unsigned shared_init_temps = 0;
    if (cs->shared_init) {
@@ -15310,8 +16268,37 @@ static bool native_submit_timestamp(struct native_context *ctx, struct native_qu
    return true;
 }
 
+static struct pipe_query *native_create_query(struct pipe_context *base, unsigned type, unsigned index);
+static bool native_begin_query(struct pipe_context *base, struct pipe_query *q);
+static bool native_end_query(struct pipe_context *base, struct pipe_query *q);
+static void native_destroy_query(struct pipe_context *base, struct pipe_query *q);
+
+static bool native_is_stream_query(unsigned type)
+{
+   return type == PIPE_QUERY_SO_STATISTICS || type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
+          type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE;
+}
+
+static struct pipe_query *native_create_stream_query(struct pipe_context *base, unsigned type)
+{
+   struct native_query *query = calloc(1, sizeof(*query));
+   if (!query)
+      return NULL;
+   query->type = type;
+   query->generated = (struct native_query *)native_create_query(base, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   query->emitted = (struct native_query *)native_create_query(base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+   if (!query->generated || !query->emitted) {
+      native_destroy_query(base, (struct pipe_query *)query);
+      return NULL;
+   }
+   query->generated->stream_only = true;
+   return (struct pipe_query *)query;
+}
+
 static struct pipe_query *native_create_query(struct pipe_context *base, unsigned type, unsigned index)
 {
+   if (native_is_stream_query(type) && !index)
+      return native_create_stream_query(base, type);
    struct native_screen *screen = (struct native_screen *)base->screen;
    bool generated = type == PIPE_QUERY_PRIMITIVES_GENERATED;
    bool emitted = type == PIPE_QUERY_PRIMITIVES_EMITTED;
@@ -15378,6 +16365,10 @@ static bool native_begin_query(struct pipe_context *base, struct pipe_query *q)
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    struct native_query *query = (struct native_query *)q;
+   if (query->generated) {
+      const bool started = native_begin_query(base, (struct pipe_query *)query->generated);
+      return native_begin_query(base, (struct pipe_query *)query->emitted) && started;
+   }
    mtx_lock(&screen->mutex);
    struct native_query **binding = native_query_binding(ctx, query);
    bool ok = !*binding && native_submit_draws_locked(screen);
@@ -15401,6 +16392,11 @@ static bool native_end_query(struct pipe_context *base, struct pipe_query *q)
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    struct native_query *query = (struct native_query *)q;
+   if (query->generated) {
+      const bool ended = native_end_query(base, (struct pipe_query *)query->generated);
+      query->complete = native_end_query(base, (struct pipe_query *)query->emitted) && ended;
+      return query->complete;
+   }
    mtx_lock(&screen->mutex);
    struct native_query **binding = native_query_binding(ctx, query);
    if (query->timestamp_sync) {
@@ -15430,6 +16426,19 @@ static bool native_get_query_result(struct pipe_context *base, struct pipe_query
    struct native_query *query = (struct native_query *)q;
    if (!query->complete)
       return false;
+   if (query->generated) {
+      union pipe_query_result generated, emitted;
+      if (!native_get_query_result(base, (struct pipe_query *)query->generated, wait, &generated) ||
+          !native_get_query_result(base, (struct pipe_query *)query->emitted, wait, &emitted))
+         return false;
+      if (query->type == PIPE_QUERY_SO_STATISTICS) {
+         result->so_statistics.num_primitives_written = emitted.u64;
+         result->so_statistics.primitives_storage_needed = generated.u64;
+      } else {
+         result->b = generated.u64 > emitted.u64;
+      }
+      return true;
+   }
    if (query->timestamp_sync) {
       struct native_screen *screen = (struct native_screen *)base->screen;
       struct drm_syncobj_wait sync = {
@@ -15493,6 +16502,14 @@ static void native_destroy_query(struct pipe_context *base, struct pipe_query *q
    struct native_query *query = (struct native_query *)q;
    if (ctx->render_predicate == query)
       ctx->render_predicate = NULL;
+   if (query->generated || query->emitted) {
+      if (query->generated)
+         native_destroy_query(base, (struct pipe_query *)query->generated);
+      if (query->emitted)
+         native_destroy_query(base, (struct pipe_query *)query->emitted);
+      free(query);
+      return;
+   }
    if (*native_query_binding(ctx, query) == query)
       native_end_query(base, q);
    if (query->timestamp_sync) {
@@ -15621,7 +16638,8 @@ static bool native_prepare_draw(struct native_render_batch *batch,
       .fragment_literals = info->fragment_literal_dwords | (info->fragment_spill_dwords << 16),
       .texture_slots = info->texture_slots,
       .width = info->width, .height = info->height, .topology = info->topology,
-      .cull = viewport->cull | ((uint32_t)info->sample_rate << 8) | ((uint32_t)info->dual_phase << 10),
+      .cull = viewport->cull | ((uint32_t)info->sample_rate << 8) | ((uint32_t)info->dual_phase << 10) |
+              ((uint32_t)info->cull_planes << 16),
       .depth_compare = info->depth_state ? info->depth_state->compare : 0,
       .scissor_index = info->scissor_index,
       .stencil_control = {stencil ? stencil[0].control : 0, stencil ? stencil[1].control : 0},
@@ -17427,6 +18445,7 @@ native_compress_snapshot_target(struct native_screen *screen, struct native_reso
         && !target->shared && !target->scanout
 #endif
        )) &&
+      !target->aliased &&
       (target->base.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
        target->base.format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
       pvr_native_fbc_extent_supported(target->base.width0, target->base.height0) &&
@@ -18191,7 +19210,7 @@ native_filtered_texture_locked(struct native_screen *screen, struct native_resou
          if (native_create_resource_bo_locked(screen, &next, bytes, 0))
             return;
          if (!native_compute_free_buffer(screen, &cache->bo))
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
          cache->bo = next;
       }
       struct native_resource target = {
@@ -18386,7 +19405,7 @@ static ATTRIBUTE_NOINLINE bool native_box_texture_locked(struct native_screen *s
          ok = !native_create_resource_bo_locked(screen, &next, bytes, 0);
          if (ok) {
             if (!native_compute_free_buffer(screen, &cache->bo))
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
             cache->bo = next;
          }
       }
@@ -18792,7 +19811,7 @@ static uint64_t native_spatial_reorder_indexed(struct native_screen *screen,
             break;
          size_t vsize = victim->bo.size;
          if (!native_compute_free_buffer(screen, &victim->bo)) {
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
             free(ord_a);
             return 0;
          }
@@ -18806,7 +19825,7 @@ static uint64_t native_spatial_reorder_indexed(struct native_screen *screen,
       }
       size_t old_size = cache->bo.size;
       if (!native_compute_free_buffer(screen, &cache->bo))
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
       screen->indexed_spatial_bytes -= MIN2(screen->indexed_spatial_bytes, old_size);
       cache->bo = next;
       screen->indexed_spatial_bytes += bytes;
@@ -20021,7 +21040,7 @@ native_try_single_snapshot_locked(struct native_screen *screen, struct native_co
             struct pvr_native_bo next = {0};
             if (!native_create_resource_bo_locked(screen, &next, needed, 0)) {
                if (!native_compute_free_buffer(screen, &snapshot->bo))
-                  screen->lost = true;
+                  native_set_lost(screen, __LINE__);
                snapshot->bo = next;
             }
          }
@@ -20524,7 +21543,7 @@ native_try_multi_snapshot_locked(struct native_screen *screen, struct native_con
          struct pvr_native_bo next = {0};
          if (!native_create_resource_bo_locked(screen, &next, needed, 0)) {
             if (!native_compute_free_buffer(screen, &snapshot->bo))
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
             snapshot->bo = next;
          }
       }
@@ -20787,7 +21806,7 @@ native_finish_sfc_capture_locked(struct native_screen *screen, const struct nati
          ok = !native_create_resource_bo_locked(screen, &next, bytes, 0);
          if (ok) {
             if (!native_compute_free_buffer(screen, &sfc->bo))
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
             sfc->bo = next;
          }
       }
@@ -21017,7 +22036,7 @@ native_try_first_draw_cache_locked(struct native_screen *screen, struct native_c
    const struct pvr_native_color_surface cs = native_color_surface(color, ctx->color_slice[0]);
    if (unlikely(fslot->color_addr != cs.address)) {
       const unsigned tile_offset = tile_program_offset + rslot * tile_program_stride;
-      uint8_t *eot_code = (uint8_t *)render->usc.map + tile_offset + background_usc_size;
+      uint8_t *eot_code = native_usc_tail(render, tile_offset + background_usc_size);
       if (likely(fslot->color_addr != 0)) {
          if (!pvr_native_patch_render_eot(eot_code, cs.address, cs.format, fdc->f16_unorm8))
             return 0;
@@ -21331,7 +22350,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    struct pvr_native_color_surface surfaces[PVR_NATIVE_COLOR_ATTACHMENTS];
    struct pvr_native_color_layout color_layout = {0};
    unsigned primary = 0, color_count = 0;
-   bool color_writes = !blend;
+   bool color_writes = false;
    bool color_preserves = false;
    const bool logicop_noop = blend && blend->logicop_enable &&
                              blend->logicop_func == PIPE_LOGICOP_NOOP;
@@ -21342,12 +22361,13 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       }
       if (!color_count++)
          primary = i;
-      if (blend) {
-         uint8_t cm = logicop_noop ? 0 :
-            (blend->rt[blend->independent_blend_enable ? i : 0].colormask & 0xf);
-         color_writes |= cm != 0;
-         color_preserves |= cm == 0;
-      }
+      /* A target that the shader has no output for keeps its contents, as one that is masked off. */
+      const uint64_t outputs = ctx->fs ? ctx->fs->info.outputs_written : 0;
+      const bool stored = outputs & (BITFIELD64_BIT(FRAG_RESULT_COLOR) | BITFIELD64_BIT(FRAG_RESULT_DATA0 + i));
+      const uint8_t cm = !stored || logicop_noop ? 0 : !blend ? 0xf :
+         (blend->rt[blend->independent_blend_enable ? i : 0].colormask & 0xf);
+      color_writes |= cm != 0;
+      color_preserves |= cm == 0;
       struct native_resource *target = (struct native_resource *)ctx->color[i];
       targets[i] = target;
       surfaces[i] = native_color_surface(target, ctx->color_slice[i]);
@@ -21385,9 +22405,9 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       depth_test = stencil_test = zs_test = false;
    }
    color_layout.samples = samples;
-   color_layout.sample_shading = samples > 1 && ctx->min_samples > 1;
+   color_layout.sample_shading = samples > 1 && (ctx->min_samples > 1 || (ctx->fs && ctx->fs->info.fs.uses_sample_shading));
    color_layout.ignore_sample_mask_out =
-      (samples == 1 || !rast || !rast->multisample) && ctx->fs &&
+      (samples == 1 || (!screen->direct3d && (!rast || !rast->multisample))) && ctx->fs &&
       (ctx->fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    color_layout.sample_mask = sample_mask == BITFIELD_MASK(samples) ? UINT16_MAX : sample_mask;
    unsigned depth_width = zs_test ? u_minify(depth->base.width0, ctx->depth_level) : 0;
@@ -21463,9 +22483,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       /* Floating-point depth bias is exponent-scaled by the ISP. D24 uses
        * an integer ZLS format with a constant 24-bit depth resolution. */
       bool scaled_by_isp = pvr_native_zs_float(depth->base.format);
-      float units = depth->base.format == PIPE_FORMAT_Z16_UNORM ? 0x1p-15f : 0x1p-23f;
+      /* GL takes twice the resolution of the format, Direct3D the resolution. */
+      float units = (depth->base.format == PIPE_FORMAT_Z16_UNORM ? 0x1p-15f : 0x1p-23f) * (screen->direct3d ? 0.5f : 1.0f);
+      /* An absolute bias is right for depths from 0.5 on when the ISP scales it. */
       depth_bias.constant_factor = rast->offset_units *
-         (rast->offset_units_unscaled || scaled_by_isp ? 1.0f : units);
+         (scaled_by_isp ? (rast->offset_units_unscaled ? 0x1p24f : 1.0f) : rast->offset_units_unscaled ? 1.0f : units);
       depth_bias.slope_factor = rast->offset_scale;
       depth_bias.clamp = rast->offset_clamp;
    }
@@ -21569,7 +22591,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             cur_opaque = batch->dst_alpha_opaque;
          } else {
             bool private_opaque = false;
-            if (color->opaque_alpha_revision == color->revision &&
+            if (!color->aliased && color->opaque_alpha_revision == color->revision &&
                 ctx->color_slice[0].level < 32 &&
                 (color->opaque_alpha_levels & BITFIELD_BIT(ctx->color_slice[0].level))) {
                private_opaque = true;
@@ -21601,7 +22623,23 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    int32_t index_bias = indexed ? indexed->bias : 0;
    struct pipe_draw_start_count_bias range = indexed ?
       (struct pipe_draw_start_count_bias){.count = indexed->vertex_count} : *draw;
-   if (!indexed && needs_vertex_id && draw->start) {
+   range.index_bias = 0;
+   int64_t id_base = needs_vertex_id ? ctx->vertex_id_base : 0;
+   if (id_base && indexed && (int64_t)indexed->min_index + index_bias < 0)
+      id_base = 0;
+   if (id_base) {
+      /* The hardware's vertex number has what the VDM adds to the index: put the
+       * base into the addresses of the vertex buffers instead. */
+      const int64_t bias = (indexed ? index_bias : (int64_t)draw->start) - id_base;
+      const int64_t end = (indexed ? (int64_t)indexed->vertex_count : (int64_t)draw->start + draw->count) - id_base;
+      if (id_base < INT32_MIN || id_base > INT32_MAX || bias < INT32_MIN || bias > INT32_MAX ||
+          end <= 0 || end > UINT_MAX)
+         return native_draw_failure("vertex number base");
+      index_bias = bias;
+      range.start = 0;
+      range.count = end;
+      range.index_bias = id_base;
+   } else if (!indexed && needs_vertex_id && draw->start) {
       /* VDM adds firstVertex to both the fetch index and gl_VertexID. */
       if (draw->start > INT32_MAX || draw->count > UINT_MAX - draw->start)
          return native_draw_failure("vertex offset");
@@ -21850,6 +22888,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    }
    const pco_vs_data *xfb_output = &raster->vs;
    bool capture = ctx->xfb_count && xfb_output->xfb_info;
+   /* Without a buffer to stream to, the draw goes on without stream output. */
+   if (capture) {
+      u_foreach_bit(i, xfb_output->xfb_info->buffers_written)
+         capture &= ctx->xfb_targets[i] != NULL;
+   }
    if (capture && ctx->queries_enabled && ctx->primitives_emitted &&
        !native_prepare_emitted_range(screen, ctx, xfb_output->xfb_info))
       return false;
@@ -22203,13 +23246,6 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (capture) {
       const size_t scratch_offset = render_command_stride - sizeof(struct pvr_native_xfb_scratch);
       const size_t pds_start = ALIGN_POT(sizeof(struct pvr_native_draw_pds), 64);
-      static_assert(ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64) +
-                    (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
-                     PVR_NATIVE_UBO_DWORDS + PVR_NATIVE_SAMPLERS * (1 + PVR_NATIVE_SAMPLER_STATE_DWORDS) +
-                  PVR_NATIVE_SSBO_DWORDS + PVR_NATIVE_IMAGE_STATE_DWORDS + 6 + 2 * PVR_NATIVE_SPILL_DWORDS +
-                     PCO_DEFAULT_LITERAL_DWORDS) *
-                     sizeof(uint32_t) <= render_command_stride - sizeof(struct pvr_native_xfb_scratch),
-                     "Vertex constants and stream-out scratch must fit in the command slot.");
       struct pvr_native_xfb_state xfb = {
          .scratch_address = state + scratch_offset, .scratch = mem + scratch_offset,
          .vs = xfb_output, .vertices_per_primitive = ctx->xfb_vertices, .rasterize = !discard,
@@ -22382,7 +23418,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             return native_draw_failure("downscale stage sync");
          if (render->downscale_stage.handle &&
              !native_compute_free_buffer(screen, &render->downscale_stage)) {
-            screen->lost = true;
+            native_set_lost(screen, __LINE__);
             return native_draw_failure("downscale stage free");
          }
          if (native_create_resource_bo_locked(screen, &render->downscale_stage, stage_bytes, 0))
@@ -22434,13 +23470,11 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
    if (!vertex_usc || !fragment_usc)
       return native_draw_failure("memory for the draw's shader slot");
    const unsigned const_offset = ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64);
-   static_assert(ALIGN_POT(sizeof(struct pvr_native_draw_memory), 64) +
-                 (PVR_NATIVE_VERTEX_CONSTANT_DWORDS + PVR_NATIVE_SAMPLERS * PVR_NATIVE_TEXTURE_STATE_DWORDS +
-                  PVR_NATIVE_UBO_DWORDS + PVR_NATIVE_SAMPLERS * (1 + PVR_NATIVE_SAMPLER_STATE_DWORDS) +
-                  PVR_NATIVE_SSBO_DWORDS + PVR_NATIVE_IMAGE_STATE_DWORDS + 6 + 2 * PVR_NATIVE_SPILL_DWORDS +
-                     PCO_DEFAULT_LITERAL_DWORDS) *
-                  sizeof(uint32_t) <= render_command_stride,
-                 "Vertex constants must fit in the draw command slot.");
+   /* Every limit reached at once would not fit: a vertex shader with 512 words of
+    * uniforms and more than sixteen textures, for one. */
+   if (const_offset + vs->common.shareds * sizeof(uint32_t) >
+       render_command_stride - (capture ? sizeof(struct pvr_native_xfb_scratch) : 0))
+      return native_draw_failure("vertex state larger than the command slot");
    const unsigned vertex_texture_slots = util_last_bit(resources->textures.vertex);
    const size_t vertex_texture_bytes = vertex_texture_slots * sizeof(vertex_textures[0]);
    const unsigned fragment_texture_slots = util_last_bit(resources->textures.fragment);
@@ -22516,7 +23550,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          unsigned base = align(fragment_dwords, 4);
          memset(frag_mut + fragment_dwords, 0, (base - fragment_dwords) * sizeof(uint32_t));
          for (unsigned i = 0; i < PVR_NATIVE_SSBO_COUNT; i++)
-            native_write_buffer_descriptor(frag_mut + base + 4 * i, &ctx->fragment_ssbos[i]);
+            native_write_buffer_descriptor(frag_mut + base + 4 * i, &ctx->fragment_ssbos[i], native_zero_address(screen));
          fragment_dwords = base + PVR_NATIVE_SSBO_DWORDS;
       }
       if (resources->fragment_image_end) {
@@ -22588,7 +23622,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       uint32_t *words = (uint32_t *)(mem + const_offset);
       memset(words + end, 0, (base - end) * sizeof(*words));
       for (unsigned i = 0; i < PVR_NATIVE_SSBO_COUNT; i++)
-         native_write_buffer_descriptor(words + base + 4 * i, &ctx->vertex_ssbos[i]);
+         native_write_buffer_descriptor(words + base + 4 * i, &ctx->vertex_ssbos[i], native_zero_address(screen));
    }
    if (resources->vertex_image_end) {
       unsigned end = vertex_ubo_base + vertex_ubo_dwords + vertex_array_count;
@@ -22738,7 +23772,8 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       const unsigned output_bytes = output_vertices * (raster->vs.vtxouts + 5) * 4;
       if (output_bytes > PVR_NATIVE_GS_OUTPUT_BYTES)
          return native_draw_failure("geometry output allocation");
-      const unsigned task_slots = raster_topology == PVR_NATIVE_LINE_STRIP && input_vertices > 1 ?
+      const unsigned task_slots = resources->geometry_alone ||
+                                  (raster_topology == PVR_NATIVE_LINE_STRIP && input_vertices > 1) ?
                                   1 : ALIGN_POT(PVR_NATIVE_GS_OUTPUT_BYTES / output_bytes, 4);
       gs = (struct pvr_native_geometry_program){
          .usc_offset = native_upload_large_shader(render, pair->gs),
@@ -22843,12 +23878,14 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
          .provoking_vertex = provoking_vertex,
          .z = fs->fs.uses.z, .w = fs->fs.uses.w, .point_coords = fs->fs.uses.pntc,
       },
-      .clip_planes = BITFIELD_MASK(raster->vs.clip_count),
+      .clip_planes = BITFIELD_MASK(raster->vs.clip_count + raster->vs.cull_count),
+      .cull_planes = BITFIELD_RANGE(raster->vs.clip_count, raster->vs.cull_count),
       .reuse_vertex_constants = reuse_vertex_constants,
       .continues_render = batch->count != 0,
       .reads_front_face = fs->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count != 0,
       .front_face_op = fs->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count ? front_face_op : 0,
-      .framebuffer_layer = ctx->framebuffer_layer,
+      .framebuffer_layer = ctx->framebuffer_layer | ctx->viewport_index << 16,
+      .geometry_first_vertex = ctx->gs && screen->direct3d,
       .fragment_constant_dwords = fragment_dwords,
       .fragment_constants = fragment_dwords ? fragment : NULL,
       .blend_constants = fs->fs.blend_consts.count ? ctx->blend_color.color : NULL,
@@ -23361,7 +24398,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
             } else if (!load_color && color->pristine_clear && color->pending_clear &&
                        native_clear_alpha_opaque(color)) {
                start_opaque = true;
-            } else if (load_color && color->opaque_alpha_revision == color->revision &&
+            } else if (load_color && !color->aliased && color->opaque_alpha_revision == color->revision &&
                        ctx->color_slice[0].level < 32 &&
                        (color->opaque_alpha_levels & BITFIELD_BIT(ctx->color_slice[0].level))) {
                start_opaque = true;
@@ -23581,7 +24618,7 @@ static bool native_emit_draw_locked(struct native_screen *screen, struct native_
       if (batch->draw_state.terminate_ppp && ds_frag_words > PVR_NATIVE_FRAGMENT_FAST_SHARED_DWORDS)
          ok_fdc = false;
       const struct native_shader_variant *var0 = ctx->variants[0];
-      if (pair == &var0->mesh_pair && !var0->varying_attempted)
+      if (var0->specializing || (pair == &var0->mesh_pair && !var0->varying_attempted))
          ok_fdc = false;
       const struct native_shader_pair *c_pair = (pair == &var0->mesh_pair) ? base_pair : pair;
       if (fragment_dwords && c_pair == &var0->specialized &&
@@ -23989,6 +25026,7 @@ native_add_snapshot_coverage(struct native_screen *screen, struct native_context
       out = nir_create_variable_with_location(
          fs.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
       nir_store_var(&fs, out, nir_imm_vec4(&fs, 0, 0, 0, 0), 0xf);
+      fs.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
 
       static const struct native_vertex_elements elements = {
          .formats = {[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32_FLOAT},
@@ -24066,9 +25104,8 @@ static bool native_draw_layer_locked(struct native_screen *screen, struct native
    const bool segmented = ctx->gs &&
       ctx->gs->info.gs.vertices_out > pvr_native_geometry_vertex_limit(ctx->gs);
    if (ctx->gs && (segmented || ctx->gs->info.gs.invocations > 1)) {
-      /* A non-segmented invocation runs the user GS once, so its query
-       * contribution is unique. Overlapping segments would double-count. */
-      if (ctx->xfb_count || unaligned || (segmented && ctx->queries_enabled && ctx->primitives_generated) ||
+      /* The first segment counts the primitives of the query. */
+      if (unaligned ||
           (topology != PVR_NATIVE_POINT_LIST && topology != PVR_NATIVE_LINE_LIST &&
            topology != PVR_NATIVE_LINE_LIST_ADJ && topology != PVR_NATIVE_TRI_LIST &&
            topology != PVR_NATIVE_TRI_LIST_ADJ) || (indexed && indexed->primitive_restart) ||
@@ -24150,6 +25187,47 @@ static bool native_draw_layer_locked(struct native_screen *screen, struct native
    return true;
 }
 
+/* The hardware has one viewport. A geometry shader that chooses one draws once
+ * for each; the fragment shader drops the primitives of the others. The order of
+ * primitives in different viewports that overlap in one layer is not kept. */
+static bool native_draw_viewports_locked(struct native_screen *screen, struct native_context *ctx,
+                                         const struct pipe_draw_start_count_bias *draw,
+                                         enum pvr_native_topology topology,
+                                         const struct native_indexed_draw *indexed, const struct pipe_draw_info *draw_info)
+{
+   if (!ctx->gs || !(ctx->gs->info.outputs_written & VARYING_BIT_VIEWPORT) || !ctx->has_viewport ||
+       (ctx->rasterizer && ctx->rasterizer->rasterizer_discard))
+      return native_draw_layer_locked(screen, ctx, draw, topology, indexed, draw_info);
+
+   if (pvr_native_stores(ctx->vs) || pvr_native_stores(ctx->gs))
+      return native_draw_failure("viewport index with pre-raster writes");
+
+   const struct pipe_viewport_state viewport = ctx->viewport;
+   const struct pipe_scissor_state scissor = ctx->scissor;
+   const unsigned xfb_count = ctx->xfb_count;
+   struct native_query *generated = ctx->primitives_generated;
+   bool ok = true;
+   for (unsigned i = 0; i < PIPE_MAX_VIEWPORTS && ok; i++) {
+      /* An unused viewport has no size. The first one also does what comes before. */
+      if (i && (ctx->viewports[i].scale[0] == 0.0f || ctx->viewports[i].scale[1] == 0.0f))
+         continue;
+      ctx->viewport_index = i;
+      ctx->viewport = ctx->viewports[i];
+      ctx->scissor = ctx->scissors[i];
+      ctx->draw_generation++;
+      ok = native_draw_layer_locked(screen, ctx, draw, topology, indexed, draw_info);
+      ctx->xfb_count = 0;
+      ctx->primitives_generated = NULL;
+   }
+   ctx->viewport_index = 0;
+   ctx->viewport = viewport;
+   ctx->scissor = scissor;
+   ctx->draw_generation++;
+   ctx->xfb_count = xfb_count;
+   ctx->primitives_generated = generated;
+   return ok;
+}
+
 static bool native_draw_targets_locked(struct native_screen *screen, struct native_context *ctx,
                                        const struct pipe_draw_start_count_bias *draw,
                                        enum pvr_native_topology topology,
@@ -24159,9 +25237,9 @@ static bool native_draw_targets_locked(struct native_screen *screen, struct nati
    if (ctx->framebuffer_layers <= 1 || !ctx->gs ||
        !(ctx->gs->info.outputs_written & VARYING_BIT_LAYER) ||
        (ctx->rasterizer && ctx->rasterizer->rasterizer_discard))
-      return native_draw_layer_locked(screen, ctx, draw, topology, indexed, draw_info);
+      return native_draw_viewports_locked(screen, ctx, draw, topology, indexed, draw_info);
 
-   if (ctx->vs->info.writes_memory || ctx->gs->info.writes_memory)
+   if (pvr_native_stores(ctx->vs) || pvr_native_stores(ctx->gs))
       return native_draw_failure("layered draw with pre-raster writes");
 
    unsigned xfb_count = ctx->xfb_count;
@@ -24169,7 +25247,7 @@ static bool native_draw_targets_locked(struct native_screen *screen, struct nati
    bool ok = true;
    for (unsigned layer = 0; layer < ctx->framebuffer_layers && ok; ++layer) {
       ctx->framebuffer_layer = layer;
-      ok = native_draw_layer_locked(screen, ctx, draw, topology, indexed, draw_info) &&
+      ok = native_draw_viewports_locked(screen, ctx, draw, topology, indexed, draw_info) &&
            native_submit_draws_locked(screen);
       /* The original pre-raster work contributes to the queries and stream
        * output once, regardless of the number of attachment layers. */
@@ -24325,6 +25403,7 @@ static bool native_color_blit_init(struct pipe_context *base, struct native_cont
    nir_def_init(&sample->instr, &sample->def, 4, 32);
    nir_builder_instr_insert(&fs, &sample->instr);
    nir_store_var(&fs, output, &sample->def, 0xf);
+   fs.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
 
    *copy = (struct native_context){
       .sample_mask = UINT32_MAX,
@@ -24454,7 +25533,7 @@ static void native_cache_scalar_upload(struct native_screen *screen, struct nati
       dst->pristine_clear = dst->pending_clear = false;
       dst->revision = ++screen->resource_revision;
       if (!native_compute_free_buffer(screen, &previous))
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
       return;
    }
    if (native_create_resource_bo_locked(screen, &dst->scalar_image, align(w * h, page_size),
@@ -24498,6 +25577,8 @@ static bool native_copy_color(struct pipe_context *base, struct pipe_resource *d
    if (copied)
       native_cache_scalar_upload(screen, target, source);
    screen->lost = !copied;
+   if (!copied)
+      native_note_lost(__LINE__);
    mtx_unlock(&screen->mutex);
    return copied;
 }
@@ -24582,8 +25663,9 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
       return true;
    }
    mtx_unlock(&screen->mutex);
-   struct native_context copy;
-   bool ok = native_color_blit_init(base, &copy, false);
+   /* 30 KB: not on the stack of the caller. */
+   struct native_context *copy = malloc(sizeof(*copy));
+   bool ok = copy && native_color_blit_init(base, copy, false);
    if (ok) {
       mtx_lock(&screen->mutex);
       if (image->compression_header) {
@@ -24598,10 +25680,10 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
                struct native_resource src = native_mip_color_view(image, level);
                struct native_resource dst = native_mip_color_view((struct native_resource *)storage, level);
                src.base.format = dst.base.format = copy_format;
-               ok = native_color_blit_locked(screen, &copy, &dst.base, &src.base, false);
+               ok = native_color_blit_locked(screen, copy, &dst.base, &src.base, false);
             }
-            copy.color[0] = NULL;
-            copy.fragment_samplers = (struct native_sampler_bindings){0};
+            copy->color[0] = NULL;
+            copy->fragment_samplers = (struct native_sampler_bindings){0};
          }
          ok = native_finish_draws_locked(screen) && ok;
          if (ok) {
@@ -24619,8 +25701,9 @@ native_compute_decompress(struct pipe_context *base, struct native_resource *ima
          }
       }
       mtx_unlock(&screen->mutex);
-      native_color_blit_fini(&copy);
+      native_color_blit_fini(copy);
    }
+   free(copy);
    pipe_resource_reference(&storage, NULL);
    return ok;
 }
@@ -24979,7 +26062,7 @@ static void native_recycle_deferred_mip_src_locked(struct native_screen *screen,
           native_compute_free_buffer(screen, &res->deferred_mip_spare_bo))
          screen->deferred_mip_spare_bytes -= MIN2(screen->deferred_mip_spare_bytes, old_size);
       else
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
    }
    res->deferred_mip_spare_bo = res->deferred_mip_src_bo;
    res->deferred_mip_spare_serial = res->deferred_mip_src_serial;
@@ -25046,11 +26129,11 @@ static ATTRIBUTE_NOINLINE bool native_materialize_mipmap_locked(struct native_sc
    bool has_src = res->deferred_mip_src_bo.handle != 0;
    res->deferred_mip_pending = false;
    int transfer = native_transfer_mips_locked(screen, res, 0, last, transfer_last,
-                                              has_src ? &res->deferred_mip_src_bo : NULL);
+                                              has_src ? &res->deferred_mip_src_bo : NULL, false);
    if (transfer) {
       if (has_src)
          native_recycle_deferred_mip_src_locked(screen, res);
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return false;
    }
    if (has_src) {
@@ -25083,7 +26166,7 @@ struct native_mip_transfer_data {
 
 static int native_transfer_mips_locked(struct native_screen *screen, struct native_resource *res,
                                        unsigned first, unsigned last, unsigned fixed_from,
-                                       const struct pvr_native_bo *src0_bo)
+                                       const struct pvr_native_bo *src0_bo, bool force_async)
 {
    static_assert(mip_data_offset + max_mip_transfers * sizeof(struct native_mip_transfer_data) <= page_size,
                  "Mipmap transfer data must fit in the transfer PDS page");
@@ -25092,7 +26175,7 @@ static int native_transfer_mips_locked(struct native_screen *screen, struct nati
       return -ENOTSUP;
 
    bool need_fixed = fixed_from < last;
-   bool async = need_fixed;
+   bool async = need_fixed || force_async;
    const unsigned shader_offset[] = {program_offset + mip_shader_offset, mip_program_offset};
    const uint64_t cpu_map = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
    if (need_fixed && screen->fixed_mip_unavailable)
@@ -25290,10 +26373,10 @@ static bool native_blit_mipmap(struct pipe_context *base, struct native_resource
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
    mtx_lock(&screen->mutex);
-   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level, last_level, NULL);
+   int transfer = native_transfer_mips_locked(screen, res, first_level, last_level, last_level, NULL, false);
    if (transfer != -ENOTSUP) {
       if (transfer)
-         screen->lost = true;
+         native_set_lost(screen, __LINE__);
       native_record_alpha_mips(screen, res, first_level, last_level, !transfer);
    }
    mtx_unlock(&screen->mutex);
@@ -25343,7 +26426,7 @@ native_scan_index_range(const uint8_t *data, unsigned count, unsigned size,
    unsigned min = UINT_MAX, max = 0;
    unsigned i = 0;
    if (size == 1) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
       if (!restart && count >= 16) {
          uint8x16_t vmin0 = vdupq_n_u8(UINT8_MAX), vmax0 = vdupq_n_u8(0);
          uint8x16_t vmin1 = vmin0, vmax1 = vmax0;
@@ -25389,7 +26472,7 @@ native_scan_index_range(const uint8_t *data, unsigned count, unsigned size,
          max = MAX2(max, index);
       }
    } else if (size == 2) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
       if (!restart && count >= 8) {
          uint16x8_t vmin0 = vdupq_n_u16(UINT16_MAX), vmax0 = vdupq_n_u16(0);
          uint16x8_t vmin1 = vmin0, vmax1 = vmax0;
@@ -25436,7 +26519,7 @@ native_scan_index_range(const uint8_t *data, unsigned count, unsigned size,
          max = MAX2(max, value);
       }
    } else {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
       if (!restart && count >= 4) {
          uint32x4_t vmin0 = vdupq_n_u32(UINT32_MAX), vmax0 = vdupq_n_u32(0);
          uint32x4_t vmin1 = vmin0, vmax1 = vmax0;
@@ -26026,6 +27109,15 @@ static bool native_draw_has_multisample(const struct native_context *ctx)
    return ctx->depth && ctx->depth->nr_samples > 1;
 }
 
+static bool native_zero_based_vertex_id(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_vertex_id_zero_base(b));
+   return true;
+}
+
 static bool native_draw_unfilled(struct native_context *ctx, const struct pipe_draw_info *info,
                                   unsigned drawid, const struct pipe_draw_start_count_bias *draw)
 {
@@ -26077,6 +27169,12 @@ static bool native_draw_unfilled(struct native_context *ctx, const struct pipe_d
                                native_draw_has_multisample(ctx);
    /* The hardware still offsets filled faces in mixed polygon modes. */
    rasterizer.offset_tri = false;
+   const enum pipe_format depth_format = ctx->depth && ctx->depth->format != PIPE_FORMAT_S8_UINT ? ctx->depth->format : PIPE_FORMAT_Z24X8_UNORM;
+   /* The draw module takes the units of GL: twice the resolution of the format. */
+   if (rasterizer.offset_units_unscaled)
+      rasterizer.offset_units *= pvr_native_zs_float(depth_format) ? 0x1p24f : depth_format == PIPE_FORMAT_Z16_UNORM ? 0x1p15f : 0x1p23f;
+   else if (((struct native_screen *)ctx->base.screen)->direct3d && !pvr_native_zs_float(depth_format))
+      rasterizer.offset_units *= 0.5f;
    struct native_unfilled_stage stage = {
       .base = {
          .draw = software, .name = "PowerVR unfilled rasterizer",
@@ -26100,6 +27198,8 @@ static bool native_draw_unfilled(struct native_context *ctx, const struct pipe_d
    draw_set_rasterize_stage(software, &stage.base);
    nir_shader *vertex = nir_shader_clone(NULL, ctx->vs);
    pvr_native_lower_explicit_lod_crossover(vertex, ctx->vertex_samplers.lod_crossover);
+   if (screen->direct3d)
+      nir_shader_intrinsics_pass(vertex, native_zero_based_vertex_id, nir_metadata_control_flow, NULL);
    struct pipe_shader_state vs_state = {.type = PIPE_SHADER_IR_NIR, .ir.nir = vertex};
    struct pipe_shader_state fs_state = {.type = PIPE_SHADER_IR_NIR, .ir.nir = (nir_shader *)ctx->fs};
    struct draw_vertex_shader *vs = draw_create_vertex_shader(software, &vs_state);
@@ -26129,7 +27229,7 @@ static bool native_draw_unfilled(struct native_context *ctx, const struct pipe_d
       ok = false;
       goto done;
    }
-   draw_set_zs_format(software, PIPE_FORMAT_Z24X8_UNORM);
+   draw_set_zs_format(software, depth_format);
    draw_set_rasterizer_state(software, &rasterizer, NULL);
    if (rect_wide_line)
       draw_set_driver_clipping(software, false, false, true, false);
@@ -26431,8 +27531,9 @@ native_tess_control_locked(struct native_screen *screen, struct native_context *
    struct compute_commands *cmd = screen->compute_commands.map;
    memset(cmd->descriptors, 0, sizeof(cmd->descriptors));
    native_compute_write_buffers(cmd->descriptors, cs->resources.ubo, ctx->tcs_ubos,
-                                ARRAY_SIZE(ctx->tcs_ubos));
-   native_compute_write_buffers(cmd->descriptors, cs->resources.ssbo, buffers, ARRAY_SIZE(buffers));
+                                ARRAY_SIZE(ctx->tcs_ubos), native_zero_address(screen));
+   native_compute_write_buffers(cmd->descriptors, cs->resources.ssbo, buffers, ARRAY_SIZE(buffers),
+                                native_zero_address(screen));
    bool ok = !compiled->cs.zero_shmem && !compiled->cs.has_barrier_counter &&
       !compiled->cs.global_shmem_bytes &&
       native_compute_write_textures(screen, ctx, &ctx->tcs_samplers, &cs->resources, cmd->descriptors) &&
@@ -26469,6 +27570,12 @@ native_tess_program(enum tess_primitive_mode domain, enum poly_tess_mode mode)
    case TESS_PRIMITIVE_QUADS: return CS_TESS_QUAD_COMMON(mode);
    default: return PCO_USCLIB_NUM_PROGRAMS;
    }
+}
+
+static bool native_reads_primitive_id(const nir_shader *fs)
+{
+   return fs && ((fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
+                 BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID));
 }
 
 static bool
@@ -26600,20 +27707,27 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
+   ctx->vertex_id_base = !screen->direct3d ? 0 : info->index_size ? draw->index_bias : draw->start;
    struct native_tess_stage_entry *capture = native_intern_tess_stage(ctx, native_tess_vs,
-      pvr_native_tess_capture(ctx->vs, first_vertex, instanced ? capture_vertices : 0));
+      pvr_native_tess_capture(ctx->vs, first_vertex - (unsigned)ctx->vertex_id_base, instanced ? capture_vertices : 0));
    struct native_tess_stage_entry *control = native_intern_tess_stage(ctx, native_tess_cs,
       pvr_native_tess_control(ctx->tcs, ctx->patch_vertices, info->index_size,
                               index_offset, input_index.min_index, instanced ? patches_per_instance : 0,
                               instanced ? capture_vertices : 0));
+   /* The primitive number behind the tessellator is that of the patch. */
+   const bool geometry_number = screen->direct3d && ctx->gs &&
+      BITSET_TEST(ctx->gs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+   const bool patch_number = geometry_number || (screen->direct3d && !ctx->gs && native_reads_primitive_id(ctx->fs));
+   struct native_tess_stage_entry *geometry = geometry_number ?
+      native_intern_tess_stage(ctx, native_tess_gs, pvr_native_tess_geometry(ctx->gs)) : NULL;
    struct native_tess_stage_entry *evaluate = native_intern_tess_stage(ctx, native_tess_tes,
-      pvr_native_tess_evaluate(ctx->tes, out_vertices, instanced ? patches_per_instance : 0));
+      pvr_native_tess_evaluate(ctx->tes, out_vertices, instanced ? patches_per_instance : 0, patch_number));
    if (!ctx->tess_capture_fs) {
       nir_builder empty = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(),
                                                          "tessellation vertex capture");
       ctx->tess_capture_fs = empty.shader;
    }
-   if (!capture || !control || !evaluate || !ctx->tess_capture_fs) {
+   if (!capture || !control || !evaluate || (geometry_number && !geometry) || !ctx->tess_capture_fs) {
       mtx_unlock(&screen->mutex);
       goto cleanup;
    }
@@ -26632,6 +27746,7 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
    bool capture_complete = native_finish_draws_locked(screen);
    ctx->rasterizer = original_rasterizer;
    ctx->vs = original_vs;
+   ctx->vertex_id_base = 0;
    ctx->gs = original_gs;
    ctx->fs = original_fs;
    ctx->fragment_uniforms = original_fragment_uniforms;
@@ -26718,6 +27833,8 @@ native_draw_patches(struct native_context *ctx, const struct pipe_draw_info *inf
 
 evaluate_mesh:
    ctx->vs = evaluate->nir;
+   if (geometry)
+      ctx->gs = geometry->nir;
    if (discard) {
       ctx->fs = ctx->tess_capture_fs;
       ctx->fragment_uniforms = (struct native_uniforms){0};
@@ -26753,6 +27870,7 @@ evaluate_mesh:
       }
    }
    ctx->vs = original_vs;
+   ctx->gs = original_gs;
    ctx->elements = original_elements;
    ctx->vertex_elements_changes++;
    ctx->fs = original_fs;
@@ -26780,6 +27898,198 @@ cleanup:
    for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i)
       pipe_resource_reference(&buffers[i], NULL);
    return ok;
+}
+
+/* The vertices of a primitive that stream output captures. Gallium's set of
+ * the targets names the mode, but Direct3D only knows it at the draw. */
+static unsigned native_xfb_draw_vertices(const struct native_context *ctx, enum mesa_prim mode)
+{
+   if (ctx->gs)
+      mode = ctx->gs->info.gs.output_primitive;
+   else if (mode == MESA_PRIM_PATCHES && ctx->tes)
+      mode = ctx->tes->info.tess.point_mode ? MESA_PRIM_POINTS :
+             ctx->tes->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+   switch (u_reduced_prim(mode)) {
+   case MESA_PRIM_POINTS: return 1;
+   case MESA_PRIM_LINES: return 2;
+   default: return 3;
+   }
+}
+
+/* The input variable of the primitive number becomes the system value, the only
+ * form the geometry stage knows. */
+static bool native_primitive_id_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   const nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_PRIMITIVE_ID)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_primitive_id(b));
+   return true;
+}
+
+/* The hardware gives a fragment shader no primitive number: a geometry shader
+ * that copies its input primitive passes on its own (`number`). */
+static nir_shader *native_copy_gs(const nir_shader *from, enum mesa_prim prim, bool number)
+{
+   nir_shader *gs = nir_create_passthrough_gs(pco_nir_options(), from, prim, prim, false, false, number);
+   if (!gs)
+      return NULL;
+   nir_shader_intrinsics_pass(gs, native_primitive_id_input, nir_metadata_control_flow, NULL);
+   nir_opt_dce(gs);
+   nir_remove_dead_derefs(gs);
+   nir_remove_dead_variables(gs, nir_var_shader_in, NULL);
+   gs->info.clip_distance_array_size = from->info.clip_distance_array_size;
+   gs->info.cull_distance_array_size = from->info.cull_distance_array_size;
+   nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+   return gs;
+}
+
+/* A geometry shader made from another shader: a copy of its primitives, or
+ * (`wire`) the edges of the triangles of a geometry shader. */
+static nir_shader *native_generated_gs(struct native_context *ctx, const struct native_generated_gs_key *key)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->generated_gs); i++)
+      if (ctx->generated_gs[i].gs && !memcmp(&ctx->generated_gs[i].key, key, sizeof(*key)))
+         return ctx->generated_gs[i].gs;
+   nir_shader *gs = key->wire ? pvr_native_wireframe_geometry(key->from, key->flat, key->cull) :
+                                native_copy_gs(key->from, key->prim, key->number);
+   if (!gs)
+      return NULL;
+   gs->info.internal = false;   /* Stream output is taken from the shaders of applications only. */
+   const unsigned slot = ctx->generated_gs_next++ % ARRAY_SIZE(ctx->generated_gs);
+   if (ctx->generated_gs[slot].gs)
+      native_delete_shader(&ctx->base, ctx->generated_gs[slot].gs);
+   memcpy(&ctx->generated_gs[slot].key, key, sizeof(*key));
+   ctx->generated_gs[slot].gs = gs;
+   return gs;
+}
+
+static nir_shader *native_primitive_id_gs(struct native_context *ctx, enum mesa_prim mode)
+{
+   struct native_generated_gs_key key;
+   memset(&key, 0, sizeof(key));
+   key.from = ctx->vs;
+   key.prim = u_decomposed_prim(mode);
+   key.number = true;
+   return native_generated_gs(ctx, &key);
+}
+
+/* What Direct3D draws with a generated geometry shader: the primitive number of
+ * a fragment shader, and the edges of the triangles that a geometry or
+ * tessellation shader makes (native_draw_unfilled does those of a vertex
+ * shader). True when `gs` is to be bound for the draw. */
+static bool native_generated_stage(struct native_context *ctx, enum mesa_prim mode, nir_shader **gs)
+{
+   const bool patches = mode == MESA_PRIM_PATCHES;
+   const nir_shader *last = patches ? ctx->tes : ctx->vs;
+   const struct pipe_rasterizer_state *rast = ctx->rasterizer;
+   if (!ctx->fs || !last || (rast && rast->rasterizer_discard))
+      return false;
+   enum mesa_prim prim = !patches ? u_decomposed_prim(mode) :
+      ctx->tes->info.tess.point_mode ? MESA_PRIM_POINTS :
+      ctx->tes->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+   const bool number = !ctx->gs && native_reads_primitive_id(ctx->fs);
+   const bool wire = rast && !ctx->xfb_count && rast->fill_front == PIPE_POLYGON_MODE_LINE &&
+      rast->fill_back == PIPE_POLYGON_MODE_LINE && (ctx->gs || patches || number) &&
+      u_reduced_prim(ctx->gs ? ctx->gs->info.gs.output_primitive : prim) == MESA_PRIM_TRIANGLES;
+   /* The evaluation shader itself passes on the number of its patch. */
+   if (!wire && (!number || patches))
+      return false;
+   struct native_generated_gs_key key;
+   *gs = (nir_shader *)ctx->gs;
+   if (!*gs) {
+      memset(&key, 0, sizeof(key));
+      key.from = last;
+      key.prim = prim;
+      key.number = number;
+      *gs = native_generated_gs(ctx, &key);
+   }
+   if (wire && *gs) {
+      memset(&key, 0, sizeof(key));
+      key.from = *gs;
+      key.wire = true;
+      nir_foreach_shader_in_variable(var, ctx->fs)
+         if (var->data.interpolation == INTERP_MODE_FLAT)
+            key.flat |= BITFIELD64_RANGE(var->data.location, glsl_count_attribute_slots(var->type, false));
+      if (rast->cull_face == PIPE_FACE_FRONT || rast->cull_face == PIPE_FACE_BACK)
+         key.cull = (rast->cull_face == PIPE_FACE_FRONT) == rast->front_ccw ? 1 : -1;
+      *gs = native_generated_gs(ctx, &key);
+   }
+   return true;
+}
+
+static void native_draw(struct pipe_context *base, const struct pipe_draw_info *info, unsigned drawid,
+                         const struct pipe_draw_indirect_info *indirect,
+                         const struct pipe_draw_start_count_bias *draws, unsigned count);
+
+/* A strip with adjacent vertices as a list, in the vertex order of Direct3D:
+ * the primitive number goes on over the cuts. */
+static void native_draw_strip_adjacency(struct native_context *ctx, const struct pipe_draw_info *info,
+                                         unsigned drawid, const struct pipe_draw_start_count_bias *draw)
+{
+   struct pipe_context *base = &ctx->base;
+   const bool triangles = info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+   const unsigned size = info->index_size;
+   struct pipe_transfer *transfer = NULL;
+   const uint8_t *indices = NULL;
+   if (size) {
+      indices = info->has_user_indices ? (const uint8_t *)info->index.user + (size_t)draw->start * size :
+         pipe_buffer_map_range(base, info->index.resource, draw->start * size, draw->count * size,
+                               PIPE_MAP_READ, &transfer);
+      if (!indices) {
+         native_draw_failure("strip indices");
+         return;
+      }
+   }
+   uint32_t *strip = malloc((size_t)draw->count * sizeof(*strip));
+   uint32_t *list = malloc((size_t)draw->count * 4 * sizeof(*list));
+   unsigned count = 0, length = 0;
+   for (unsigned i = 0; strip && list && i <= draw->count; i++) {
+      if (i < draw->count) {
+         const uint32_t index = !size ? draw->start + i : size == 4 ? ((const uint32_t *)indices)[i] :
+                                size == 2 ? ((const uint16_t *)indices)[i] : indices[i];
+         if (!size || !info->primitive_restart || index != info->restart_index) {
+            strip[length++] = index;
+            continue;
+         }
+      }
+      for (unsigned v = 0; !triangles && v + 4 <= length; v++) {
+         memcpy(list + count, strip + v, 4 * sizeof(*list));
+         count += 4;
+      }
+      for (unsigned v = 0; triangles && v + 6 <= length; v += 2) {
+         const uint32_t *s = strip + v;
+         const uint32_t before = v ? strip[v - 2] : s[1], after = s[v + 8 <= length ? 6 : 5];
+         const bool odd = v & 2;
+         const uint32_t t[6] = {s[0], odd ? s[3] : before, s[odd ? 4 : 2], after,
+                                s[odd ? 2 : 4], odd ? before : s[3]};
+         memcpy(list + count, t, sizeof(t));
+         count += 6;
+      }
+      length = 0;
+   }
+   if (transfer)
+      pipe_buffer_unmap(base, transfer);
+   if (count) {
+      struct pipe_draw_info list_info = *info;
+      list_info.mode = triangles ? MESA_PRIM_TRIANGLES_ADJACENCY : MESA_PRIM_LINES_ADJACENCY;
+      list_info.index_size = sizeof(*list);
+      list_info.has_user_indices = true;
+      list_info.index.user = list;
+      list_info.primitive_restart = false;
+      list_info.index_bounds_valid = false;
+      const struct pipe_draw_start_count_bias list_draw = {.count = count, .index_bias = size ? draw->index_bias : 0};
+      ctx->vertex_id_start = size ? 0 : draw->start;
+      native_draw(base, &list_info, drawid, NULL, &list_draw, 1);
+      ctx->vertex_id_start = 0;
+   } else if (!strip || !list) {
+      native_draw_failure("strip memory");
+   }
+   free(strip);
+   free(list);
 }
 
 static void native_draw(struct pipe_context *base, const struct pipe_draw_info *info, unsigned drawid,
@@ -26812,6 +28122,28 @@ static void native_draw(struct pipe_context *base, const struct pipe_draw_info *
         ((!ctx->tcs || !ctx->tcs->info.writes_memory) &&
          (!ctx->tes || !ctx->tes->info.writes_memory))))
       return;
+   nir_shader *stage = NULL;
+   if (screen->direct3d && native_generated_stage(ctx, info->mode, &stage)) {
+      if (!stage) {
+         native_draw_failure("generated geometry shader");
+         return;
+      }
+      const nir_shader *original_gs = ctx->gs;
+      native_bind_gs(base, stage);
+      native_draw(base, info, drawid, indirect, draws, count);
+      native_bind_gs(base, (void *)original_gs);
+      return;
+   }
+   struct native_query *stream_query = ctx->primitives_generated;
+   if (stream_query && stream_query->stream_only && !ctx->xfb_count &&
+       !(ctx->gs ? ctx->gs->xfb_info : ctx->tes ? ctx->tes->xfb_info : ctx->vs ? ctx->vs->xfb_info : NULL)) {
+      ctx->primitives_generated = NULL;
+      native_draw(base, info, drawid, indirect, draws, count);
+      ctx->primitives_generated = stream_query;
+      return;
+   }
+   if (ctx->xfb_count && ctx->xfb_any_mode)
+      ctx->xfb_vertices = native_xfb_draw_vertices(ctx, info->mode);
    if (info->mode == MESA_PRIM_PATCHES) {
       if (count == 1 && !indirect && !native_draw_patches(ctx, info, draws))
          native_draw_failure("patch pipeline");
@@ -26824,6 +28156,13 @@ static void native_draw(struct pipe_context *base, const struct pipe_draw_info *
    if (discard && !run_vertex && !generated)
       return;
 #ifdef HAVE_POWERVR
+   bool replay = ctx->gs && (ctx->gs->info.gs.invocations > 1 ||
+      ctx->gs->info.gs.vertices_out > pvr_native_geometry_vertex_limit(ctx->gs));
+   if (screen->direct3d && ctx->gs && !indirect && (replay || (info->index_size && info->primitive_restart)) &&
+       (info->mode == MESA_PRIM_LINE_STRIP_ADJACENCY || info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY)) {
+      native_draw_strip_adjacency(ctx, info, drawid, draws);
+      return;
+   }
    /* Keep each loop, strip or polygon intact through primitive conversion. */
    bool large_fan = info->mode == MESA_PRIM_TRIANGLE_FAN && draws->count > UINT16_MAX;
    if (!indirect && info->primitive_restart &&
@@ -26848,32 +28187,49 @@ static void native_draw(struct pipe_context *base, const struct pipe_draw_info *
    const unsigned lists = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
       BITFIELD_BIT(MESA_PRIM_TRIANGLES) | BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
       BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY);
-   bool replay = ctx->gs && (ctx->gs->info.gs.invocations > 1 ||
-      ctx->gs->info.gs.vertices_out > pvr_native_geometry_vertex_limit(ctx->gs));
    if (replay && !(lists & BITFIELD_BIT(info->mode))) {
       if (!ctx->gs_primconvert)
          ctx->gs_primconvert = util_primconvert_create(base, lists);
       if (ctx->gs_primconvert) {
          util_primconvert_save_flatshade_first(ctx->gs_primconvert, ctx->rasterizer && ctx->rasterizer->flatshade_first);
+         ctx->vertex_id_start = info->index_size || indirect ? 0 : draws->start;
          util_primconvert_draw_vbo(ctx->gs_primconvert, info, drawid, indirect, draws, count);
+         ctx->vertex_id_start = 0;
       }
       return;
    }
    /* Keep the fan anchor in generated triangle-list indices when a fan
     * exceeds a 16-bit vertex range.
     */
-   if (large_fan || (BITFIELD_BIT(info->mode) & native_legacy_prims)) {
+   const unsigned legacy_prims = native_legacy_prims &
+      ~(screen->direct3d && ctx->gs ? BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) : 0);
+   if (large_fan || (BITFIELD_BIT(info->mode) & legacy_prims)) {
       if (!ctx->primconvert)
          ctx->primconvert = util_primconvert_create(base, (native_hw_prims &
                                                    ~BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN)) |
                                                    BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY));
       if (ctx->primconvert) {
          util_primconvert_save_flatshade_first(ctx->primconvert, ctx->rasterizer && ctx->rasterizer->flatshade_first);
+         ctx->vertex_id_start = info->index_size || indirect ? 0 : draws->start;
          util_primconvert_draw_vbo(ctx->primconvert, info, drawid, indirect, draws, count);
+         ctx->vertex_id_start = 0;
       }
       return;
    }
 #endif
+   if (!ctx->gs && ctx->vs && ctx->fs && !discard && !ctx->xfb_count && info->mode != MESA_PRIM_PATCHES &&
+       ((ctx->fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) ||
+        BITSET_TEST(ctx->fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))) {
+      nir_shader *gs = native_primitive_id_gs(ctx, info->mode);
+      if (!gs) {
+         native_draw_failure("primitive number shader");
+         return;
+      }
+      native_bind_gs(base, gs);
+      native_draw(base, info, drawid, indirect, draws, count);
+      native_bind_gs(base, NULL);
+      return;
+   }
    enum pvr_native_topology topology = PVR_NATIVE_INVALID;
    switch (info->mode) {
    case MESA_PRIM_POINTS: topology = PVR_NATIVE_POINT_LIST; break;
@@ -26935,6 +28291,11 @@ static void native_draw(struct pipe_context *base, const struct pipe_draw_info *
 #endif
       valid = valid && index_resource && native_owns_resource(base->screen, index_resource);
    }
+   /* Without vertex buffers a base has no effect in Direct3D, not even below the first index. */
+   if (screen->direct3d && size && (!ctx->elements || !ctx->elements->count))
+      draw.index_bias = 0;
+   ctx->vertex_id_base = !screen->direct3d ? 0 :
+      size ? draw.index_bias + ctx->vertex_id_start : draw.start;
    mtx_lock(&screen->mutex);
    if (valid && size && !screen->lost) {
       struct native_resource *idx_res = (struct native_resource *)index_resource;
@@ -27096,7 +28457,7 @@ native_clear_msaa_cold_locked(struct native_screen *screen, struct native_resour
     * just the selected layers and preserve other texels. */
    if (!native_materialize_clear(screen, target) ||
        !native_finish_draws_locked(screen) || !target->bo.map) {
-      screen->lost = true;
+      native_set_lost(screen, __LINE__);
       return false;
    }
    unsigned side;
@@ -27117,11 +28478,10 @@ native_clear_msaa_cold_locked(struct native_screen *screen, struct native_resour
    return true;
 }
 
-static ATTRIBUTE_NOINLINE void
-native_clear_pack_cold(struct native_context *ctx, enum pipe_format slice_format,
-                       enum pipe_format orig_format, bool half, unsigned channels,
-                       const union pipe_color_union *color,
-                       uint32_t rgba[PVR_NATIVE_COLOR_OUTPUT_DWORDS], uint32_t new_f16[2])
+/* The clear colour as the transfer clear's pixel output registers take it. */
+static void
+native_pack_clear_color(enum pipe_format orig_format, bool half, const union pipe_color_union *color,
+                        uint32_t rgba[PVR_NATIVE_COLOR_OUTPUT_DWORDS])
 {
    enum pipe_format format = orig_format;
    float clamped[4];
@@ -27131,6 +28491,13 @@ native_clear_pack_cold(struct native_context *ctx, enum pipe_format slice_format
       for (unsigned channel = 0; channel < ARRAY_SIZE(clamped); channel++)
          clamped[channel] = CLAMP(color->f[channel], 0.0f, 1.0f);
       value = clamped;
+   }
+   if (half && orig_format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+      /* The pixel back end cuts the half float off: a quarter of a step more keeps the nearest value. */
+      for (unsigned channel = 0; channel < ARRAY_SIZE(clamped); channel++) {
+         const float steps = channel < 3 ? 1023.0f : 3.0f;
+         clamped[channel] = MIN2((roundf(clamped[channel] * steps) + 0.25f) / steps, 1.0f);
+      }
    }
    if (half) {
       static const enum pipe_format accum[] = {
@@ -27144,6 +28511,16 @@ native_clear_pack_cold(struct native_context *ctx, enum pipe_format slice_format
    else if (format == PIPE_FORMAT_B4G4R4A4_UNORM || format == PIPE_FORMAT_B5G5R5A1_UNORM)
       format = PIPE_FORMAT_R8G8B8A8_UNORM;
    util_format_pack_rgba(format, rgba, value, 1);
+}
+
+static ATTRIBUTE_NOINLINE void
+native_clear_pack_cold(struct native_context *ctx, enum pipe_format slice_format,
+                       enum pipe_format orig_format, bool half, unsigned channels,
+                       const union pipe_color_union *color,
+                       uint32_t rgba[PVR_NATIVE_COLOR_OUTPUT_DWORDS], uint32_t new_f16[2])
+{
+   float clamped[4];
+   native_pack_clear_color(orig_format, half, color, rgba);
    bool has_f16 = pvr_native_format_supports_f16_unorm8(orig_format);
    if (has_f16) {
       for (unsigned channel = 0; channel < ARRAY_SIZE(clamped); channel++)
@@ -27191,7 +28568,7 @@ native_clear_transfer_cold_locked(struct native_screen *screen, struct native_re
                   (partial_pending &&
                    !native_materialize_clear_async(screen, target));
    for (; !screen->lost && slice.layer < last; ++slice.layer)
-      screen->lost = native_clear_locked(screen, target, slice, rgba, width, height) != 0;
+      screen->lost = native_clear_locked(screen, target, slice, rgba, 0, 0, width, height) != 0;
    if (screen->lost)
       return false;
    target->pending_clear = target->pristine_clear = false;
@@ -27220,6 +28597,18 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
 {
    struct native_context *ctx = (struct native_context *)base;
    struct native_screen *screen = (struct native_screen *)base->screen;
+   /* Direct3D: a clear of an aspect that the format does not have, or of no
+    * depth image at all, does nothing, and the depth is clamped. These counted
+    * as errors that lost the device: ClearDepthStencilView of D32_FLOAT or
+    * D16_UNORM with both flags, which many programs pass. */
+   if (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) {
+      const struct pipe_resource *zs = ctx->depth;
+      if (!zs || zs->format == PIPE_FORMAT_S8_UINT)
+         buffers &= ~PIPE_CLEAR_DEPTH;
+      if (!zs || (zs->format != PIPE_FORMAT_S8_UINT && !pvr_native_zs_packed(zs->format)))
+         buffers &= ~PIPE_CLEAR_STENCIL;
+      depth = depth >= 0.0 ? MIN2(depth, 1.0) : 0.0;
+   }
    if (!buffers || !native_render_condition_passes(ctx))
       return;
    mtx_lock(&screen->mutex);
@@ -27270,15 +28659,20 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             struct native_resource *target = (struct native_resource *)ctx->color[i];
             struct native_color_slice slice = ctx->color_slice[i];
             if (!target) {
-               screen->lost = true;
-               break;
+               /* An attachment native_set_framebuffer refused: nothing to clear,
+                * and no reason to take the application's device away. */
+               static bool told;
+               if (!told)
+                  fprintf(stderr, "PowerVR native: clear of an unsupported color attachment ignored\n");
+               told = true;
+               continue;
             }
             const bool clear_fmt_hit = ctx->clear_pack_cache.valid &&
                ctx->clear_pack_cache.slice_format == slice.format;
             unsigned channels = likely(clear_fmt_hit) ? ctx->clear_pack_cache.channels :
                util_format_colormask(util_format_description(slice.format));
             if (((mask >> (i * 4)) & channels) != channels) {
-               screen->lost = true;
+               native_set_lost(screen, __LINE__);
                break;
             }
             bool clipped = width != u_minify(target->base.width0, slice.level) ||
@@ -27308,6 +28702,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             uint32_t rgba[PVR_NATIVE_COLOR_OUTPUT_DWORDS] = {0};
             if (target->base.nr_samples > 1 &&
                 (target->base.array_size > 1 || clipped ||
+                 native_alias_format(slice.format, target->base.format) ||
                  !native_msaa_defer_clear_format(slice.format))) {
                if (!native_clear_msaa_cold_locked(screen, target, slice, color, width, height, clipped))
                   break;
@@ -27338,6 +28733,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             bool defer_same_format = same_fmt && defer_same_ok;
             bool target_is_srgb = same_fmt ? ctx->clear_pack_cache.is_srgb : util_format_is_srgb(target->base.format);
             if ((!defer_same_format && (half || clear_dwords > 1 || target_is_srgb)) || clipped ||
+                (!same_fmt && native_alias_format(slice.format, target->base.format)) ||
                 target->base.target == PIPE_TEXTURE_3D ||
                 (target->base.last_level && !native_can_defer_mip_clear(target, slice)) ||
                 target->base.array_size > 1) {
@@ -27349,7 +28745,7 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
             if (target->deferred_mip_pending && !target->deferred_mip_src_bo.handle) {
                swapped_mip_bo = native_swap_deferred_mip_bo_locked(screen, target);
                if (!swapped_mip_bo && !native_materialize_mipmap_locked(screen, target)) {
-                  screen->lost = true;
+                  native_set_lost(screen, __LINE__);
                   break;
                }
             }
@@ -27430,6 +28826,82 @@ static void native_clear(struct pipe_context *base, unsigned buffers, uint32_t m
    mtx_unlock(&screen->mutex);
 }
 
+#ifdef _WIN32
+/*
+ * Clear a rectangle of one layer on the GPU (Direct3D 9 Clear with rectangles
+ * or a smaller viewport, Direct3D 11 ClearView); the rest is kept. False:
+ * nothing was done, this image cannot be cleared in part here (compressed,
+ * multisampled, a volume).
+ */
+void pvr_native_set_direct3d(struct pipe_screen *base)
+{
+   if (base && pvr_native_owns_screen(base))
+      ((struct native_screen *)base)->direct3d = true;
+}
+
+void pvr_native_set_min_lod(struct pipe_context *ctx, struct pipe_resource *resource, float lod)
+{
+   if (!ctx || !resource || !pvr_native_owns_screen(ctx->screen) || resource->screen != ctx->screen)
+      return;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *target = (struct native_resource *)resource;
+   ctx->flush(ctx, NULL, 0); /* Draws a threaded context still holds. */
+   mtx_lock(&screen->mutex);
+   if (target->min_lod != lod) {
+      target->min_lod = lod;
+      target->revision = ++screen->resource_revision; /* Descriptors are kept by revision. */
+   }
+   mtx_unlock(&screen->mutex);
+}
+
+bool pvr_native_clear_rect(struct pipe_context *ctx, struct pipe_resource *resource, unsigned level, unsigned layer,
+                           unsigned view_format, const union pipe_color_union *color,
+                           unsigned x, unsigned y, unsigned width, unsigned height)
+{
+   const enum pipe_format format = (enum pipe_format)view_format;
+   if (!ctx || !resource || !color || !pvr_native_owns_screen(ctx->screen) || resource->screen != ctx->screen ||
+       (resource->target != PIPE_TEXTURE_2D && resource->target != PIPE_TEXTURE_RECT &&
+        resource->target != PIPE_TEXTURE_2D_ARRAY && resource->target != PIPE_TEXTURE_CUBE) ||
+       level > resource->last_level || layer >= util_num_layers(resource, level) || resource->nr_samples > 1 ||
+       !(resource->bind & PIPE_BIND_RENDER_TARGET) ||
+       util_format_get_blocksize(format) != util_format_get_blocksize(resource->format) ||
+       !width || x >= u_minify(resource->width0, level) || width > u_minify(resource->width0, level) - x ||
+       !height || y >= u_minify(resource->height0, level) || height > u_minify(resource->height0, level) - y)
+      return false;
+   struct native_screen *screen = (struct native_screen *)ctx->screen;
+   struct native_resource *target = (struct native_resource *)resource;
+   ctx->flush(ctx, NULL, 0);
+   mtx_lock(&screen->mutex);
+   bool ok = !screen->lost && native_submit_draws_locked(screen) &&
+             !target->compression_header && target->bo.handle;
+#ifdef HAVE_POWERVR
+   ok = ok && native_wait_shared(target, POLLOUT);
+#endif
+   /* What the image holds has to be in it: a recorded clear, a snapshot of
+    * it, mip levels still to be made. That can change its storage. */
+   ok = ok && (!target->deferred_mip_pending ||
+               (native_finish_draws_locked(screen) && native_materialize_mipmap_locked(screen, target))) &&
+        native_materialize_clear_async(screen, target) && !target->compression_header;
+   if (ok) {
+      const enum pipe_format output = native_color_output_format(format);
+      uint32_t rgba[PVR_NATIVE_COLOR_OUTPUT_DWORDS] = {0};
+      native_pack_clear_color(output, pvr_native_color_uses_half(output, false), color, rgba);
+      ok = !native_clear_locked(screen, target, (struct native_color_slice){.level = level, .layer = layer, .format = format},
+                                rgba, x, y, width, height);
+   }
+   if (ok) {
+      target->pending_clear = target->pristine_clear = false;
+      target->gpu_accessed = true;
+      if (native_tracks_uploaded_alpha(target))
+         native_record_alpha_write(screen, target, BITFIELD_BIT(level), 0);
+      else
+         target->revision = ++screen->resource_revision;
+   }
+   mtx_unlock(&screen->mutex);
+   return ok;
+}
+#endif
+
 static enum pipe_reset_status native_get_reset_status(struct pipe_context *base)
 {
    struct native_screen *screen = (struct native_screen *)base->screen;
@@ -27438,7 +28910,14 @@ static enum pipe_reset_status native_get_reset_status(struct pipe_context *base)
    mtx_unlock(&screen->mutex);
 #ifdef _WIN32
    /* The WDDM adapter went away (driver update, PnP restart). */
-   lost = lost || pvr_native_os_device_removed(screen->fd);
+   const bool removed = pvr_native_os_device_removed(screen->fd);
+   if (lost || removed) {
+      static bool told;
+      if (!told)
+         fprintf(stderr, "PowerVR native: device reset reported: screen lost %d, adapter removed %d\n", lost, removed);
+      told = true;
+   }
+   lost = lost || removed;
 #endif
    return lost ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
 }
@@ -27457,7 +28936,7 @@ static void native_purge_lost_screen(struct native_screen *screen)
 {
    struct pipe_resource *rb[ARRAY_SIZE(screen->readback_cache)] = {0};
    mtx_lock(&screen->mutex);
-   screen->lost = true;
+   native_set_lost(screen, __LINE__);
    for (unsigned i = 0; i < ARRAY_SIZE(screen->readback_cache); i++) {
       rb[i] = screen->readback_cache[i];
       screen->readback_cache[i] = NULL;
@@ -27595,6 +29074,8 @@ static void native_context_destroy(struct pipe_context *base)
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_stages[stage]); ++i)
          native_free_tess_stage(&ctx->tess_stages[stage][i]);
    ralloc_free(ctx->tess_capture_fs);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->generated_gs); i++)
+      ralloc_free(ctx->generated_gs[i].gs);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->tess_meshes); ++i) {
       pipe_resource_reference(&ctx->tess_meshes[i].coords, NULL);
       pipe_resource_reference(&ctx->tess_meshes[i].offsets, NULL);
@@ -27625,7 +29106,9 @@ static void native_context_destroy(struct pipe_context *base)
  */
 static void native_boost_thread(bool driver_thread)
 {
-#ifdef SYS_sched_setattr
+#ifdef _WIN32
+   pvr_native_os_boost_thread(driver_thread);
+#elif defined(SYS_sched_setattr)
    static __thread bool done;
    if (done)
       return;
@@ -28030,6 +29513,8 @@ native_get_disk_shader_cache(struct pipe_screen *base)
    return ((struct native_screen *)base)->disk_cache;
 }
 
+void pco_overlap_cube_wait_enable(void);   /* pco_overlap_cube_wait.c */
+
 struct pipe_screen *pvr_native_create_screen(int fd)
 {
    struct drm_pvr_dev_query_gpu_info gpu;
@@ -28079,6 +29564,7 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    };
    if (!pvr_native_ioctl(screen->fd, DRM_IOCTL_PVR_DEV_QUERY, &query))
       screen->compute_local_mem_dwords = runtime.cdm_max_local_mem_size_regs;
+   pco_overlap_cube_wait_enable();
    screen->compiler = pco_ctx_create(&screen->info, NULL);
    if (!screen->compiler)
       goto fail;
@@ -28194,6 +29680,9 @@ struct pipe_screen *pvr_native_create_screen(int fd)
    caps->gl_spirv = true;
    /* Keep polygon boundaries available to the unfilled draw stage. */
    caps->supported_prim_modes = native_hw_prims | native_legacy_prims |
+                                BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
                                 BITFIELD_BIT(MESA_PRIM_PATCHES);
    caps->supported_prim_modes_with_restart = native_restart_prims | native_split_restart_prims;
    caps->primitive_restart = true;
@@ -28418,7 +29907,8 @@ bool pvr_native_draw_copy_async(struct pipe_context *ctx, struct pipe_resource *
  * A view of part of a linear 2D texture's BO as its own linear 2D texture
  * (D3D11 NV12: the R8 luma plane at 0 and the R8G8 chroma plane at
  * pitch * height of one R8 texture of 1.5x the height). The view shares the
- * parent's BO and holds a reference on the parent; it is meant for sampling.
+ * parent's BO and holds a reference on the parent; it can be sampled and
+ * rendered to (a video player draws its NV12 swap chain plane by plane).
  * offset and stride must keep the texture unit's 64-byte alignment.
  */
 struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, size_t offset,
@@ -28438,7 +29928,10 @@ struct pipe_resource *pvr_native_resource_alias(struct pipe_resource *parent, si
    res->base.format = (enum pipe_format)format;
    res->base.width0 = width;
    res->base.height0 = height;
-   res->base.bind = PIPE_BIND_SAMPLER_VIEW;
+   /* LINEAR keeps it out of every path that would give it storage of its own. */
+   res->base.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
+   if (pvr_native_render_format_supported(res->base.format))
+      res->base.bind |= PIPE_BIND_RENDER_TARGET;
    res->base.next = NULL;
    pipe_reference_init(&res->base.reference, 1);
    res->bo = p->bo;

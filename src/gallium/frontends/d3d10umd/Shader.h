@@ -48,7 +48,8 @@ CreateShaderState(Device *pDevice,
                   mesa_shader_stage processor,
                   const struct pipe_shader_state *state,
                   bool dual_source = false,
-                  const struct nir_shader *dxbc_nir = NULL);
+                  const struct nir_shader *dxbc_nir = NULL,
+                  unsigned alpha_targets = 0);
 
 /*
  * The stage signatures of a shader creation, for the DXBC -> SPIR-V path:
@@ -105,6 +106,19 @@ BindSamplers(Device *pDevice, mesa_shader_stage shader_type);
 
 void
 BindShaderResources(Device *pDevice, mesa_shader_stage shader_type);
+
+/* Zeros for what the shaders read and the application left unbound. */
+struct pipe_resource *
+SunxiZeroBuffer(Device *pDevice);
+
+void
+BindNullConstants(Device *pDevice, mesa_shader_stage stage);
+
+void
+DestroyNullResources(Device *pDevice);
+
+void
+BindVertexShader(Device *pDevice);
 
 void
 DeleteEmptyShader(Device *pDevice,

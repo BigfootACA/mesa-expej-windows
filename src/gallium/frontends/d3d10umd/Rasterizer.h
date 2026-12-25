@@ -59,4 +59,7 @@ void APIENTRY DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,
 void APIENTRY SetRasterizerState(D3D10DDI_HDEVICE hDevice,
                         D3D10DDI_HRASTERIZERSTATE hRasterizerState);
 
+struct Device;
+void BindRasterizerState(struct Device *pDevice);
+
 #endif   /* RASTERIZER_H */

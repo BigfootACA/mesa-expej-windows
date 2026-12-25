@@ -61,6 +61,8 @@ struct Shader
 {
    void *handle;
    void *handle_dual;      /* pixel shader variant for dual-source blending, made on first use (NIR screens) */
+   void *handle_alpha;     /* variant for A8_UNORM render targets, see Device::alpha_targets */
+   unsigned alpha_key;     /* those targets, 0x100: dual-source; 0: none made */
    uint type;
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
@@ -80,6 +82,25 @@ struct Shader
       uint32_t key;
       void *handle;
    } tes_variants[4];
+   /* The resources (t#, D3D10_SB_RESOURCE_DIMENSION) and constant buffers (in
+    * 16-byte constants, 0: any size) the code declares: what is read from
+    * those the application leaves empty is 0 (NullShaderView, BindNullConstants). */
+   uint8_t num_res;
+   uint8_t res_reg[128], res_dim[128];
+   bool compares;            /* declares a comparison sampler */
+   uint16_t cb_mask;
+   uint16_t cb_size[16];
+   /* Stream output of a geometry shader (D3D output registers). One without
+    * code streams what the vertex shader writes: variants of the vertex
+    * shaders it was used with (Shader::serial), owned by this shader. */
+   struct pipe_stream_output_info so_regs;
+   bool so_no_raster;        /* D3D11_SO_NO_RASTERIZED_STREAM */
+   LONG serial;              /* vertex shaders: never used twice */
+   int position_reg;         /* vertex shaders: the register of SV_Position, or -1 */
+   struct {
+      LONG vs_serial;
+      void *handle;
+   } so_vs[4];
 };
 
 struct Query;
@@ -92,6 +113,7 @@ struct UnorderedAccessView;
 struct Device
 {
    struct pipe_context *pipe;
+   struct pipe_screen *own_screen;   /* SunxiAcquireDeviceScreen; NULL: pipe is on the adapter's */
    /* Pipelined zero-copy presents: the token of the back buffer presented
     * last, whose kernel-driver copy may still run (SunxiZeroCopyBltPresent). */
    uint64_t zc_prev_token;
@@ -158,6 +180,8 @@ struct Device
     * draw time: the runtime filters redundant SetShaderResources calls. */
    struct Resource *srv_owner[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
    unsigned sunxi_opened_srv_count;
+   /* Resources lent to GDI (Resource::gdi_lent). */
+   unsigned sunxi_num_gdi_lent;
    /* Bumped by _Present: shared sources are refreshed at most once per frame. */
    unsigned present_serial;
    /* The view bound at each slot of srv_owner, for _RotateResourceIdentities
@@ -171,6 +195,12 @@ struct Device
       struct pipe_resource *resource;
       uint64_t key;
    } scanout_zombies[8];
+   /* The primary of the last SetDisplayMode, until frames were presented on
+    * the mode, and the destroyed one that is kept until the next mode
+    * (0 = none). See SunxiModesetHold. */
+   D3DKMT_HANDLE modeset_alloc;
+   D3DKMT_HANDLE modeset_held;
+   unsigned modeset_presents;
    /* When to ask again for storage the display engine can show, for a
     * primary that did not get it (GetTickCount64), and how long to wait
     * after the next refusal. See SunxiScanoutRetry. */
@@ -225,6 +255,19 @@ struct Device
    void *rast_current;                     /* SetRasterizerState */
    void *dsa_current;                      /* SetDepthStencilState */
    void *gs_current;                       /* the geometry shader state bound in the driver */
+   void *vs_current;                       /* the vertex shader state bound in the driver */
+   struct RasterizerState *rast_state;     /* SetRasterizerState: the object rast_current is of */
+   struct DepthStencilState *dsa_state;    /* SetDepthStencilState: the object dsa_current is of */
+   unsigned dsv_read_only;                 /* DepthStencilView::read_only of the bound view */
+   /* The bound render targets that are A8_UNORM, stored as R8_UNORM: the pixel
+    * shader writes its alpha to red, and red blends as alpha does. */
+   unsigned alpha_targets;
+   struct Shader *bound_gs;                /* GsSetShader, with code or without */
+   /* What takes the place of resources the application left unbound. */
+   struct pipe_resource *zero_buffer;
+   struct pipe_sampler_view *null_views[2][11];   /* [depth format][D3D10_SB_RESOURCE_DIMENSION] */
+   uint16_t cb_bound[MESA_SHADER_STAGES];         /* constant buffer slots the application filled */
+   uint16_t cb_null_size[MESA_SHADER_STAGES][16]; /* constants of zeros bound to an empty slot */
    unsigned sample_mask;                   /* SetBlendState; ~0 until then */
    struct pipe_viewport_state viewport0;   /* SetViewports: viewport 0 */
    /* D3D11 video processor: its shaders and states, made on first use
@@ -327,6 +370,13 @@ struct Resource
    UINT nv12_height;
    UINT nv12_slices;                /* array slices, stacked: slice k at k * pitch * nv12_height * 3 / 2 */
    struct pipe_resource **plane;    /* [nv12_slices * 2]: slice k plane p at [k * 2 + p] */
+   /* Decoder targets (SunxiDecodeWaitTarget): the slices that GPU work recorded
+    * since the last fence may read, and per slice the fence of the work that
+    * read it before. dec_full_wait: something else than a view or a copy out of
+    * it uses the texture, so a decode waits for all GPU work. */
+   uint64_t dec_used;
+   struct pipe_fence_handle **dec_fence;   /* [nv12_slices], from the first decode on */
+   bool dec_full_wait, dec_tracked;
    struct pipe_transfer **transfers;
    struct pipe_stream_output_target *so_target;
 
@@ -381,6 +431,12 @@ struct Resource
    /* A GDI surface opened by its pages (a window's redirection surface): presents
     * to it are done by the kernel driver, at the right place in it. */
    bool gdi_surface;
+   uint64_t gdi_va, gdi_va_bytes;   /* its GPU mapping (SunxiWddmMapGpuVa) */
+   /* The runtime resolved this surface for a GetDC, or for another device: GDI
+    * may draw into its allocation. SunxiGdiTakeBack fetches that before the
+    * next use. gdi_open: the kernel driver saw GDI open it. */
+   bool gdi_lent;
+   bool gdi_open;
    /* Pipe content changed since the last SyncToAlloc (draw, clear, CPU map). */
    bool wddm_dirty;
    /* Swap chain buffer (BIND_PRESENT): published at Present only, never mid-frame. */
@@ -397,6 +453,16 @@ struct Resource
     * sunxi_bc_emul.h). NULL for every other resource. */
    struct sunxi_bc *bc;
 };
+
+/* Before a use of a resource: what GDI drew into it since its GetDC (nothing to fetch when the use overwrites it all). */
+void SunxiGdiTakeBackLent(struct Device *pDevice, struct Resource *pResource, bool overwritten);
+static inline void
+SunxiGdiTakeBack(struct Device *pDevice, struct Resource *pResource, bool overwritten = false)
+{
+   if (pResource && pResource->gdi_lent)
+      SunxiGdiTakeBackLent(pDevice, pResource, overwritten);
+}
+
 
 
 static inline Resource *
@@ -445,6 +511,8 @@ struct RenderTargetView
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
    Resource *owner_resource;
+   unsigned nv12_first, nv12_last;   /* an NV12 / P010 resource's slices; surface shows a plane of the first */
+   bool alpha;   /* an A8_UNORM view of an image stored as R8_UNORM: surface.format is R8_UNORM */
 };
 
 
@@ -466,6 +534,7 @@ CastPipeRenderTargetView(D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)
 struct DepthStencilView
 {
    struct pipe_surface surface;
+   unsigned read_only;       /* 1: depth, 2: stencil (D3D11_DDI_CREATE_DSV_FLAG) */
    D3D10DDI_HRTDEPTHSTENCILVIEW hRTDepthStencilView;
 };
 
@@ -489,6 +558,8 @@ struct BlendState
 {
    void *handle;
    struct pipe_blend_state sunxi_desc;   /* for the draw trace dump */
+   void *alpha_handle;                   /* variant for alpha_targets, see Device::alpha_targets */
+   unsigned alpha_targets;
 };
 
 
@@ -510,6 +581,8 @@ CastPipeBlendState(D3D10DDI_HBLENDSTATE hBlendState)
 struct DepthStencilState
 {
    void *handle;
+   void *read_only[4];       /* without the writes of DepthStencilView::read_only, made on first use */
+   struct pipe_depth_stencil_alpha_state desc;
 };
 
 
@@ -531,6 +604,8 @@ CastPipeDepthStencilState(D3D10DDI_HDEPTHSTENCILSTATE hDepthStencilState)
 struct RasterizerState
 {
    void *handle;
+   void *discard;            /* the same without rasterization (stream output only), made on first use */
+   struct pipe_rasterizer_state desc;
 };
 
 
@@ -601,6 +676,7 @@ struct ShaderResourceView
 {
    struct pipe_sampler_view *handle;
    Resource *owner_resource;
+   unsigned nv12_slice;              /* the slice of an NV12 / P010 resource */
    /* Feature level 11_0: a raw or structured buffer view (handle NULL),
     * read as a shader buffer: the range of owner_resource it shows. */
    bool shader_buffer;
@@ -622,13 +698,16 @@ CastShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
  * bound): a render target view is only a description of the surface, a
  * shader resource view is recreated (Shader.cpp).
  */
+struct pipe_resource *SunxiViewImage(Resource *pResource, enum pipe_format format, unsigned slice);
+
 static inline void
 SunxiRtvFollowResource(RenderTargetView *v)
 {
-   if (v && v->owner_resource && v->owner_resource->resource && v->surface.texture &&
-       v->surface.texture != v->owner_resource->resource) {
-      pipe_resource_reference(&v->surface.texture, v->owner_resource->resource);
-   }
+   if (!v || !v->owner_resource || !v->owner_resource->resource || !v->surface.texture)
+      return;
+   struct pipe_resource *image = SunxiViewImage(v->owner_resource, v->surface.format, v->nv12_first);
+   if (image && v->surface.texture != image)
+      pipe_resource_reference(&v->surface.texture, image);
 }
 
 void SunxiSrvFollowResource(Device *pDevice, ShaderResourceView *v);

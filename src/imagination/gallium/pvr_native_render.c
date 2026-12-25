@@ -1362,7 +1362,7 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
     */
    const unsigned outputs = 19 + has_varying;
    ppp.draw[outputs] = (ppp.draw[outputs] & 0xffffff) |
-                       (raster_outputs << 24) | info->clip_planes;
+                       (raster_outputs << 24) | ((uint32_t)info->cull_planes << 8) | info->clip_planes;
    if (raster_topology == PVR_NATIVE_POINT_LIST) {
       ppp.draw[2] |= 4u << 28; /* ISPA: SPRITE_01UV. */
       ppp.draw[outputs] |= 1u << 18;
@@ -1490,6 +1490,8 @@ bool pvr_native_prepare_draw(struct pvr_native_draw_memory *mem, struct pvr_nati
        info->primitive_restart ? &info->restart_index : NULL,
        geometry ? geometry_state : NULL, geometry ? geometry->vs_common_units : 0, &tail))
       return false;
+   if (geometry && info->geometry_first_vertex)
+      vdm[2] &= ~(3u << 1); /* flatshade_control: the first vertex. */
    if (info->varying.flat)
       vdm[2] |= info->varying.provoking_vertex << 1; /* VDM_STATE0.flatshade_control */
    streams->vertex_state_words = 0;

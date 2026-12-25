@@ -109,6 +109,7 @@ if fs.is_file(_dxil_spv_root / 'dxil_spirv_c.cpp')
       _dxil_spv_root / 'bc/metadata.cpp',
       _dxil_spv_root / 'bc/disassembler.cpp',
       'sunxi_dxil_dxbc_stub.cpp',
+      'DxilHull.cpp',
       _dxil_spv_root / 'spirv_module.cpp',
       _dxil_spv_root / 'descriptor_qa.cpp',
       _dxil_spv_root / 'spirv_module_instrumentation.cpp',
@@ -144,7 +145,7 @@ if fs.is_file(_dxil_spv_root / 'dxil_spirv_c.cpp')
       _dxil_spv_root / 'debug/logging.cpp',
     ),
     cpp_args : [
-      '-DAMD_EXTENSIONS', '-DHAVE_LLVMBC', '-DNOMINMAX', '-fno-exceptions',
+      '-DAMD_EXTENSIONS', '-DHAVE_LLVMBC', '-DHAVE_DXIL_SPIRV', '-DNOMINMAX', '-fno-exceptions',
       '-I' + _dxil_spv_root,
       '-I' + (_dxil_spv_root / 'bc'),
       '-I' + (_dxil_spv_root / 'debug'),

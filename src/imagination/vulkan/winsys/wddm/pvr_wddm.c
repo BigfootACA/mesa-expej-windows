@@ -419,6 +419,18 @@ VkResult pvr_wddm_winsys_create(const VkAllocationCallbacks *alloc,
 
    wddm_ws->bvnc = wddm_ws->dev_query.bvnc;
 
+#ifdef _WIN32
+   {
+      typedef BOOL (WINAPI *PFN_SetThreadInformation)(HANDLE, DWORD, LPVOID, DWORD);
+      HMODULE k32 = GetModuleHandleA("kernel32.dll");
+      PFN_SetThreadInformation fn = k32 ? (PFN_SetThreadInformation)GetProcAddress(k32, "SetThreadInformation") : NULL;
+      if (fn) {
+         struct { ULONG Version; ULONG ControlMask; ULONG StateMask; } tps = { 1u, 1u, 0u };
+         fn(GetCurrentThread(), 3u, &tps, sizeof(tps));
+      }
+   }
+#endif
+
    {
       SUNXI_GPU_ESC_ACCEL_QUERY aq;
       memset(&aq, 0, sizeof(aq));

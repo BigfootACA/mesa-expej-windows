@@ -964,14 +964,17 @@ static nir_def *
 lower_load_sample_mask(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    const pco_fs_data *fs = cb_data;
-   b->cursor = nir_before_instr(instr);
+   /* Read it first: a mask the shader writes changes what the hardware gives. */
+   b->cursor = nir_before_impl(b->impl);
 
    nir_def *smp_msk = fs->static_state.sample_mask_known
                         ? nir_imm_int(b, fs->static_state.sample_mask)
                         : nir_ubitfield_extract_imm(
                              b, nir_load_fs_meta_pco(b), 9, 16);
 
-   smp_msk = nir_iand(b, smp_msk, nir_load_savmsk_vm_pco(b));
+   /* A shader that only runs once for each sample because of what it writes still
+    * wants the coverage of the whole pixel. */
+   smp_msk = nir_iand(b, smp_msk, nir_load_savmsk_vm_pco(b, .flags = !fs->uses.sample_shading));
 
    return smp_msk;
 }
@@ -1193,7 +1196,15 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
       }
 
       state.attribs[u] =
-         unpack_from_format(&b, packed_comps, base_type, format, 4);
+         unpack_from_format(&b,
+                            packed_comps,
+                            /* An integer attribute lacks an integer one,
+                             * whatever type its variable was given. */
+                            util_format_is_pure_integer(format)
+                               ? nir_type_uint
+                               : base_type,
+                            format,
+                            4);
    }
 
    nir_shader_lower_instructions(shader, is_pvi, lower_pvi, &state);
@@ -1526,6 +1537,12 @@ static bool is_clip_cull_load(const nir_instr *instr,
           var->data.location == VARYING_SLOT_CLIP_DIST1;
 }
 
+struct clip_cull_link {
+   nir_variable *var;
+   /* The clip distances that the consumer and the producer declare. */
+   unsigned consumer_clips, producer_clips;
+};
+
 static nir_def *
 swap_clip_cull_load(nir_builder *b, nir_instr *instr, void *cb_data)
 {
@@ -1538,13 +1555,22 @@ swap_clip_cull_load(nir_builder *b, nir_instr *instr, void *cb_data)
       nir_iadd_imm(b, deref->arr.index.ssa, var->data.location_frac);
    index = nir_iadd_imm(b, index, var_index * 4);
 
-   nir_variable *clone_var = cb_data;
-   return nir_load_array_var(b, clone_var, index);
+   const struct clip_cull_link *link = cb_data;
+   /* Cull distances follow the clip distances: of the producer here. */
+   if (link->consumer_clips != link->producer_clips) {
+      const int delta = (int)link->producer_clips - (int)link->consumer_clips;
+      index = nir_bcsel(b,
+                        nir_uge_imm(b, index, link->consumer_clips),
+                        nir_iadd_imm(b, index, delta),
+                        index);
+   }
+   return nir_load_array_var(b, link->var, index);
 }
 
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
 {
-   if (producer->info.stage != MESA_SHADER_VERTEX ||
+   if ((producer->info.stage != MESA_SHADER_VERTEX &&
+        (!consumer || producer->info.stage != MESA_SHADER_GEOMETRY)) ||
        (consumer && consumer->info.stage != MESA_SHADER_FRAGMENT)) {
       return false;
    }
@@ -1561,6 +1587,18 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
    /* Skip if clip/cull comps aren't actually consumed. */
    if (!clip_cull_comps)
       return false;
+
+   struct clip_cull_link link = {
+      .consumer_clips = consumer ? consumer->info.clip_distance_array_size : 0,
+      .producer_clips = producer->info.clip_distance_array_size,
+   };
+   if (consumer) {
+      clip_cull_comps = MAX3(clip_cull_comps,
+                             link.producer_clips +
+                                consumer->info.cull_distance_array_size,
+                             link.producer_clips +
+                                producer->info.cull_distance_array_size);
+   }
 
    const glsl_type *clone_var_type =
       glsl_array_type(glsl_float_type(), clip_cull_comps, 0);
@@ -1586,10 +1624,11 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
          nir_variable_create(consumer, nir_var_shader_in, clone_var_type, NULL);
       clone_var->data.location = clone_slot;
 
+      link.var = clone_var;
       nir_shader_lower_instructions(consumer,
                                     is_clip_cull_load,
                                     swap_clip_cull_load,
-                                    clone_var);
+                                    &link);
    } else {
       /* TODO: we do this in this manner because of the cloned clip/cull
        * array(s) being "scalarised" to one varying per element... there are

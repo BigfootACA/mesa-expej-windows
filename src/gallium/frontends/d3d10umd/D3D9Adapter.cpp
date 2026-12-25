@@ -629,7 +629,7 @@ OpenAdapter(D3DDDIARG_OPENADAPTER *pOpenData)
    if (!pOpenData || !pOpenData->pAdapterFuncs)
       return E_INVALIDARG;
 
-   struct pipe_screen *screen = SunxiAcquireSharedScreen();
+   struct pipe_screen *screen = SunxiAcquireSharedScreen(SUNXI_SCREEN_D3D9);
    if (!screen) {
       DebugPrintf("SUNXI_D3D9[pid=%lu]: OpenAdapter FAILED: AcquireSharedScreen returned NULL\n",
                   GetCurrentProcessId());

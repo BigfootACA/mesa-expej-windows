@@ -35,14 +35,14 @@ enum {
    PVR_NATIVE_COLOR_OUTPUT_DWORDS = 4,
    PVR_NATIVE_TILE_BUFFERS = PVR_NATIVE_COLOR_ATTACHMENTS - 1,
    PVR_NATIVE_TILE_ADDRESS_DWORDS = 2 * PVR_NATIVE_TILE_BUFFERS,
-   PVR_NATIVE_SAMPLERS = 16,
+   PVR_NATIVE_SAMPLERS = 32,
    PVR_NATIVE_COMPUTE_SAMPLERS = 32,
    PVR_NATIVE_TEXTURE_ARRAY_LAYERS = 256,
    PVR_NATIVE_VERTEX_CONSTANT_DWORDS = 512 + 4 * MAX_CLIP_PLANES + 4,
    PVR_NATIVE_FRAGMENT_CONSTANT_DWORDS = 256,
    PVR_NATIVE_VERTEX_DEFAULT_DWORDS = 1024 + 4 * MAX_CLIP_PLANES + 4,
    PVR_NATIVE_FRAGMENT_DEFAULT_DWORDS = 1024 + 4,
-   PVR_NATIVE_UBO_COUNT = 12,
+   PVR_NATIVE_UBO_COUNT = 13, /* and slot 0, the default block */
    PVR_NATIVE_SSBO_COUNT = 16,
    PVR_NATIVE_SSBO_DWORDS = PVR_NATIVE_SSBO_COUNT * 4,
    PVR_NATIVE_IMAGES = 8,
@@ -429,9 +429,11 @@ struct pvr_native_draw_info {
    unsigned draw_instance;
    unsigned constant_dwords;
    struct pvr_native_varying_layout varying;
-   uint8_t clip_planes;
+   uint8_t clip_planes; /* Distances the vertices carry, */
+   uint8_t cull_planes; /* and which of them cull whole primitives. */
    unsigned fragment_constant_dwords, fragment_literal_dwords, fragment_spill_dwords, fragment_scratch_dwords;
    unsigned framebuffer_layer;
+   bool geometry_first_vertex; /* An odd triangle of a strip starts with its leading vertex. */
    uint32_t fragment_spill[PVR_NATIVE_SPILL_DWORDS];
    uint32_t pds_offset, vertex_usc, fragment_usc, background_usc, eot_usc;
    uint32_t vertex_preamble, vertex_preamble_temps, vertex_uniform_results;

@@ -93,6 +93,9 @@ void CreateBlendStateWithLogicOp(D3D10DDI_HDEVICE hDevice,
 
 void APIENTRY DestroyBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hBlendState);
 
+void BindBlendState(struct Device *pDevice);
+unsigned AlphaFactorInRed(unsigned factor);
+
 void APIENTRY SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
                    const FLOAT pBlendFactor[4], UINT SampleMask);
 

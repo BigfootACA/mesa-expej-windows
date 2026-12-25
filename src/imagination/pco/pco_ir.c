@@ -2153,10 +2153,14 @@ bool pco_process_ir(pco_ctx *ctx, pco_shader *shader)
          compact_uniform_spill_reservation(shader);
          prune_uniform_descriptor_uploads(shader);
       }
+      if (pco_before_group_instrs)
+         pco_before_group_instrs(shader->uniform_preamble);
       pco_group_instrs(shader->uniform_preamble);
       if (pco_should_print_shader(shader))
          pco_print_shader(shader->uniform_preamble, stdout, "uniform product preamble");
    }
+   if (pco_before_group_instrs)
+      pco_before_group_instrs(shader);
    PCO_PASS(_, shader, pco_group_instrs);
 
    pco_validate_shader(shader, "after passes");

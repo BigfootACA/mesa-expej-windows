@@ -32,6 +32,7 @@
 
 
 #include "Draw.h"
+#include "Rasterizer.h"
 #include "State.h"
 #include "Shader.h"
 #include "Resource.h"
@@ -506,6 +507,7 @@ ResolveState(Device *pDevice)
       SunxiLogDrawInputs(pDevice);
    /* The blend state may have changed which pixel shader variant is needed. */
    BindPixelShader(pDevice);
+   BindRasterizerState(pDevice);
    /* Debug: SUNXI_DRAWFLUSH=1 (test processes only) finishes all earlier GPU
     * work before every draw, so consecutive draws never overlap. */
    static int drawflush = -1;
@@ -523,8 +525,22 @@ ResolveState(Device *pDevice)
          pDevice->pipe->screen->fence_reference(pDevice->pipe->screen, &fence, NULL);
       }
    }
+   /* Without any target the viewport is what limits the raster (draws that
+    * only write unordered access views); stream output needs any size. */
+   if (!pDevice->fb.nr_cbufs && !pDevice->fb.zsbuf.texture) {
+      const struct pipe_viewport_state *vp = &pDevice->viewport0;
+      const float limit = (float)pDevice->pipe->screen->caps.max_texture_2d_size;
+      const unsigned width = (unsigned)CLAMP(ceilf(vp->translate[0] + fabsf(vp->scale[0])), 1.0f, limit);
+      const unsigned height = (unsigned)CLAMP(ceilf(vp->translate[1] + fabsf(vp->scale[1])), 1.0f, limit);
+      if (pDevice->fb.width != width || pDevice->fb.height != height) {
+         pDevice->fb.width = width;
+         pDevice->fb.height = height;
+         pDevice->pipe->set_framebuffer_state(pDevice->pipe, &pDevice->fb);
+      }
+   }
    /* Every draw: pick up new content of surfaces shared by other processes. */
    SunxiWddmRefreshBoundShared(pDevice);
+   SunxiGdiTakeBackBound(pDevice);
    /* ... and the render targets this draw writes now differ from their allocation. */
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
       if (pDevice->rt_resources[i] && !pDevice->rt_resources[i]->wddm_dirty) {
@@ -533,7 +549,7 @@ ResolveState(Device *pDevice)
       }
    }
 
-   if (pDevice->bound_empty_gs && pDevice->bound_vs &&
+   if (!pDevice->nir_shaders && pDevice->bound_empty_gs && pDevice->bound_vs &&
        pDevice->bound_vs->state.tokens) {
       Shader *gs = pDevice->bound_empty_gs;
       Shader *vs = pDevice->bound_vs;
@@ -557,6 +573,19 @@ ResolveState(Device *pDevice)
       pipe->bind_gs_state(pipe, gs->handle);
       pDevice->gs_current = gs->handle;
    }
+   if (pDevice->nir_shaders)
+      BindVertexShader(pDevice);
+   BindNullConstants(pDevice, MESA_SHADER_VERTEX);
+   BindNullConstants(pDevice, MESA_SHADER_FRAGMENT);
+   if (pDevice->bound_gs)
+      BindNullConstants(pDevice, MESA_SHADER_GEOMETRY);
+   if (pDevice->bound_hs) {
+      BindNullConstants(pDevice, MESA_SHADER_TESS_CTRL);
+      BindNullConstants(pDevice, MESA_SHADER_TESS_EVAL);
+   }
+   /* A layout may read other slots: the empty ones among them change. */
+   if (pDevice->velems_changed)
+      pDevice->vbuffers_changed = true;
    update_velems(pDevice);
 
    if (pDevice->vbuffers_changed) {
@@ -564,9 +593,20 @@ ResolveState(Device *pDevice)
        * PowerVR Gallium driver drops a set longer than its 16 slots. */
       unsigned count = MIN2((unsigned)PIPE_MAX_ATTRIBS,
                             (unsigned)pDevice->pipe->screen->caps.max_vertex_buffers);
-      while (count && !pDevice->vertex_buffers[count - 1].buffer.resource)
+      struct pipe_vertex_buffer buffers[PIPE_MAX_ATTRIBS];
+      memcpy(buffers, pDevice->vertex_buffers, sizeof buffers);
+      /* What an input layout reads from a slot without a buffer is 0. The
+       * strides of these slots are 0 too. */
+      for (unsigned i = 0; pDevice->element_layout && i < pDevice->element_layout->state.count; i++) {
+         struct pipe_vertex_buffer *vb = &buffers[pDevice->element_layout->state.velems[i].vertex_buffer_index];
+         if (!vb->is_user_buffer && !vb->buffer.resource) {
+            vb->buffer.resource = SunxiZeroBuffer(pDevice);
+            vb->buffer_offset = 0;
+         }
+      }
+      while (count && !buffers[count - 1].buffer.resource)
          count--;
-      cso_set_vertex_buffers(pDevice->cso, count, pDevice->vertex_buffers);
+      cso_set_vertex_buffers(pDevice->cso, count, buffers);
       pDevice->vbuffers_changed = false;
    }
    return true;
@@ -579,10 +619,11 @@ create_null_index_buffer(struct pipe_context *ctx, uint num_indices,
                          unsigned *ib_offset)
 {
    unsigned buf_size = num_indices * sizeof(unsigned);
-   unsigned *buf = (unsigned*)MALLOC(buf_size);
+   unsigned *buf = (unsigned *)calloc(num_indices, sizeof(unsigned));
    struct pipe_resource *ibuf;
 
-   memset(buf, 0, buf_size);
+   if (!buf)
+      return NULL;
 
    ibuf = pipe_buffer_create_with_data(ctx,
                                        PIPE_BIND_INDEX_BUFFER,
@@ -592,7 +633,7 @@ create_null_index_buffer(struct pipe_context *ctx, uint num_indices,
    *restart_index = 0xffffffff;
    *ib_offset = 0;
 
-   FREE(buf);
+   free(buf);
 
    return ibuf;
 }
@@ -682,10 +723,14 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
          create_null_index_buffer(pDevice->pipe,
                                   StartIndexLocation + IndexCount,
                                   &restart_index, &index_size, &ib_offset);
+      if (!null_ib)
+         return;
    }
 
-   if (!ResolveState(pDevice))
+   if (!ResolveState(pDevice)) {
+      pipe_resource_reference(&null_ib, NULL);
       return;
+   }
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -796,10 +841,14 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
          create_null_index_buffer(pDevice->pipe,
                                   StartIndexLocation + IndexCountPerInstance,
                                   &restart_index, &index_size, &ib_offset);
+      if (!null_ib)
+         return;
    }
 
-   if (!ResolveState(pDevice))
+   if (!ResolveState(pDevice)) {
+      pipe_resource_reference(&null_ib, NULL);
       return;
+   }
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -868,5 +917,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
    memset(&indirect, 0, sizeof indirect);
    indirect.count_from_stream_output = pDevice->draw_so_target;
 
-   cso_draw_vbo(pDevice->cso, &info, 0, &indirect, NULL, 1);
+   /* The driver takes the vertex count from the target, not from here. */
+   const struct pipe_draw_start_count_bias draw = {};
+   cso_draw_vbo(pDevice->cso, &info, 0, &indirect, &draw, 1);
 }

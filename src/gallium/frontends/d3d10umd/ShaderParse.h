@@ -177,7 +177,7 @@ Shader_opcode_free(struct Shader_opcode *opcode);
  * uses a texture unit of its own and records here what to bind there.
  * count == 0: identity (unit n = t# n and s# n).
  */
-#define SHADER_MAX_TEX_SLOTS 16
+#define SHADER_MAX_TEX_SLOTS 32
 
 struct Shader_tex_slots {
    unsigned count;

@@ -82,7 +82,7 @@ static void pco_ctx_destructor(void *ptr)
 
 void pco_ctx_enable_compile_queue(pco_ctx *ctx)
 {
-   util_queue_init(&ctx->compile_queue, "pvr-compile", 1, 1, 0, NULL);
+   util_queue_init(&ctx->compile_queue, "pvr-compile", 8, 1, 0, NULL);
 }
 
 struct pco_compile_job {
@@ -592,6 +592,30 @@ void pco_run_on_compiler(pco_ctx *ctx, void (*execute)(void *), void *data)
    util_queue_add_job(&ctx->compile_queue, &call, &fence, pco_worker_execute, NULL, 0);
    util_queue_fence_wait(&fence);
    util_queue_fence_destroy(&fence);
+}
+
+static void pco_queued_call_free(void *arg, void *unused, int thread_index)
+{
+   free(arg);
+}
+
+bool pco_queue_on_compiler(pco_ctx *ctx, struct util_queue_fence *fence,
+                           void (*execute)(void *), void *data)
+{
+   if (!util_queue_is_initialized(&ctx->compile_queue))
+      return false;
+   struct pco_worker_call *call = malloc(sizeof(*call));
+   if (!call)
+      return false;
+   *call = (struct pco_worker_call){ execute, data };
+   util_queue_add_job(&ctx->compile_queue, call, fence, pco_worker_execute, pco_queued_call_free, 0);
+   return true;
+}
+
+bool pco_on_compiler_thread(pco_ctx *ctx)
+{
+   return util_queue_is_initialized(&ctx->compile_queue) &&
+          u_thread_is_self(ctx->compile_queue.threads[0]);
 }
 
 pco_shader *pco_compile_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)

@@ -92,10 +92,10 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
    /* Viewport 0 is the one the video processor (D3D11Video.cpp) changes. */
    if (NumViewports + ClearViewports)
       CastDevice(hDevice)->viewport0 = states[0];
-   /* The runtime always sets all 16; a screen with fewer gets its own. */
+   /* The runtime always sets all 16. The driver takes them, though it has one
+    * viewport: it draws once for each that a geometry shader can choose. */
    pipe->set_viewport_states(pipe, 0,
-                             MIN2(NumViewports + ClearViewports,
-                                  (UINT)pipe->screen->caps.max_viewports),
+                             MIN2(NumViewports + ClearViewports, PIPE_MAX_VIEWPORTS),
                              states);
    if (NumViewports)
       SunxiDrawLog("SetViewports n=%u clear=%u vp0=%.1f,%.1f %.1fx%.1f depth=%.3f..%.3f\n", NumViewports,
@@ -144,8 +144,7 @@ SetScissorRects(D3D10DDI_HDEVICE hDevice,                            // IN
              sizeof(struct pipe_scissor_state) * ClearScissorRects);
    }
    pipe->set_scissor_states(pipe, 0,
-                            MIN2(NumScissorRects + ClearScissorRects,
-                                 (UINT)pipe->screen->caps.max_viewports),
+                            MIN2(NumScissorRects + ClearScissorRects, PIPE_MAX_VIEWPORTS),
                             states);
    if (NumScissorRects)
       SunxiDrawLog("SetScissorRects n=%u clear=%u r0=%ld,%ld-%ld,%ld\n", NumScissorRects,
@@ -242,7 +241,11 @@ CreateRasterizerState(
    state.offset_units = (float)pRasterizerDesc->DepthBias;
    state.offset_scale = pRasterizerDesc->SlopeScaledDepthBias;
    state.offset_clamp = pRasterizerDesc->DepthBiasClamp;
-   state.multisample = /* pRasterizerDesc->MultisampleEnable */ 0;
+   /* Wireframe triangles have a bias too, other lines and points have none. */
+   state.offset_tri = state.offset_line = state.offset_point = state.offset_units != 0.0f || state.offset_scale != 0.0f;
+   /* A target with samples is always drawn with them: the switch only picks
+    * how lines are drawn (alpha antialiased without it). */
+   state.multisample = pRasterizerDesc->MultisampleEnable || !pRasterizerDesc->AntialiasedLineEnable;
    state.half_pixel_center = 1;
    state.bottom_edge_rule = 0;
    state.clip_halfz = 1;
@@ -257,6 +260,8 @@ CreateRasterizerState(
    state.line_width = 1.0f;
    state.line_rectangular = 0;
 
+   pRasterizerState->desc = state;
+   pRasterizerState->discard = NULL;
    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
    SunxiDrawLog("CreateRasterizerState %p cull=%u ccw=%u fill=%u scissor=%u ms=%u depthclip=%u\n",
                 pRasterizerState->handle, (unsigned)pRasterizerDesc->CullMode,
@@ -286,9 +291,45 @@ DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,                     // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
 
-   if (CastDevice(hDevice)->rast_current == pRasterizerState->handle)
+   if (CastDevice(hDevice)->rast_state == pRasterizerState) {
+      CastDevice(hDevice)->rast_state = NULL;
       CastDevice(hDevice)->rast_current = NULL;
+   }
+   if (pRasterizerState->discard)
+      pipe->delete_rasterizer_state(pipe, pRasterizerState->discard);
    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
+}
+
+
+/*
+ * The bound rasterizer state; with a geometry shader whose stream output
+ * goes nowhere else (D3D11_SO_NO_RASTERIZED_STREAM), without rasterization.
+ * Called for every draw, as the pixel shader and the depth state matter too.
+ */
+void
+BindRasterizerState(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   RasterizerState *rast = pDevice->rast_state;
+   void *state = rast ? rast->handle : NULL;
+   /* Without a pixel shader and with the depth and stencil tests off nothing is
+    * rasterized, and nothing counted: so the documentation of ID3D11DeviceContext. */
+   const pipe_depth_stencil_alpha_state *dsa = pDevice->dsa_state ? &pDevice->dsa_state->desc : NULL;
+   const bool off = (pDevice->bound_gs && pDevice->bound_gs->so_no_raster) ||
+      (!pDevice->sunxi_ps && dsa && !dsa->depth_enabled && !dsa->stencil[0].enabled);
+   if (rast && off) {
+      if (!rast->discard) {
+         struct pipe_rasterizer_state desc = rast->desc;
+         desc.rasterizer_discard = 1;
+         rast->discard = pipe->create_rasterizer_state(pipe, &desc);
+      }
+      if (rast->discard)
+         state = rast->discard;
+   }
+   if (state != pDevice->rast_current) {
+      pipe->bind_rasterizer_state(pipe, state);
+      pDevice->rast_current = state;
+   }
 }
 
 
@@ -308,10 +349,9 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
 {
    LOG_ENTRYPOINT();
 
-   struct pipe_context *pipe = CastPipeContext(hDevice);
    void *state = CastPipeRasterizerState(hRasterizerState);
 
    SunxiDrawLog("SetRasterizerState %p\n", state);
-   pipe->bind_rasterizer_state(pipe, state);
-   CastDevice(hDevice)->rast_current = state;
+   CastDevice(hDevice)->rast_state = CastRasterizerState(hRasterizerState);
+   BindRasterizerState(CastDevice(hDevice));
 }

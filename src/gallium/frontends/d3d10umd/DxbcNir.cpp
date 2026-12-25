@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@
 
 #ifdef HAVE_DXIL_SPIRV
 #include "dxil_spirv_c.h"
+#include "DxilHull.h"
 #endif
 
 #ifdef _WIN32
@@ -202,11 +204,14 @@ add_signature(util::ByteWriter &writer, const char *tag,
       dxbc::SignatureSysval sv;
       uint32_t semantic_index;
       signature_sysval(e->system_value, &sv, &semantic_index);
+      if (input && (e->system_value == 2 || e->system_value == 3))
+         sv = dxbc::SignatureSysval::eNone;   /* plain_distance_inputs() */
       const char *name = "TEXCOORD";
       if (sv == dxbc::SignatureSysval::eClipDistance || sv == dxbc::SignatureSysval::eCullDistance) {
          name = sv == dxbc::SignatureSysval::eClipDistance ? "SV_ClipDistance" : "SV_CullDistance";
          for (unsigned j = 0; j < count; j++) {
-            if (entries[j].system_value == e->system_value && entries[j].reg < e->reg)
+            if (entries[j].system_value == e->system_value &&
+                (entries[j].reg < e->reg || (entries[j].reg == e->reg && (entries[j].mask & 0xf) < (e->mask & 0xf))))
                semantic_index++;
          }
       } else if (sv != dxbc::SignatureSysval::eNone) {
@@ -223,18 +228,90 @@ add_signature(util::ByteWriter &writer, const char *tag,
    return sig.write(writer);
 }
 
+/* The output signature with the system values that the code declares: the
+ * runtime gives a geometry shader whose output nothing reads an empty one. */
+static std::vector<dxbc_nir_signature_entry>
+named_outputs(const struct dxbc_nir_input *in)
+{
+   std::vector<dxbc_nir_signature_entry> outputs(in->outputs, in->outputs + in->num_outputs);
+   const uint32_t *code = in->code, length = code[1], type = code[0] >> 16;
+   if (type != 1u && type != 2u && type != 4u)            /* vertex, geometry, domain shader */
+      return outputs;
+   for (uint32_t i = 2; i < length;) {
+      const uint32_t opcode = code[i] & 0x7ffu;
+      const uint32_t size = opcode == 53u ? (i + 1 < length ? code[i + 1] : 0) : (code[i] >> 24) & 0x7fu;
+      if (!size || size > length - i)
+         break;
+      /* D3D10_SB_OPCODE_DCL_OUTPUT_SGV and _SIV, D3D10_SB_NAME_POSITION to _PRIMITIVE_ID */
+      const uint32_t name = code[i + size - 1];
+      if ((opcode == 102u || opcode == 103u) && size == 4 && name >= 1u && name <= 7u) {
+         const uint32_t reg = code[i + 2], mask = (code[i + 1] >> 4) & 0xf;
+         bool found = false;
+         for (dxbc_nir_signature_entry &e : outputs) {
+            if (e.reg == reg && (e.mask & mask)) {
+               e.system_value = name;
+               found = true;
+            }
+         }
+         if (!found) {
+            dxbc_nir_signature_entry e = {};
+            e.system_value = name;
+            e.reg = reg;
+            e.mask = mask;
+            outputs.push_back(e);
+         }
+      }
+      i += size;
+   }
+   return outputs;
+}
+
 static mesa_shader_stage dxbc_stage(uint32_t version);
+
+/*
+ * The stages are linked by register, but a clip or cull distance that a stage
+ * reads is a built-in for dxbc-spirv: a plain input here, as a geometry shader
+ * already declares it. What writes
+ * one writes the register too (mirror_distances).
+ */
+static std::vector<uint32_t>
+plain_distance_inputs(const uint32_t *code)
+{
+   std::vector<uint32_t> out(code, code + 2);
+   const uint32_t length = code[1];
+   for (uint32_t i = 2; i < length;) {
+      const uint32_t opcode = code[i] & 0x7ffu;
+      uint32_t size = (code[i] >> 24) & 0x7fu;
+      if (opcode == 53u)                                  /* D3D10_SB_OPCODE_CUSTOMDATA */
+         size = i + 1 < length ? code[i + 1] : 0;
+      if (!size || size > length - i)
+         size = length - i;
+      const uint32_t name = code[i + size - 1];
+      if ((opcode == 97u || opcode == 100u) && size > 2 &&  /* DCL_INPUT_SIV, DCL_INPUT_PS_SIV */
+          (name == 2u || name == 3u)) {                   /* D3D10_SB_NAME_CLIP_DISTANCE, _CULL_DISTANCE */
+         out.push_back((code[i] & ~0x7f0007ffu) | (opcode - 2) | (size - 1) << 24);
+         out.insert(out.end(), code + i + 1, code + i + size - 1);
+      } else {
+         out.insert(out.end(), code + i, code + i + size);
+      }
+      i += size;
+   }
+   out[1] = uint32_t(out.size());
+   return out;
+}
 
 /* The DXBC container dxbc-spirv parses: header, ISGN, OSGN, PCSG (hull and
  * domain shaders), SHDR / SHEX. */
 static bool
 build_container(const struct dxbc_nir_input *in, std::vector<unsigned char> &out, Failure &fail)
 {
-   const uint32_t dwords = in->code[1];
+   uint32_t dwords = in->code[1];
    if (dwords < 2 || dwords > (1u << 26)) {
       fail.set("bad code length %u", dwords);
       return false;
    }
+   const std::vector<uint32_t> code = plain_distance_inputs(in->code);
+   dwords = uint32_t(code.size());
    const unsigned major = (in->code[0] >> 4) & 0xf;
    const mesa_shader_stage stage = dxbc_stage(in->code[0]);
    const bool patch = in->have_signatures &&
@@ -280,7 +357,7 @@ build_container(const struct dxbc_nir_input *in, std::vector<unsigned char> &out
    offsets[n++] = uint32_t(writer.moveToEnd());
    writer.write(util::FourCC(major >= 5 ? "SHEX" : "SHDR"));
    writer.write(uint32_t(dwords * 4));
-   writer.write(size_t(dwords) * 4, reinterpret_cast<const unsigned char *>(in->code));
+   writer.write(size_t(dwords) * 4, reinterpret_cast<const unsigned char *>(code.data()));
 
    const uint32_t file_size = uint32_t(writer.moveToEnd());
    writer.moveTo(24);
@@ -327,10 +404,13 @@ dxbc_to_spirv(const struct dxbc_nir_input *in, std::vector<uint32_t> &words, Fai
    convert_options.boundCheckShaderIo = true;
    convert_options.lowerIcb = false;
 
-   ir::Builder builder;
+   /* These objects are large: not on the caller's stack, which can be as small as
+    * 128 KB (dwm.exe). */
+   const auto builder_storage = std::make_unique<ir::Builder>();
+   ir::Builder &builder = *builder_storage;
    {
-      dxbc::Converter converter(std::move(dxbc), convert_options);
-      if (!converter.convertShader(builder)) {
+      const auto converter = std::make_unique<dxbc::Converter>(std::move(dxbc), convert_options);
+      if (!converter->convertShader(builder)) {
          fail.set("dxbc-spirv: %s", logger.first.empty() ? "conversion failed" : logger.first.c_str());
          return false;
       }
@@ -366,9 +446,9 @@ dxbc_to_spirv(const struct dxbc_nir_input *in, std::vector<uint32_t> &words, Fai
    spirv_options.floatControls2 = false;
    spirv_options.maxCbvSize = 0;
    spirv_options.maxCbvCount = -1;
-   spirv::SpirvBuilder spirv_builder(builder, mapping, spirv_options);
-   spirv_builder.buildSpirvBinary();
-   words = spirv_builder.getSpirvBinary();
+   const auto spirv_builder = std::make_unique<spirv::SpirvBuilder>(builder, mapping, spirv_options);
+   spirv_builder->buildSpirvBinary();
+   words = spirv_builder->getSpirvBinary();
    if (!logger.first.empty()) {
       fail.set("dxbc-spirv: %s", logger.first.c_str());
       return false;
@@ -395,6 +475,19 @@ deref_var(nir_src src)
 
 /* Texture unit k samples t# view[k] with s# sampler[k] (-1: loads only);
  * count 0: unit n is t# n (identity). */
+static bool
+pack_half_toward_zero(nir_builder *b, nir_alu_instr *alu, void *)
+{
+   if (alu->op != nir_op_pack_half_2x16)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *lo = nir_u2u32(b, nir_f2f16_rtz(b, nir_channel(b, v, 0)));
+   nir_def *hi = nir_u2u32(b, nir_f2f16_rtz(b, nir_channel(b, v, 1)));
+   nir_def_replace(&alu->def, nir_ior(b, lo, nir_ishl_imm(b, hi, 16)));
+   return true;
+}
+
 struct TexPlan {
    unsigned count = 0;
    unsigned char view[DXBC_NIR_MAX_TEX_SLOTS] = {};
@@ -415,6 +508,81 @@ texture_unit(const TexPlan &plan, int t, int s)
    return -1;
 }
 
+/* The variable and element behind the deref of a texture or sampler; NULL: an index that is not constant. */
+static nir_variable *
+descriptor_variable(nir_deref_instr *deref, int *element)
+{
+   *element = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index))
+         return NULL;
+      *element = int(nir_src_as_uint(deref->arr.index));
+      deref = nir_deref_instr_parent(deref);
+   }
+   return deref->deref_type == nir_deref_type_var ? deref->var : NULL;
+}
+
+/*
+ * Textures of an array picked at run time: the driver has numbered units only.
+ * Read the texel of every element and take the right one, all without
+ * branches, so that implicit derivatives stay what they are.
+ */
+#define DXBC_NIR_MAX_INDEXED 16
+static bool
+lower_indexed_textures(nir_builder *b, nir_instr *instr, void *data)
+{
+   Failure &fail = *(Failure *)data;
+   if (instr->type != nir_instr_type_tex || fail.failed)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const int srcs[2] = { nir_tex_instr_src_index(tex, nir_tex_src_texture_deref),
+                         nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) };
+   nir_def *index[2] = {};
+   nir_variable *var[2] = {};
+   unsigned count = 0;
+   for (unsigned i = 0; i < 2; i++) {
+      if (srcs[i] < 0)
+         continue;
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[srcs[i]].src);
+      if (deref->deref_type != nir_deref_type_array || nir_src_is_const(deref->arr.index))
+         continue;
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      if (parent->deref_type != nir_deref_type_var) {
+         fail.set("array of texture arrays");
+         return false;
+      }
+      index[i] = deref->arr.index.ssa;
+      var[i] = parent->var;
+      const unsigned length = glsl_type_is_unsized_array(var[i]->type) ? DXBC_NIR_MAX_INDEXED : glsl_get_length(var[i]->type);
+      count = MAX2(count, length);
+   }
+   if (!count)
+      return false;
+   if (index[0] && index[1] && index[0] != index[1]) {
+      fail.set("texture and sampler with different run time indices");
+      return false;
+   }
+   if (count > DXBC_NIR_MAX_INDEXED) {
+      fail.set("run time index into %u textures", count);
+      return false;
+   }
+   nir_def *which = index[0] ? index[0] : index[1], *result = NULL;
+   b->cursor = nir_before_instr(instr);
+   for (unsigned k = 0; k < count; k++) {
+      nir_tex_instr *one = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+      for (unsigned i = 0; i < 2; i++) {
+         if (!var[i])
+            continue;
+         nir_deref_instr *element = nir_build_deref_array_imm(b, nir_build_deref_var(b, var[i]), k);
+         one->src[srcs[i]].src = nir_src_for_ssa(&element->def);   /* not in the shader yet */
+      }
+      nir_builder_instr_insert(b, &one->instr);
+      result = result ? nir_bcsel(b, nir_ieq_imm(b, which, k), &one->def, result) : &one->def;
+   }
+   nir_def_replace(&tex->def, result);
+   return true;
+}
+
 /* The (t#, s#) of a texture instruction, from its derefs; false: not a
  * plain variable of the SRV and sampler sets. */
 static bool
@@ -427,23 +595,24 @@ tex_registers(nir_tex_instr *tex, int *t, int *s, Failure &fail)
           tex->src[i].src_type != nir_tex_src_sampler_deref)
          continue;
       nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
-      if (deref->deref_type != nir_deref_type_var) {
+      int element;
+      nir_variable *var = descriptor_variable(deref, &element);
+      if (!var) {
          fail.set("texture or sampler array");
          return false;
       }
-      nir_variable *var = deref->var;
       if (tex->src[i].src_type == nir_tex_src_texture_deref) {
          if (var->data.descriptor_set != SET_SRV) {
             fail.set("texture instruction on a UAV");
             return false;
          }
-         *t = int(var->data.binding);
+         *t = int(var->data.binding) + element;
       } else {
          if (var->data.descriptor_set != SET_SAMPLER) {
             fail.set("sampler binding");
             return false;
          }
-         *s = int(var->data.binding);
+         *s = int(var->data.binding) + element;
       }
    }
    if (*t < 0) {
@@ -510,6 +679,92 @@ plan_texture_units(nir_shader *nir, TexPlan &plan, Failure &fail)
    return true;
 }
 
+/* Elements of the array of buffers at a binding; 0: not known. */
+static unsigned
+buffer_array_length(nir_shader *nir, unsigned set, unsigned binding)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo | nir_var_mem_ssbo) {
+      if (var->data.descriptor_set == set && var->data.binding == binding && glsl_type_is_array(var->type))
+         return glsl_type_is_unsized_array(var->type) ? 0 : glsl_get_length(var->type);
+   }
+   return 0;
+}
+
+/*
+ * Buffers of an array picked at run time: lower_descriptors() numbered the
+ * elements one after the other and made the index "first + min(i, last)". The
+ * driver wants a number: one branch for each element.
+ */
+static nir_def *
+access_indexed_buffer(nir_builder *b, nir_intrinsic_instr *intr, unsigned src, nir_def *index,
+                      unsigned first, unsigned last)
+{
+   nir_def *result = NULL;
+   nir_if *branch = first < last ? nir_push_if(b, nir_ieq_imm(b, index, first)) : NULL;
+   nir_intrinsic_instr *one = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   one->src[src] = nir_src_for_ssa(nir_imm_int(b, int(first)));   /* not in the shader yet */
+   nir_builder_instr_insert(b, &one->instr);
+   const bool value = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   if (value)
+      result = &one->def;
+   if (branch) {
+      nir_push_else(b, branch);
+      nir_def *other = access_indexed_buffer(b, intr, src, index, first + 1, last);
+      nir_pop_if(b, branch);
+      if (value)
+         result = nir_if_phi(b, result, other);
+   }
+   return result;
+}
+
+static bool
+lower_indexed_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   Failure &fail = *(Failure *)data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      break;
+   default:
+      return false;
+   }
+   const unsigned src = unsigned(nir_get_io_index_src_number(intr));
+   if (nir_src_is_const(intr->src[src]) || fail.failed)
+      return false;
+   const nir_scalar index = nir_scalar_chase_movs(nir_get_scalar(intr->src[src].ssa, 0));
+   if (nir_scalar_is_const(index))
+      return false;
+   nir_scalar element = index;
+   unsigned first = 0, last = 0;
+   if (nir_scalar_is_alu(element) && nir_scalar_alu_op(element) == nir_op_iadd) {
+      const nir_scalar add = nir_scalar_chase_alu_src(element, 1);
+      if (nir_scalar_is_const(add)) {
+         first = unsigned(nir_scalar_as_uint(add));
+         element = nir_scalar_chase_alu_src(element, 0);
+      }
+   }
+   if (nir_scalar_is_alu(element) && nir_scalar_alu_op(element) == nir_op_umin) {
+      const nir_scalar most = nir_scalar_chase_alu_src(element, 1);
+      if (nir_scalar_is_const(most))
+         last = unsigned(nir_scalar_as_uint(most));
+   }
+   if (!last) {
+      fail.set("buffer that is not known (%s)", nir_intrinsic_infos[intr->intrinsic].name);
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = access_indexed_buffer(b, intr, src, nir_mov_scalar(b, index), first, first + last);
+   if (value)
+      nir_def_replace(&intr->def, value);
+   else
+      nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* What lower_descriptors() found. */
 struct DescriptorUse {
    unsigned num_ubos = 0;
@@ -540,6 +795,34 @@ lower_descriptors(nir_shader *nir, const struct dxbc_nir_input *in, const TexPla
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
 
+   /* The elements of an array that is indexed at run time get numbers in a row. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_vulkan_resource_index || nir_src_is_const(intr->src[0]))
+            continue;
+         const uint32_t set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr);
+         const unsigned length = buffer_array_length(nir, set, binding);
+         if (!length || length > DXBC_NIR_MAX_INDEXED) {
+            fail.set("run time index into %u buffers", length);
+            return false;
+         }
+         if (set == SET_CBV || std::find(use.ssbos.begin(), use.ssbos.end(), std::make_pair(set, binding)) != use.ssbos.end())
+            continue;
+         for (unsigned k = 0; k < length; k++) {
+            use.ssbos.push_back(std::make_pair(set, binding + k));
+            if (set == SET_UAV || set == SET_UAV_COUNTER)
+               use.uavs |= binding + k < 32 ? 1u << (binding + k) : 0;
+         }
+         if (use.ssbos.size() > MIN2(in->max_ssbos, DXBC_NIR_MAX_SSBOS) || binding + length > 256) {
+            fail.set("arrays of buffers: more shader buffers than the stage has (%u)", in->max_ssbos);
+            return false;
+         }
+      }
+   }
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
@@ -547,17 +830,16 @@ lower_descriptors(nir_shader *nir, const struct dxbc_nir_input *in, const TexPla
             switch (intr->intrinsic) {
             case nir_intrinsic_vulkan_resource_index: {
                const unsigned set = nir_intrinsic_desc_set(intr);
-               const unsigned binding = nir_intrinsic_binding(intr);
-               if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0])) {
-                  fail.set("indexed resource array (set %u)", set);
-                  return false;
-               }
+               const unsigned binding = nir_intrinsic_binding(intr) +
+                                        (nir_src_is_const(intr->src[0]) ? nir_src_as_uint(intr->src[0]) : 0);
+               /* 0: one buffer, its number is constant */
+               const unsigned length = nir_src_is_const(intr->src[0]) ? 0 : buffer_array_length(nir, set, binding);
                b.cursor = nir_before_instr(instr);
                unsigned index;
                if (set == SET_CBV &&
                    nir_intrinsic_desc_type(intr) == nir_descriptor_type_uniform_buffer) {
                   index = binding;
-                  use.num_ubos = MAX2(use.num_ubos, binding + 1);
+                  use.num_ubos = MAX2(use.num_ubos, binding + MAX2(length, 1));
                } else if ((set == SET_SRV || set == SET_UAV || set == SET_UAV_COUNTER) &&
                           nir_intrinsic_desc_type(intr) == nir_descriptor_type_storage_buffer) {
                   const auto key = std::make_pair(uint32_t(set), uint32_t(binding));
@@ -578,7 +860,10 @@ lower_descriptors(nir_shader *nir, const struct dxbc_nir_input *in, const TexPla
                   fail.set("descriptor set %u type %u", set, (unsigned)nir_intrinsic_desc_type(intr));
                   return false;
                }
-               nir_def_replace(&intr->def, nir_vec2(&b, nir_imm_int(&b, int(index)), nir_imm_int(&b, 0)));
+               nir_def *number = nir_imm_int(&b, int(index));
+               if (length > 1)
+                  number = nir_iadd_imm(&b, nir_umin(&b, intr->src[0].ssa, nir_imm_int(&b, int(length - 1))), int(index));
+               nir_def_replace(&intr->def, nir_vec2(&b, number, nir_imm_int(&b, 0)));
                break;
             }
             case nir_intrinsic_load_vulkan_descriptor:
@@ -1006,25 +1291,30 @@ add_stream_output(nir_shader *nir, const struct dxbc_nir_input *in, Failure &fai
          ralloc_free(xfb);
          return false;
       }
-      nir_variable *var = nir_find_variable_with_location(nir, nir_var_shader_out,
-                                                          VARYING_SLOT_VAR0 + o->register_index);
-      if (!var && in->have_signatures) {
-         /* A system value register: SV_Position is the one stream output
-          * of a D3D10 application in practice. */
-         for (unsigned e = 0; e < in->num_outputs && !var; e++) {
-            if (in->outputs[e].reg != o->register_index)
-               continue;
-            switch (in->outputs[e].system_value) {
-            case 1: var = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_POS); break;
-            case 4: var = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_LAYER); break;
-            case 5: var = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_VIEWPORT); break;
-            case 7: var = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_PRIMITIVE_ID); break;
-            default: break;
-            }
+      /* A system value first: it can share its register with something else. */
+      nir_variable *var = NULL;
+      unsigned component = o->start_component;
+      for (unsigned e = 0; e < in->num_outputs && !var; e++) {
+         const struct dxbc_nir_signature_entry *entry = &in->outputs[e];
+         if (entry->reg != o->register_index || !(entry->mask >> o->start_component & 1))
+            continue;
+         int slot = -1;
+         switch (entry->system_value) {
+         case 1: slot = VARYING_SLOT_POS; break;
+         case 4: slot = VARYING_SLOT_LAYER; break;
+         case 5: slot = VARYING_SLOT_VIEWPORT; break;
+         case 7: slot = VARYING_SLOT_PRIMITIVE_ID; break;
+         default: break;
          }
+         if (slot >= 0)
+            var = nir_find_variable_with_location(nir, nir_var_shader_out, slot);
+         if (var)
+            component -= ffs(entry->mask) - 1;
       }
+      if (!var)
+         var = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_VAR0 + o->register_index);
       if (!var || var->data.compact ||
-          o->start_component + o->num_components > glsl_get_vector_elements(glsl_without_array(var->type))) {
+          component + o->num_components > glsl_get_vector_elements(glsl_without_array(var->type))) {
          fail.set("stream output of o%u not describable", o->register_index);
          ralloc_free(xfb);
          return false;
@@ -1033,8 +1323,8 @@ add_stream_output(nir_shader *nir, const struct dxbc_nir_input *in, Failure &fai
       out->buffer = o->output_buffer;
       out->offset = o->dst_offset * 4;
       out->location = var->data.location;
-      out->component_offset = o->start_component;
-      out->component_mask = BITFIELD_RANGE(o->start_component, o->num_components);
+      out->component_offset = component;
+      out->component_mask = BITFIELD_RANGE(component, o->num_components);
       var->data.always_active_io = true;
       xfb->buffers_written |= BITFIELD_BIT(o->output_buffer);
       xfb->buffers[o->output_buffer].varying_count++;
@@ -1115,68 +1405,6 @@ optimize(nir_shader *nir)
 static bool cs_split_group(nir_shader *nir, unsigned max_threads, struct dxbc_nir_bindings *out_split);
 
 
-/*
- * pow2 tessellator partitioning. SPIR-V has no such spacing: dxbc-spirv
- * declares it as integer, and the tessellator under Gallium (src/poly, the
- * D3D11 reference tessellator without its pow2 mode) then rounds a factor
- * up to the next integer. D3D11 rounds a pow2 factor up to the next power of
- * two in [1, 64]. The hull shader's factors are rounded that way here, so
- * that integer partitioning below sees only powers of two; a factor that is
- * not greater than 0 (or NaN) culls the patch and stays as it is.
- */
-static bool
-dxbc_tess_pow2(const uint32_t *code)
-{
-   if (!code)
-      return false;
-   const uint32_t length = code[1];
-   for (uint32_t i = 2; i < length;) {
-      const uint32_t token = code[i];
-      const uint32_t opcode = token & 0x7ffu;   /* DECODE_D3D10_SB_OPCODE_TYPE */
-      uint32_t size = (token >> 24) & 0x7fu;    /* DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH */
-      if (opcode == 53u)                        /* D3D10_SB_OPCODE_CUSTOMDATA: length in the next DWORD */
-         size = i + 1 < length ? code[i + 1] : 0;
-      if (opcode == 150u)                       /* D3D11_SB_OPCODE_DCL_TESS_PARTITIONING */
-         return ((token >> 11) & 7u) == 2u;     /* D3D11_SB_TESSELLATOR_PARTITIONING_POW2 */
-      if (!size)
-         return false;
-      i += size;
-   }
-   return false;
-}
-
-/* One factor: v > 0 ? 2^ceil(log2(ceil(clamp(v, 1, 64)))) : v, in integers. */
-static nir_def *
-round_pow2_factor(nir_builder *b, nir_def *v)
-{
-   nir_def *f = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, 1.0f)), nir_imm_float(b, 64.0f));
-   nir_def *i = nir_f2u32(b, nir_fceil(b, f));
-   /* ufind_msb(0) = -1: a factor of 1 stays 1. */
-   nir_def *shift = nir_iadd_imm(b, nir_ufind_msb(b, nir_iadd_imm(b, i, -1)), 1);
-   nir_def *p = nir_u2f32(b, nir_ishl(b, nir_imm_int(b, 1), shift));
-   return nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), v), p, v);
-}
-
-static bool
-round_pow2_tess_level(nir_builder *b, nir_intrinsic_instr *intr, void *)
-{
-   if (intr->intrinsic != nir_intrinsic_store_deref)
-      return false;
-   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
-   if (!var || var->data.mode != nir_var_shader_out ||
-       (var->data.location != VARYING_SLOT_TESS_LEVEL_OUTER &&
-        var->data.location != VARYING_SLOT_TESS_LEVEL_INNER))
-      return false;
-   nir_def *value = intr->src[1].ssa;
-   if (value->bit_size != 32)
-      return false;
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < value->num_components; c++)
-      comps[c] = round_pow2_factor(b, nir_channel(b, value, c));
-   nir_src_rewrite(&intr->src[1], nir_vec(b, comps, value->num_components));
-   return true;
-}
 
 static unsigned
 lower_fp16_alu_bit_size(const nir_instr *instr, void * /*data*/)
@@ -1254,6 +1482,55 @@ get_softfp64_nir(const nir_shader_compiler_options *nir_options)
    return ret;
 }
 
+/* A clip or cull distance also goes to the register that holds it: the stage that
+ * reads it finds it there, whatever else the two shaders declare. */
+static void
+mirror_distances(nir_shader *nir, const struct dxbc_nir_input *in)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX && nir->info.stage != MESA_SHADER_TESS_EVAL &&
+       nir->info.stage != MESA_SHADER_GEOMETRY)
+      return;
+   for (unsigned kind = 0; kind < 2; kind++) {
+      nir_variable *var = nir_find_variable_with_location(nir, nir_var_shader_out,
+                                                          kind ? VARYING_SLOT_CULL_DIST0 : VARYING_SLOT_CLIP_DIST0);
+      if (!var)
+         continue;
+      std::vector<unsigned> components;   /* register * 4 + component of each element, as numbered above */
+      for (unsigned i = 0; i < in->num_outputs; i++) {
+         if (in->outputs[i].system_value == 2 + kind && in->outputs[i].reg < 32) {
+            u_foreach_bit(c, in->outputs[i].mask & 0xf)
+               components.push_back(in->outputs[i].reg * 4 + c);
+         }
+      }
+      std::sort(components.begin(), components.end());
+      std::vector<nir_variable *> copies;
+      for (unsigned c : components) {
+         nir_variable *copy = nir_variable_create(nir, nir_var_shader_out, glsl_float_type(), "distance");
+         copy->data.location = VARYING_SLOT_VAR0 + c / 4;
+         copy->data.location_frac = c % 4;
+         copy->data.interpolation = var->data.interpolation;
+         copies.push_back(copy);
+      }
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (deref->deref_type != nir_deref_type_array || nir_deref_instr_get_variable(deref) != var ||
+                !nir_src_is_const(deref->arr.index) || nir_src_as_uint(deref->arr.index) >= copies.size())
+               continue;
+            b.cursor = nir_after_instr(instr);
+            nir_store_var(&b, copies[nir_src_as_uint(deref->arr.index)], intr->src[1].ssa, 1);
+         }
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+}
+
 static nir_shader *
 spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage,
                      const struct dxbc_nir_input *in, Failure &fail,
@@ -1311,17 +1588,23 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    NIR_PASS(_, nir, nir_split_per_member_structs);
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_variable_mode(nir_var_shader_in | nir_var_shader_out | nir_var_system_value), NULL);
+   if (!is_dxil)
+      mirror_distances(nir, in);
    nir_gather_clip_cull_distance_sizes_from_vars(nir);
-   if (nir->info.cull_distance_array_size) {
-      /* The TGSI path makes cull distances clip distances; the driver takes
-       * clip distances only. */
-      fail.set("SV_CullDistance");
-      ralloc_free(nir);
-      return NULL;
-   }
+   /* f32tof16 rounds toward zero, PackHalf2x16 to the nearest. */
+   NIR_PASS(_, nir, nir_shader_alu_pass, pack_half_toward_zero, nir_metadata_control_flow, NULL);
+   /* Cull distances follow the clip distances in the same outputs. */
+   if (nir->info.cull_distance_array_size)
+      NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars);
 
    /* The texture units: the TGSI path's pairing, or (shader model 5
     * stages) planned here. */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_indexed_textures, nir_metadata_control_flow, &fail);
+   if (fail.failed) {
+      ralloc_free(nir);
+      return NULL;
+   }
    TexPlan plan;
    if (in->tex_slot_count) {
       plan.count = MIN2(in->tex_slot_count, unsigned(DXBC_NIR_MAX_TEX_SLOTS));
@@ -1342,6 +1625,11 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_variable_mode(nir_var_mem_ubo | nir_var_mem_ssbo),
             nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_indexed_buffers, nir_metadata_none, &fail);
+   if (fail.failed) {
+      ralloc_free(nir);
+      return NULL;
+   }
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_variable_mode(nir_var_uniform | nir_var_image | nir_var_mem_ubo | nir_var_mem_ssbo), NULL);
@@ -1415,8 +1703,6 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
       NIR_PASS(_, nir, nir_lower_int64);
    }
    NIR_PASS(_, nir, nir_lower_bit_size, lower_fp16_alu_bit_size, NULL);
-   if (!is_dxil && stage == MESA_SHADER_TESS_CTRL && dxbc_tess_pow2(in->code))
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, round_pow2_tess_level, nir_metadata_control_flow, nullptr);
    optimize(nir);
 
    if (stage == MESA_SHADER_FRAGMENT)
@@ -1440,9 +1726,11 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
       return NULL;
    }
    struct dxbc_nir_bindings split = {};
+   unsigned cs_threads = 0;
    if (stage == MESA_SHADER_COMPUTE) {
       const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                                nir->info.workgroup_size[2];
+      cs_threads = threads;
       if (nir->info.workgroup_size_variable || !threads) {
          fail.set("thread group %ux%ux%u: variable or empty workgroup unsupported",
                   nir->info.workgroup_size[0], nir->info.workgroup_size[1],
@@ -1477,6 +1765,7 @@ spirv_to_gallium_nir(const std::vector<uint32_t> &words, mesa_shader_stage stage
       }
       out->cs_split_dim = split.cs_split_dim;
       out->cs_split_factor = split.cs_split_factor;
+      out->cs_threads = cs_threads;
    }
 
    if (nir->info.stage == MESA_SHADER_GEOMETRY && (nir->info.gs.active_stream_mask & ~1u)) {
@@ -1629,10 +1918,15 @@ dxbc_nir_translate(const struct dxbc_nir_input *in, char *why, size_t why_size)
       return NULL;
    }
 
+   const std::vector<dxbc_nir_signature_entry> outputs = named_outputs(in);
+   struct dxbc_nir_input named = *in;
+   named.outputs = outputs.data();
+   named.num_outputs = (unsigned)outputs.size();
+
    std::vector<uint32_t> words;
-   if (!dxbc_to_spirv(in, words, fail))
+   if (!dxbc_to_spirv(&named, words, fail))
       return NULL;
-   return spirv_to_gallium_nir(words, stage, in, fail);
+   return spirv_to_gallium_nir(words, stage, &named, fail);
 }
 
 #ifdef HAVE_DXIL_SPIRV
@@ -1664,23 +1958,136 @@ dxil_stage_to_mesa(dxil_spv_shader_stage st)
    }
 }
 
+/*
+ * The registers of the shader under the numbers that the rest of this file and
+ * the driver use. A register of space 0 keeps its number if that is in range,
+ * all others move to numbers that are free.
+ */
+struct RegisterMap {
+   struct Entry {
+      unsigned kind, space, reg, count, slot;
+      unsigned limit;
+   };
+   std::vector<Entry> entries;
+   unsigned max_images = 0;
+
+   static bool is_buffer(dxil_spv_resource_kind kind)
+   {
+      return kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
+   }
+   void add(unsigned kind, const dxil_spv_d3d_binding &d)
+   {
+      static const unsigned limits[] = { 14, 128, 32, 16 };
+      Entry e = { kind, d.register_space, d.register_index, d.range_size ? d.range_size : 1u, 0, limits[kind] };
+      e.count = MIN2(e.count, unsigned(DXBC_NIR_MAX_INDEXED));   /* or without a size */
+      if (kind == DXBC_NIR_UAV && !is_buffer(d.kind))
+         e.limit = MIN2(e.limit, max_images);
+      for (const Entry &o : entries) {
+         if (o.kind == kind && o.space == e.space && o.reg == e.reg)
+            return;
+      }
+      entries.push_back(e);
+   }
+   /* false: more registers than there are numbers. */
+   bool number()
+   {
+      bool taken[4][128] = {};
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (Entry &e : entries) {
+            const bool stays = !e.space && e.reg < e.limit && e.count <= e.limit - e.reg;
+            if (stays != (pass == 0))
+               continue;
+            unsigned at = stays ? e.reg : 0;
+            for (unsigned k = 0; !stays && k < e.count && at + e.count <= e.limit; k++) {
+               if (taken[e.kind][at + k]) {
+                  at += k + 1;
+                  k = ~0u;   /* from the start of the next place */
+               }
+            }
+            if (at + e.count > e.limit)
+               return false;
+            for (unsigned k = 0; k < e.count; k++)
+               taken[e.kind][at + k] = true;
+            e.slot = at;
+         }
+      }
+      return true;
+   }
+   unsigned slot(unsigned kind, const dxil_spv_d3d_binding &d) const
+   {
+      for (const Entry &e : entries) {
+         if (e.kind == kind && e.space == d.register_space && d.register_index >= e.reg && d.register_index - e.reg < e.count)
+            return e.slot + d.register_index - e.reg;
+      }
+      return d.register_index;
+   }
+   bool report(struct dxbc_nir_bindings *out) const
+   {
+      for (const Entry &e : entries) {
+         if (!e.space && e.slot == e.reg)
+            continue;
+         if (out->num_moved >= ARRAY_SIZE(out->moved))
+            return false;
+         struct dxbc_nir_bindings::dxbc_nir_moved &m = out->moved[out->num_moved++];
+         m.kind = (unsigned char)e.kind;
+         m.slot = (unsigned char)e.slot;
+         m.count = (unsigned short)e.count;
+         m.space = e.space;
+         m.reg = e.reg;
+      }
+      return true;
+   }
+};
+
 static dxil_spv_bool
-dxil_cbv_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_cbv_vulkan_binding *vk)
+scan_cbv(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_cbv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   static_cast<RegisterMap *>(map)->add(DXBC_NIR_CBV, *d3d);
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+scan_srv(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_srv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   static_cast<RegisterMap *>(map)->add(DXBC_NIR_SRV, *d3d);
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+scan_sampler(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   static_cast<RegisterMap *>(map)->add(DXBC_NIR_SAMPLER, *d3d);
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+scan_uav(void *map, const dxil_spv_uav_d3d_binding *d3d, dxil_spv_uav_vulkan_binding *vk)
+{
+   memset(vk, 0, sizeof(*vk));
+   static_cast<RegisterMap *>(map)->add(DXBC_NIR_UAV, d3d->d3d_binding);
+   return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool
+dxil_cbv_remap(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_cbv_vulkan_binding *vk)
 {
    memset(vk, 0, sizeof(*vk));
    vk->push_constant = DXIL_SPV_FALSE;
    vk->vulkan.uniform_binding.set = SET_CBV;
-   vk->vulkan.uniform_binding.binding = d3d->register_index;
+   vk->vulkan.uniform_binding.binding = static_cast<const RegisterMap *>(map)->slot(DXBC_NIR_CBV, *d3d);
    vk->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
    return DXIL_SPV_TRUE;
 }
 
 static dxil_spv_bool
-dxil_srv_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_srv_vulkan_binding *vk)
+dxil_srv_remap(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_srv_vulkan_binding *vk)
 {
    memset(vk, 0, sizeof(*vk));
    vk->buffer_binding.set = SET_SRV;
-   vk->buffer_binding.binding = d3d->register_index;
+   vk->buffer_binding.binding = static_cast<const RegisterMap *>(map)->slot(DXBC_NIR_SRV, *d3d);
    if (d3d->kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
        d3d->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER) {
       vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
@@ -1691,21 +2098,21 @@ dxil_srv_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_srv_vulkan_bind
 }
 
 static dxil_spv_bool
-dxil_sampler_remap(void *, const dxil_spv_d3d_binding *d3d, dxil_spv_vulkan_binding *vk)
+dxil_sampler_remap(void *map, const dxil_spv_d3d_binding *d3d, dxil_spv_vulkan_binding *vk)
 {
    memset(vk, 0, sizeof(*vk));
    vk->set = SET_SAMPLER;
-   vk->binding = d3d->register_index;
+   vk->binding = static_cast<const RegisterMap *>(map)->slot(DXBC_NIR_SAMPLER, *d3d);
    vk->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
    return DXIL_SPV_TRUE;
 }
 
 static dxil_spv_bool
-dxil_uav_remap(void *, const dxil_spv_uav_d3d_binding *d3d, dxil_spv_uav_vulkan_binding *vk)
+dxil_uav_remap(void *map, const dxil_spv_uav_d3d_binding *d3d, dxil_spv_uav_vulkan_binding *vk)
 {
    memset(vk, 0, sizeof(*vk));
    vk->buffer_binding.set = SET_UAV;
-   vk->buffer_binding.binding = d3d->d3d_binding.register_index;
+   vk->buffer_binding.binding = static_cast<const RegisterMap *>(map)->slot(DXBC_NIR_UAV, d3d->d3d_binding);
    if (d3d->d3d_binding.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER ||
        d3d->d3d_binding.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER) {
       vk->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
@@ -1714,7 +2121,7 @@ dxil_uav_remap(void *, const dxil_spv_uav_d3d_binding *d3d, dxil_spv_uav_vulkan_
    }
    if (d3d->has_counter) {
       vk->counter_binding.set = SET_UAV_COUNTER;
-      vk->counter_binding.binding = d3d->d3d_binding.register_index;
+      vk->counter_binding.binding = vk->buffer_binding.binding;
       vk->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
    }
    return DXIL_SPV_TRUE;
@@ -1787,6 +2194,23 @@ dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
       return NULL;
    }
 
+   if (stage == MESA_SHADER_TESS_CTRL)
+      dxil_hull_add_entry(blob);
+
+   RegisterMap map;
+   map.max_images = in->max_images;
+   res = dxil_spv_parsed_blob_scan_resources(blob, scan_srv, scan_sampler, scan_cbv, scan_uav, &map);
+   if (res != DXIL_SPV_SUCCESS || !map.number()) {
+      if (res != DXIL_SPV_SUCCESS)
+         fail.set("resources of the shader (%d): %s", (int)res, log_state.first_error.c_str());
+      else
+         fail.set("more registers than the stage has");
+      dxil_spv_parsed_blob_free(blob);
+      dxil_spv_set_thread_log_callback(nullptr, nullptr);
+      dxil_spv_end_thread_allocator_context();
+      return NULL;
+   }
+
    dxil_spv_converter conv = nullptr;
    res = dxil_spv_create_converter(blob, &conv);
    if (res != DXIL_SPV_SUCCESS || !conv) {
@@ -1797,10 +2221,10 @@ dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
       return NULL;
    }
 
-   dxil_spv_converter_set_cbv_remapper(conv, dxil_cbv_remap, nullptr);
-   dxil_spv_converter_set_srv_remapper(conv, dxil_srv_remap, nullptr);
-   dxil_spv_converter_set_sampler_remapper(conv, dxil_sampler_remap, nullptr);
-   dxil_spv_converter_set_uav_remapper(conv, dxil_uav_remap, nullptr);
+   dxil_spv_converter_set_cbv_remapper(conv, dxil_cbv_remap, &map);
+   dxil_spv_converter_set_srv_remapper(conv, dxil_srv_remap, &map);
+   dxil_spv_converter_set_sampler_remapper(conv, dxil_sampler_remap, &map);
+   dxil_spv_converter_set_uav_remapper(conv, dxil_uav_remap, &map);
    /* Leave vertex/stage IO remappers unset so dxil-spirv keeps its default
     * { start_row, start_col } locations (dxil_spirv_c's stage_io wrapper leaves
     * start_row zeroed). */
@@ -1861,8 +2285,33 @@ dxil_nir_translate(const struct dxbc_nir_input *in, uint32_t code_bytes,
       return NULL;
 
    /* dxil-spirv always emits OpEntryPoint with name "main". */
-   return spirv_to_gallium_nir(words, stage, in, fail, "main", true);
+   struct nir_shader *nir = spirv_to_gallium_nir(words, stage, in, fail, "main", true);
+   if (nir && in->bindings && !map.report(in->bindings)) {
+      fail.set("more than %u register ranges in spaces", unsigned(ARRAY_SIZE(in->bindings->moved)));
+      ralloc_free(nir);
+      return NULL;
+   }
+   return nir;
 #endif
+}
+
+extern "C" bool
+dxbc_nir_set_stream_output(struct nir_shader *nir, const struct pipe_stream_output_info *so,
+                           int position_reg, char *why, size_t why_size)
+{
+   Failure fail;
+   fail.why = why;
+   fail.size = why_size;
+   struct dxbc_nir_signature_entry position = {};
+   position.system_value = 1;
+   position.reg = (uint32_t)MAX2(position_reg, 0);
+   position.mask = 0xf;
+   struct dxbc_nir_input in = {};
+   in.stream_output = so;
+   in.have_signatures = true;
+   in.outputs = &position;
+   in.num_outputs = position_reg >= 0 ? 1 : 0;
+   return add_stream_output(nir, &in, fail);
 }
 
 extern "C" void
@@ -1878,6 +2327,75 @@ dxbc_nir_merge_tess_info(struct nir_shader *tes, const struct nir_shader *tcs)
    tes->info.tess.tcs_vertices_out = tcs->info.tess.tcs_vertices_out;
    /* Upper left (SPIR-V's default domain origin) -> lower left (Gallium). */
    tes->info.tess.ccw = !(tcs->info.tess.ccw || tes->info.tess.ccw);
+}
+
+/* The variables of dxbc_nir_alpha_to_red: what replaces each colour output. */
+struct AlphaOutputs {
+   nir_variable *red[8];
+};
+
+static bool
+alpha_store_to_red(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const AlphaOutputs *outputs = (const AlphaOutputs *)data;
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var || var->data.mode != nir_var_shader_out || var->data.index ||
+       var->data.location < FRAG_RESULT_DATA0 || var->data.location > FRAG_RESULT_DATA7)
+      return false;
+   nir_variable *red = outputs->red[var->data.location - FRAG_RESULT_DATA0];
+   if (!red || var == red || var->data.location_frac > 3)
+      return false;
+   const unsigned alpha = 3 - var->data.location_frac;
+   if (alpha >= intr->num_components || !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(alpha)))
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *value = nir_f2f32(b, nir_channel(b, intr->src[1].ssa, alpha));
+   nir_store_var(b, red, nir_replicate(b, value, 4), 0xf);
+   return true;
+}
+
+extern "C" bool
+dxbc_nir_alpha_to_red(struct nir_shader *nir, unsigned targets)
+{
+   AlphaOutputs outputs = {};
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location < FRAG_RESULT_DATA0 || var->data.location > FRAG_RESULT_DATA7 ||
+          !(targets & BITFIELD_BIT(var->data.location - FRAG_RESULT_DATA0)) || var->data.index)
+         continue;
+      if (!glsl_type_is_vector_or_scalar(var->type) ||
+          glsl_get_base_type(var->type) == GLSL_TYPE_INT || glsl_get_base_type(var->type) == GLSL_TYPE_UINT)
+         return false;
+      outputs.red[var->data.location - FRAG_RESULT_DATA0] = var;   /* replaced below */
+   }
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(outputs.red); i++) {
+      const nir_variable *old = outputs.red[i];
+      if (!old)
+         continue;
+      nir_variable *red = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "alpha_target");
+      red->data.location = FRAG_RESULT_DATA0 + i;
+      red->data.driver_location = old->data.driver_location;
+      outputs.red[i] = red;
+   }
+   nir_shader_intrinsics_pass(nir, alpha_store_to_red, nir_metadata_control_flow, &outputs);
+   nir_foreach_shader_out_variable_safe(var, nir) {
+      if (var->data.index || var->data.location < FRAG_RESULT_DATA0 || var->data.location > FRAG_RESULT_DATA7)
+         continue;
+      nir_variable *red = outputs.red[var->data.location - FRAG_RESULT_DATA0];
+      if (red && red != var)
+         var->data.mode = nir_var_shader_temp;
+   }
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables, (nir_variable_mode)(nir_var_function_temp | nir_var_shader_temp), NULL);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return true;
 }
 
 extern "C" bool

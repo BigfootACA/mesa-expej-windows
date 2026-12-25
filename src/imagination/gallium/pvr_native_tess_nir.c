@@ -3,6 +3,7 @@
 #include "pvr_native_tess_nir.h"
 
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_builtin_builder.h"
 #include "poly/geometry.h"
 
 static int
@@ -278,7 +279,8 @@ pvr_native_tess_control(const nir_shader *tcs, unsigned patch_vertices,
 }
 
 nir_shader *
-pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned patches_per_instance)
+pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned patches_per_instance,
+                         bool primitive_id)
 {
    nir_shader *nir = nir_shader_clone(NULL, tes);
    if (!nir)
@@ -286,6 +288,13 @@ pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned 
    const struct tess_io io = {
       .output_vertices = tcs_vertices, .patches_per_instance = patches_per_instance,
    };
+   if (primitive_id) {
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+      nir_variable *number = nir_create_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_PRIMITIVE_ID,
+                                                               glsl_int_type());
+      number->data.interpolation = INTERP_MODE_FLAT;
+      nir_store_var(&b, number, nir_load_primitive_id(&b), 1);
+   }
    nir_lower_tess_coord_z(nir, nir->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES);
    tess_lower_io(nir, &io, false);
    nir->info.stage = MESA_SHADER_VERTEX;
@@ -293,4 +302,139 @@ pvr_native_tess_evaluate(const nir_shader *tes, unsigned tcs_vertices, unsigned 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    nir->info.num_ssbos = PVR_NATIVE_TESS_DATA + 1;
    return nir;
+}
+
+static bool
+lower_geometry_patch_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_array_var_imm(b, data, 0));
+   return true;
+}
+
+nir_shader *
+pvr_native_tess_geometry(const nir_shader *gs)
+{
+   nir_shader *nir = nir_shader_clone(NULL, gs);
+   if (!nir)
+      return NULL;
+   nir_lower_system_values(nir);
+   nir_variable *number = nir_create_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID,
+                                                            glsl_array_type(glsl_int_type(), nir->info.gs.vertices_in, 0));
+   nir_shader_intrinsics_pass(nir, lower_geometry_patch_id, nir_metadata_control_flow, number);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return nir;
+}
+
+struct wire_var {
+   nir_variable *out, *vertices[3];
+   bool flat;
+};
+
+static void
+wire_emit(nir_builder *b, const struct wire_var *vars, unsigned count, unsigned vertex)
+{
+   for (unsigned i = 0; i < count; i++)
+      nir_copy_var(b, vars[i].out, vars[i].vertices[vars[i].flat ? 0 : vertex]);
+   nir_emit_vertex(b, 0);
+}
+
+nir_shader *
+pvr_native_wireframe_geometry(const nir_shader *gs, uint64_t flat, int cull)
+{
+   nir_shader *nir = nir_shader_clone(NULL, gs);
+   if (!nir)
+      return NULL;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *old[VARYING_SLOT_MAX];
+   struct wire_var vars[ARRAY_SIZE(old)];
+   unsigned count = 0;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (count == ARRAY_SIZE(old))
+         goto fail;
+      old[count++] = var;
+   }
+   flat |= VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+   const struct wire_var *position = NULL;
+   /* What the shader writes becomes the third of the last three vertices. */
+   for (unsigned i = 0; i < count; i++) {
+      nir_variable *var = old[i];
+      vars[i].out = nir_variable_clone(var, nir);
+      nir_shader_add_variable(nir, vars[i].out);
+      vars[i].flat = flat & BITFIELD64_BIT(var->data.location);
+      if (var->data.location == VARYING_SLOT_POS)
+         position = &vars[i];
+      var->data.mode = nir_var_shader_temp;
+      var->data.compact = false;
+      var->data.location = -1;
+      var->data.location_frac = 0;
+      vars[i].vertices[0] = nir_variable_create(nir, nir_var_shader_temp, var->type, "first");
+      vars[i].vertices[1] = nir_variable_create(nir, nir_var_shader_temp, var->type, "second");
+      vars[i].vertices[2] = var;
+   }
+   if (!position || nir->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)
+      goto fail;
+   nir_fixup_deref_modes(nir);
+
+   struct util_dynarray ends;
+   util_dynarray_init(&ends, NULL);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_emit_vertex || op == nir_intrinsic_end_primitive)
+            util_dynarray_append(&ends, instr);
+      }
+   }
+   nir_variable *number = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "strip vertices");
+   nir_builder builder = nir_builder_at(nir_before_impl(impl)), *b = &builder;
+   nir_store_var(b, number, nir_imm_int(b, 0), 1);
+   util_dynarray_foreach(&ends, nir_instr *, instr) {
+      b->cursor = nir_before_instr(*instr);
+      if (nir_instr_as_intrinsic(*instr)->intrinsic == nir_intrinsic_end_primitive) {
+         nir_store_var(b, number, nir_imm_int(b, 0), 1);
+         nir_instr_remove(*instr);
+         continue;
+      }
+      nir_def *vertices = nir_load_var(b, number);
+      nir_def *drawn = nir_uge_imm(b, vertices, 2);
+      if (cull) {
+         /* The sign of the area on the screen, also with vertices behind the eye. */
+         nir_def *p[3];
+         for (unsigned i = 0; i < 3; i++)
+            p[i] = nir_channels(b, nir_load_var(b, position->vertices[i]), 0xb);
+         nir_def *area = nir_fdot3(b, p[0], nir_cross3(b, p[1], p[2]));
+         area = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, vertices, 1), 0), nir_fneg(b, area), area);
+         nir_def *zero = nir_imm_float(b, 0.0f);
+         drawn = nir_iand(b, drawn, cull > 0 ? nir_flt(b, area, zero) : nir_flt(b, zero, area));
+      }
+      nir_push_if(b, drawn);
+      for (unsigned i = 0; i < 4; i++)
+         wire_emit(b, vars, count, i % 3);
+      nir_end_primitive(b, 0);
+      nir_pop_if(b, NULL);
+      for (unsigned i = 0; i < count; i++) {
+         nir_copy_var(b, vars[i].vertices[0], vars[i].vertices[1]);
+         nir_copy_var(b, vars[i].vertices[1], vars[i].vertices[2]);
+      }
+      nir_store_var(b, number, nir_iadd_imm(b, vertices, 1), 1);
+      nir_instr_remove(*instr);
+   }
+   util_dynarray_fini(&ends);
+   nir_progress(true, impl, nir_metadata_none);
+   nir->info.gs.output_primitive = MESA_PRIM_LINE_STRIP;
+   nir->info.gs.vertices_out = (MAX2(nir->info.gs.vertices_out, 3) - 2) * 4;
+   nir_split_var_copies(nir);
+   nir_lower_var_copies(nir);
+   nir_lower_global_vars_to_local(nir);
+   nir_lower_vars_to_ssa(nir);
+   nir_shader_gather_info(nir, impl);
+   return nir;
+
+fail:
+   ralloc_free(nir);
+   return NULL;
 }

@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * SunxiPvrD12Bridge.cpp - Exports PowerVR BXM-4-64 MC1 hardware shader
- * compilation (DXBC SM 5.0/5.1 -> SPIR-V -> NIR -> Rogue USC), CDM compute
- * dispatch, and TA/3D graphics rendering (MRT, DSV depth/stencil, Blend,
- * dynamic samplers, persistent GPU resource cache + batched draws) from
- * sunxi_gpu_umd.dll for use by sunxi_gpu_d3d12.dll.
+ * SunxiPvrD12Bridge.cpp - What sunxi_gpu_d3d12.dll runs its command lists on:
+ * shader translation (DXBC / DXIL -> NIR -> the GPU's code), draws,
+ * dispatches, clears, copies and queries on the PowerVR Gallium context. See
+ * sunxi_pvr_d12_bridge.h for the memory model.
  */
 #include "DxbcNir.h"
 #include "Format.h"
+#include "OutputMerger.h"
 #include "sunxi_bc_emul.h"
 #include "sunxi_dxva_h264.h"
 #include "sunxi_dxva_hevc.h"
@@ -22,6 +22,8 @@
 #include "util/box.h"
 #include "util/mesa-blake3.h"
 #include "util/u_inlines.h"
+#include "util/u_sampler.h"
+#include "util/u_upload_mgr.h"
 #include "util/u_memory.h"
 #include "util/format/u_format.h"
 #include "util/sunxi_trace.h"
@@ -29,6 +31,10 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <list>
+#include <map>
+#include <new>
+#include <unordered_set>
 #include <vector>
 
 #include "../../../../../drivers/sunxi_gpu/umd/d3d12/sunxi_pvr_d12_bridge.h"
@@ -48,48 +54,56 @@ extern "C" bool pvr_native_resource_bo_info(struct pipe_resource *resource, uint
 extern "C" void *pvr_native_os_bo_map(uint32_t handle);
 extern "C" void pvr_native_os_sync_map(void *addr);
 extern "C" int pvr_native_os_munmap(void *addr, size_t length);
+extern "C" bool pvr_native_clear_rect(struct pipe_context *ctx, struct pipe_resource *resource, unsigned level, unsigned layer,
+                                      unsigned view_format, const union pipe_color_union *color,
+                                      unsigned x, unsigned y, unsigned width, unsigned height);
 
 #define SUNXI_D12_RESOURCE_FLAG_ENGINE (PIPE_RESOURCE_FLAG_DRV_PRIV << 2)
 
 namespace {
 
-constexpr size_t kTexCacheSlots = 128;
-constexpr size_t kBufCacheSlots = 256;
-constexpr size_t kCsoCacheSlots = 16;
+constexpr size_t kCsoCacheSlots = 64;
 
-constexpr unsigned kStorageBufBind =
-   PIPE_BIND_SHADER_BUFFER | PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW;
+/* A DEFAULT heap allocation that is used as buffers. */
+struct D12Buffer {
+   uint8_t *base;
+   uint64_t bytes;
+   struct pipe_resource *res;
+   bool gpu_newer;           /* than the CPU shadow */
+   bool cpu_newer;
+};
 
-struct PvrTexCacheEntry {
-   void *cpu_ptr;
-   enum pipe_texture_target target;
-   uint32_t width, height, depth0, array_size, mip_levels, row_pitch, dxgi_format;
-   uint32_t sample_count;
-   uint64_t alloc_bytes;
-   unsigned bind;
-   uint64_t hash;
-   uint64_t lru;
-   bool gpu_depth_valid;
-   bool gpu_dirty;
-   bool gpu_valid;
-   bool gpu_only;
-   bool share_exported;
-   bool share_imported;
+struct D12ViewKey {
+   uint32_t format, dim, first_mip, num_mips, first_layer, num_layers, swizzle;
+};
+
+struct D12Texture {
+   SunxiD12Tex id;
+   struct pipe_resource *res;
+   enum pipe_format source;  /* of the CPU shadow: block compressed formats are kept decoded */
+   bool gpu_newer;
+   bool cpu_newer;
+   bool imported;
    uint64_t share_token;
-   uint64_t dirty_mask;
-   struct pipe_resource *res;
+   std::vector<std::pair<D12ViewKey, struct pipe_sampler_view *>> views;
 };
 
-struct PvrBufCacheEntry {
-   void *cpu_ptr;
-   uint64_t size_bytes;
-   unsigned bind;
-   uint64_t hash;
-   uint64_t lru;
-   bool gpu_dirty;
-   bool gpu_only;
+/* What a draw used of an upload heap. Small ranges are streamed; large ones have a
+ * buffer of their own that gets the pages that changed. */
+struct D12Range {
    struct pipe_resource *res;
+   unsigned offset;
 };
+struct D12Mirror {
+   struct pipe_resource *res;
+   std::vector<uint8_t> shadow;
+   uint64_t execution;       /* the last one that looked at the memory */
+   bool gpu_wrote;
+};
+constexpr uint64_t kStreamBytes = 65536;
+constexpr uint64_t kMirrorLife = 256;   /* executions without use */
+
+typedef std::pair<const uint8_t *, uint64_t> D12RangeKey;
 
 template <typename KeyT>
 struct PvrCsoCacheEntry {
@@ -107,21 +121,27 @@ struct PvrD12Ctx {
    CRITICAL_SECTION lock;
    struct pipe_screen *screen;
    struct pipe_context *pipe;
-   void *blend_default;
-   void *dsa_default;
+   void *empty_fs;
    void *sampler_linear;
-   void *sampler_point;
-   uint64_t lru_clock;
-   PvrTexCacheEntry tex_cache[kTexCacheSlots];
-   PvrBufCacheEntry buf_cache[kBufCacheSlots];
-   PvrCsoCacheEntry<struct pipe_rasterizer_state> rast_cache[kCsoCacheSlots];
-   PvrCsoCacheEntry<struct pipe_blend_state> blend_cache[kCsoCacheSlots];
-   PvrCsoCacheEntry<struct pipe_depth_stencil_alpha_state> dsa_cache[kCsoCacheSlots];
-   PvrCsoCacheEntry<struct pipe_sampler_state> samp_cache[kCsoCacheSlots];
-   PvrCsoCacheEntry<PvrVelemKey> velem_cache[kCsoCacheSlots];
+   struct pipe_resource *zero;                     /* 64 KiB for null descriptors */
+   struct pipe_sampler_view *null_views[8];        /* SUNXI_D12_TEX_DIM_*, 7: buffer */
+   uint64_t execution;
+   uint64_t inline_serial;
+   bool shader_writes;                             /* since the last barrier */
+   std::map<uint8_t *, D12Buffer> buffers;
+   std::list<D12Texture> textures;
+   std::unordered_set<void *> cpu_written;         /* textures without an image yet */
+   std::map<D12RangeKey, D12Range> ranges;
+   std::map<D12RangeKey, D12Mirror> mirrors;
+   std::vector<PvrCsoCacheEntry<struct pipe_rasterizer_state>> rast_cache;
+   std::vector<PvrCsoCacheEntry<struct pipe_blend_state>> blend_cache;
+   std::vector<PvrCsoCacheEntry<struct pipe_depth_stencil_alpha_state>> dsa_cache;
+   std::vector<PvrCsoCacheEntry<struct pipe_sampler_state>> samp_cache;
+   std::vector<PvrCsoCacheEntry<PvrVelemKey>> velem_cache;
    size_t rast_next, blend_next, dsa_next, samp_next, velem_next;
    struct pipe_framebuffer_state bound_fb;
    bool has_bound_fb;
+   struct pipe_stream_output_target *so[SUNXI_D12_MAX_SO];
 };
 
 struct PvrD12TesVariant {
@@ -129,41 +149,66 @@ struct PvrD12TesVariant {
    void *cso;
 };
 
+/* A pixel shader for dual source blending (kFsDualSource) or A8 targets (a bit each). */
+struct PvrD12FsVariant {
+   uint32_t key;
+   void *cso;
+};
+static constexpr uint32_t kFsDualSource = 0x100;
+
 struct PvrD12Shader {
    uint32_t stage;
    struct nir_shader *nir;
    void *cso;
-   void *dual_src_cso;
+   PvrD12FsVariant fs_variants[4];
+   bool vertex_so;           /* "geometry shader" that is a vertex shader with stream output */
+   bool no_raster;           /* streams only */
+   int position_reg;         /* of a vertex shader; -1: none */
+   unsigned units;           /* texture units in use */
+   uint32_t cbvs;            /* constant buffers in use */
+   uint32_t so_strides[SUNXI_D12_MAX_SO];
    struct dxbc_nir_bindings bindings;
    PvrD12TesVariant tes_variants[4];
 };
+
+/* A state object for key, from the cache or made by create. */
+template <typename KeyT, typename CreateT, typename DeleteT>
+static void *CachedCso(std::vector<PvrCsoCacheEntry<KeyT>> &cache, size_t &next, const KeyT &key,
+                       CreateT create, DeleteT destroy)
+{
+   for (auto &e : cache)
+      if (e.valid && !memcmp(&e.key, &key, sizeof key))
+         return e.cso;
+   if (cache.size() < kCsoCacheSlots) {
+      cache.push_back({});
+      next = cache.size() - 1;
+   } else {
+      next = (next + 1) % kCsoCacheSlots;
+   }
+   auto &e = cache[next];
+   if (e.valid && e.cso)
+      destroy(e.cso);
+   e.key = key;
+   e.cso = create(&e.key);
+   e.valid = e.cso != NULL;
+   return e.cso;
+}
 
 static bool IsDualSrcFactor(uint32_t b)
 {
    return b >= 16u && b <= 19u;
 }
 
-static bool IsDualSrcBlend(const SunxiPvrD12DrawDesc *desc)
+static bool IsDualSrcBlend(const SunxiD12DrawDesc *desc)
 {
-   if (!desc || desc->logic_op_enable) return false;
-   if (desc->blend_enable &&
-       (IsDualSrcFactor(desc->src_blend) || IsDualSrcFactor(desc->dst_blend) ||
-        IsDualSrcFactor(desc->src_blend_alpha) || IsDualSrcFactor(desc->dst_blend_alpha)))
-      return true;
-   if (desc->independent_blend_enable && desc->rt_blends[0].blend_enable &&
-       (IsDualSrcFactor(desc->rt_blends[0].src_blend) || IsDualSrcFactor(desc->rt_blends[0].dst_blend) ||
-        IsDualSrcFactor(desc->rt_blends[0].src_blend_alpha) || IsDualSrcFactor(desc->rt_blends[0].dst_blend_alpha)))
-      return true;
-   return false;
+   const SunxiPvrD12RtBlendDesc &b = desc->rt_blends[0];
+   return !desc->logic_op_enable && b.blend_enable &&
+          (IsDualSrcFactor(b.src_blend) || IsDualSrcFactor(b.dst_blend) ||
+           IsDualSrcFactor(b.src_blend_alpha) || IsDualSrcFactor(b.dst_blend_alpha));
 }
 
-static void *GetOrCreateDualSrcFsCso(struct pipe_context *pipe, PvrD12Shader *ps)
+static void MoveToDualSource(struct nir_shader *nir)
 {
-   if (!pipe || !ps || ps->stage != SUNXI_D12_STAGE_PS) return NULL;
-   if (ps->dual_src_cso) return ps->dual_src_cso;
-   if (!ps->nir) return ps->cso;
-   struct nir_shader *nir = nir_shader_clone(NULL, ps->nir);
-   if (!nir) return ps->cso;
    nir_foreach_shader_out_variable(var, nir) {
       if (var->data.location == FRAG_RESULT_DATA1) {
          var->data.location = FRAG_RESULT_DATA0;
@@ -187,11 +232,43 @@ static void *GetOrCreateDualSrcFsCso(struct pipe_context *pipe, PvrD12Shader *ps
       }
    }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+/* The pixel shader for a draw; key: kFsDualSource and the A8 targets, 0 for the plain one. */
+static void *FsCso(struct pipe_context *pipe, PvrD12Shader *ps, uint32_t key)
+{
+   if (!key || !ps->nir)
+      return ps->cso;
+   PvrD12FsVariant *slot = NULL;
+   for (auto &v : ps->fs_variants) {
+      if (v.key == key)
+         return v.cso;
+      if (!v.key && !slot)
+         slot = &v;
+   }
+   struct nir_shader *nir = nir_shader_clone(NULL, ps->nir);
+   if (!nir)
+      return ps->cso;
+   if (key & kFsDualSource)
+      MoveToDualSource(nir);
+   if ((key & 0xff) && !dxbc_nir_alpha_to_red(nir, key & 0xff)) {
+      ralloc_free(nir);
+      return ps->cso;
+   }
    struct pipe_shader_state st = {};
    st.type = PIPE_SHADER_IR_NIR;
    st.ir.nir = nir;
-   ps->dual_src_cso = pipe->create_fs_state(pipe, &st);
-   return ps->dual_src_cso ? ps->dual_src_cso : ps->cso;
+   void *cso = pipe->create_fs_state(pipe, &st);
+   if (!cso)
+      return ps->cso;
+   if (!slot) {
+      slot = &ps->fs_variants[0];
+      pipe->bind_fs_state(pipe, NULL);
+      pipe->delete_fs_state(pipe, slot->cso);
+   }
+   slot->key = key;
+   slot->cso = cso;
+   return cso;
 }
 
 static uint32_t D12TessKey(const struct nir_shader *hs)
@@ -232,33 +309,6 @@ static void *GetOrCreateTesCso(struct pipe_context *pipe, PvrD12Shader *ds, cons
       ds->tes_variants[slot].cso = cso;
    }
    return cso;
-}
-
-/* Fast sampled FNV-1a fingerprint so static VBs/IBs/textures skip redundant uploads
- * while still catching dynamic CPU buffer edits (uniforms, animated meshes). */
-static uint64_t QuickHash(const void *data, size_t bytes)
-{
-   const uint8_t *p = (const uint8_t *)data;
-   uint64_t h = 14695981039346656037ULL ^ (uint64_t)bytes;
-   if (!p || !bytes) return h;
-   if (bytes <= 256) {
-      for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
-   } else {
-      /* Sample head, tail, and 16 evenly spaced 8-byte chunks */
-      const size_t step = bytes / 16;
-      for (size_t k = 0; k < 16; ++k) {
-         size_t off = k * step;
-         if (off + 8 <= bytes) {
-            uint64_t w;
-            memcpy(&w, p + off, 8);
-            h ^= w; h *= 1099511628211ULL;
-         }
-      }
-      uint64_t tail = 0;
-      memcpy(&tail, p + bytes - 8, 8);
-      h ^= tail; h *= 1099511628211ULL;
-   }
-   return h;
 }
 
 static enum mesa_prim TranslateTopology(uint32_t topo)
@@ -307,17 +357,6 @@ static unsigned TranslateStencilOp(uint32_t op)
    case 8: return PIPE_STENCIL_OP_DECR_WRAP;
    default: return PIPE_STENCIL_OP_KEEP;
    }
-}
-
-static enum pipe_texture_target TranslateTexTarget(uint32_t dim, uint32_t arraySize, uint32_t resIs3d)
-{
-   if (resIs3d || dim == SUNXI_D12_TEX_DIM_3D) return PIPE_TEXTURE_3D;
-   if (dim == SUNXI_D12_TEX_DIM_1D_ARRAY) return PIPE_TEXTURE_1D_ARRAY;
-   if (dim == SUNXI_D12_TEX_DIM_1D) return (arraySize > 1u) ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D;
-   if (dim == SUNXI_D12_TEX_DIM_CUBE_ARRAY) return PIPE_TEXTURE_CUBE_ARRAY;
-   if (dim == SUNXI_D12_TEX_DIM_CUBE) return (arraySize > 6u) ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
-   if (dim == SUNXI_D12_TEX_DIM_2D_ARRAY || arraySize > 1u) return PIPE_TEXTURE_2D_ARRAY;
-   return PIPE_TEXTURE_2D;
 }
 
 struct SubresLayout {
@@ -454,558 +493,8 @@ static enum pipe_format TranslateDsvFormat(uint32_t dxgiFmt)
    }
 }
 
-static struct pipe_resource *CreateUploadBuffer(struct pipe_context *pipe, const void *data,
-                                                uint64_t bytes, unsigned bind)
-{
-   if (!bytes) bytes = 64;
-   struct pipe_resource templ;
-   memset(&templ, 0, sizeof templ);
-   templ.target = PIPE_BUFFER;
-   templ.format = PIPE_FORMAT_R8_UNORM;
-   templ.width0 = (unsigned)bytes;
-   templ.height0 = 1;
-   templ.depth0 = 1;
-   templ.array_size = 1;
-   templ.bind = bind;
-   templ.usage = PIPE_USAGE_DEFAULT;
-   struct pipe_resource *res = pipe->screen->resource_create(pipe->screen, &templ);
-   if (res && data) {
-      pipe->buffer_subdata(pipe, res, PIPE_MAP_WRITE, 0, (unsigned)bytes, data);
-   }
-   return res;
-}
-
-static bool RangesOverlap(const void *p1, uint64_t s1, const void *p2, uint64_t s2)
-{
-   if (!p1 || !p2 || !s1 || !s2) return false;
-   const uintptr_t a0 = (uintptr_t)p1;
-   const uintptr_t a1 = a0 + (uintptr_t)s1;
-   const uintptr_t b0 = (uintptr_t)p2;
-   const uintptr_t b1 = b0 + (uintptr_t)s2;
-   return (a0 < b1) && (b0 < a1);
-}
-
-static struct pipe_resource *CreateEmptyBuffer(struct pipe_context *pipe, uint64_t bytes, unsigned bind)
-{
-   struct pipe_resource templ;
-   memset(&templ, 0, sizeof templ);
-   templ.target = PIPE_BUFFER;
-   templ.format = PIPE_FORMAT_R8_UNORM;
-   templ.width0 = (unsigned)(bytes ? bytes : 64);
-   templ.height0 = 1;
-   templ.depth0 = 1;
-   templ.array_size = 1;
-   templ.bind = bind;
-   templ.usage = PIPE_USAGE_DEFAULT;
-   return pipe->screen->resource_create(pipe->screen, &templ);
-}
-
-static void FlushDirtyBuffers(PvrD12Ctx *c, bool forceCpuReadback = false)
-{
-   if (!c || !c->pipe) return;
-   bool any = false;
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      if (c->buf_cache[i].res && c->buf_cache[i].gpu_dirty) {
-         any = true;
-         break;
-      }
-   }
-   if (!any) return;
-   c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      auto &e = c->buf_cache[i];
-      if (!e.res || !e.gpu_dirty) continue;
-      if (e.gpu_only && !forceCpuReadback) {
-         /* GPU-primary DEFAULT buffer: barrier makes writes visible to subsequent
-          * GPU stages without faulting/copying back into the CPU shadow (#81). */
-         e.gpu_dirty = false;
-         continue;
-      }
-      if (e.cpu_ptr && e.size_bytes) {
-         pipe_buffer_read(c->pipe, e.res, 0, (unsigned)e.size_bytes, e.cpu_ptr);
-         e.hash = QuickHash(e.cpu_ptr, (size_t)e.size_bytes);
-      }
-      e.gpu_dirty = false;
-      e.gpu_only = false;
-      /* Invalidate any other cache entries overlapping this CPU range (e.g. CBV/VB alias). */
-      for (size_t j = 0; j < kBufCacheSlots; ++j) {
-         if (j == i || !c->buf_cache[j].res) continue;
-         if (RangesOverlap(c->buf_cache[j].cpu_ptr, c->buf_cache[j].size_bytes, e.cpu_ptr, e.size_bytes)) {
-            c->buf_cache[j].hash ^= 0x9e3779b97f4a7c15ULL;
-         }
-      }
-   }
-}
-
-static struct pipe_resource *GetCachedBufferSlot(PvrD12Ctx *c, void *cpu_ptr, uint64_t bytes,
-                                                 unsigned bind, size_t *outSlot,
-                                                 bool skipCpuInit = false)
-{
-   if (!bytes) bytes = 64;
-   /* Check if any OTHER dirty GPU buffer overlaps [cpu_ptr, cpu_ptr+bytes).
-    * If it's a partial/bind-mismatched overlap, flush dirty buffers first so CPU
-    * memory is authoritative before re-uploading. */
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      const auto &e = c->buf_cache[i];
-      if (!e.res || (!e.gpu_dirty && !e.gpu_only)) continue;
-      if (e.cpu_ptr == cpu_ptr && e.size_bytes == bytes && (e.bind & bind) == bind)
-         continue;
-      if (RangesOverlap(e.cpu_ptr, e.size_bytes, cpu_ptr, bytes)) {
-         FlushDirtyBuffers(c, true);
-         /* Also materialize overlapping gpu_only entries to CPU before alias upload */
-         for (size_t k = 0; k < kBufCacheSlots; ++k) {
-            auto &ek = c->buf_cache[k];
-            if (ek.res && ek.gpu_only && RangesOverlap(ek.cpu_ptr, ek.size_bytes, cpu_ptr, bytes)) {
-               if (ek.cpu_ptr && ek.size_bytes) {
-                  pipe_buffer_read(c->pipe, ek.res, 0, (unsigned)ek.size_bytes, ek.cpu_ptr);
-                  ek.hash = QuickHash(ek.cpu_ptr, (size_t)ek.size_bytes);
-               }
-               ek.gpu_only = false;
-            }
-         }
-         break;
-      }
-   }
-
-   size_t victim = 0;
-   uint64_t oldest = UINT64_MAX;
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      auto &e = c->buf_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr && e.size_bytes == bytes && (e.bind & bind) == bind) {
-         e.lru = ++c->lru_clock;
-         if (!e.gpu_dirty && !e.gpu_only && cpu_ptr) {
-            const uint64_t h = QuickHash(cpu_ptr, (size_t)bytes);
-            if (e.hash != h) {
-               c->pipe->buffer_subdata(c->pipe, e.res, PIPE_MAP_WRITE, 0, (unsigned)bytes, cpu_ptr);
-               e.hash = h;
-            }
-         }
-         if (outSlot) *outSlot = i;
-         return e.res;
-      }
-      if (!e.res) { victim = i; oldest = 0; }
-      else if (e.lru < oldest) { oldest = e.lru; victim = i; }
-   }
-   auto &slot = c->buf_cache[victim];
-   if (slot.res && (slot.gpu_dirty || slot.gpu_only)) {
-      if (slot.cpu_ptr && slot.size_bytes) {
-         c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-         pipe_buffer_read(c->pipe, slot.res, 0, (unsigned)slot.size_bytes, slot.cpu_ptr);
-      }
-      slot.gpu_dirty = false;
-      slot.gpu_only = false;
-   }
-   pipe_resource_reference(&slot.res, NULL);
-   if (skipCpuInit) {
-      slot.res = CreateEmptyBuffer(c->pipe, bytes, bind);
-      slot.hash = 0ULL;
-      slot.gpu_only = true;
-   } else {
-      const uint64_t h = QuickHash(cpu_ptr, (size_t)bytes);
-      slot.res = CreateUploadBuffer(c->pipe, cpu_ptr, bytes, bind);
-      slot.hash = h;
-      slot.gpu_only = false;
-   }
-   slot.cpu_ptr = cpu_ptr;
-   slot.size_bytes = bytes;
-   slot.bind = bind;
-   slot.lru = ++c->lru_clock;
-   slot.gpu_dirty = false;
-   if (outSlot) *outSlot = victim;
-   return slot.res;
-}
-
-static struct pipe_resource *GetCachedBuffer(PvrD12Ctx *c, void *cpu_ptr, uint64_t bytes, unsigned bind)
-{
-   return GetCachedBufferSlot(c, cpu_ptr, bytes, bind, NULL);
-}
-
-static void UploadTexAllSubresources(struct pipe_context *pipe, struct pipe_resource *res,
-                                     const void *cpu_ptr, enum pipe_texture_target target,
-                                     uint32_t width, uint32_t height, uint32_t depth0,
-                                     uint32_t arraySize, uint32_t mipLevels, uint32_t rowPitch,
-                                     uint64_t allocBytes, enum pipe_format srcFmt = PIPE_FORMAT_NONE)
-{
-   if (!pipe || !res || !cpu_ptr) return;
-   if (srcFmt == PIPE_FORMAT_NONE) srcFmt = res->format;
-   const bool isBc = (sunxi_bc_decoded_format(srcFmt) != PIPE_FORMAT_NONE);
-   const bool is1d = (target == PIPE_TEXTURE_1D || target == PIPE_TEXTURE_1D_ARRAY);
-   const bool isMulti = (isBc || mipLevels > 1u || arraySize > 1u || depth0 > 1u || target != PIPE_TEXTURE_2D);
-   if (!isMulti) {
-      struct pipe_box box;
-      u_box_2d(0, 0, width ? width : 1u, height ? height : 1u, &box);
-      const uint32_t rp = rowPitch ? rowPitch : ((width * util_format_get_blocksize(res->format) + 255u) & ~255u);
-      pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, cpu_ptr, rp, rp * (height ? height : 1u));
-      return;
-   }
-   const bool is3d = (target == PIPE_TEXTURE_3D);
-   const uint32_t depthOrArr = is3d ? depth0 : arraySize;
-   const uint32_t h0 = is1d ? 1u : (height ? height : 1u);
-   for (uint32_t s = 0; s < arraySize; ++s) {
-      for (uint32_t m = 0; m < mipLevels; ++m) {
-         SubresLayout sl = CalcSubresLayout(width, h0, depthOrArr, mipLevels, is3d, srcFmt, m, s);
-         const uint64_t needed = sl.offset + sl.slice_pitch * sl.d;
-         if (allocBytes && needed > allocBytes) continue;
-         const uint8_t *src = (const uint8_t *)cpu_ptr + sl.offset;
-         struct pipe_box box;
-         if (is3d) {
-            u_box_3d(0, 0, 0, sl.w, sl.h, sl.d, &box);
-         } else {
-            u_box_2d_zslice(0, 0, s, sl.w, is1d ? 1u : sl.h, &box);
-         }
-         if (isBc) {
-            const enum pipe_format dstLin = util_format_linear(res->format);
-            const enum pipe_format srcLin = util_format_linear(srcFmt);
-            const uint32_t dstBpp = util_format_get_blocksize(res->format);
-            const uint32_t dstRp = sl.w * dstBpp;
-            const uint64_t dstSp = (uint64_t)dstRp * sl.h;
-            std::vector<uint8_t> dec((size_t)(dstSp * sl.d), 0);
-            for (uint32_t k = 0; k < sl.d; ++k) {
-               util_format_translate(dstLin, dec.data() + (size_t)k * dstSp, dstRp, 0, 0,
-                                     srcLin, src + (size_t)k * sl.slice_pitch, sl.row_pitch, 0, 0,
-                                     sl.w, sl.h);
-            }
-            pipe->texture_subdata(pipe, res, m, PIPE_MAP_WRITE, &box, dec.data(), dstRp, (unsigned)dstSp);
-         } else {
-            pipe->texture_subdata(pipe, res, m, PIPE_MAP_WRITE, &box, src, sl.row_pitch, (unsigned)sl.slice_pitch);
-         }
-      }
-   }
-}
-
-static void UnbindBoundFb(PvrD12Ctx *c)
-{
-   if (!c || !c->pipe || !c->has_bound_fb) return;
-   struct pipe_framebuffer_state emptyFb = {};
-   c->pipe->set_framebuffer_state(c->pipe, &emptyFb);
-   c->has_bound_fb = false;
-}
-
-static bool IsResInBoundFb(const PvrD12Ctx *c, const struct pipe_resource *res)
-{
-   if (!c || !c->has_bound_fb || !res) return false;
-   for (unsigned i = 0; i < c->bound_fb.nr_cbufs; ++i) {
-      if (c->bound_fb.cbufs[i].texture == res) return true;
-   }
-   return c->bound_fb.zsbuf.texture == res;
-}
-
-static void FlushTexEntry(PvrD12Ctx *c, PvrTexCacheEntry &e)
-{
-   if (!c || !c->pipe || !e.res || !e.gpu_dirty) return;
-   if (e.sample_count > 1u || !e.cpu_ptr) {
-      e.gpu_dirty = false;
-      e.dirty_mask = 0;
-      return;
-   }
-   UnbindBoundFb(c);
-   struct pipe_context *pipe = c->pipe;
-   const bool is3d = (e.target == PIPE_TEXTURE_3D);
-   const bool is1d = (e.target == PIPE_TEXTURE_1D || e.target == PIPE_TEXTURE_1D_ARRAY);
-   const bool isMulti = (e.mip_levels > 1u || e.array_size > 1u || e.depth0 > 1u || e.target != PIPE_TEXTURE_2D);
-   const unsigned bpp = util_format_get_blocksize(e.res->format);
-   if (!isMulti) {
-      struct pipe_box rbox;
-      u_box_2d(0, 0, e.width, e.height, &rbox);
-      struct pipe_transfer *xfer = NULL;
-      void *mapped = pipe->texture_map(pipe, e.res, 0, PIPE_MAP_READ, &rbox, &xfer);
-      if (mapped && xfer) {
-         const unsigned rowBytes = e.width * bpp;
-         const uint32_t rp = e.row_pitch ? e.row_pitch : ((rowBytes + 255u) & ~255u);
-         if (rp == (uint32_t)xfer->stride && rowBytes <= (uint32_t)xfer->stride) {
-            memcpy(e.cpu_ptr, mapped, (size_t)e.height * rp);
-         } else {
-            for (uint32_t y = 0; y < e.height; ++y) {
-               memcpy((uint8_t *)e.cpu_ptr + (size_t)y * rp,
-                      (const uint8_t *)mapped + (size_t)y * xfer->stride, rowBytes);
-            }
-         }
-         pipe->texture_unmap(pipe, xfer);
-      }
-   } else {
-      const uint32_t depthOrArr = is3d ? e.depth0 : e.array_size;
-      const uint32_t h0 = is1d ? 1u : (e.height ? e.height : 1u);
-      const uint32_t mips = e.mip_levels ? e.mip_levels : 1u;
-      const uint32_t arr = e.array_size ? e.array_size : 1u;
-      for (uint32_t s = 0; s < arr; ++s) {
-         for (uint32_t m = 0; m < mips; ++m) {
-            const uint32_t subIdx = s * mips + m;
-            if (e.dirty_mask != ~0ULL && subIdx < 64u && !(e.dirty_mask & (1ULL << subIdx)))
-               continue;
-            SubresLayout sl = CalcSubresLayout(e.width, h0, depthOrArr, mips, is3d, e.res->format, m, s);
-            if (e.alloc_bytes && sl.offset + sl.slice_pitch * sl.d > e.alloc_bytes)
-               continue;
-            const unsigned rowBytes = sl.w * bpp;
-            for (uint32_t z = 0; z < sl.d; ++z) {
-               struct pipe_box rbox;
-               u_box_2d_zslice(0, 0, is3d ? z : s, sl.w, is1d ? 1u : sl.h, &rbox);
-               struct pipe_transfer *xfer = NULL;
-               void *mapped = pipe->texture_map(pipe, e.res, m, PIPE_MAP_READ, &rbox, &xfer);
-               if (mapped && xfer) {
-                  uint8_t *dstBase = (uint8_t *)e.cpu_ptr + sl.offset + (size_t)z * sl.slice_pitch;
-                  const uint32_t rows = is1d ? 1u : sl.h;
-                  for (uint32_t y = 0; y < rows; ++y) {
-                     memcpy(dstBase + (size_t)y * sl.row_pitch,
-                            (const uint8_t *)mapped + (size_t)y * xfer->stride, rowBytes);
-                  }
-                  pipe->texture_unmap(pipe, xfer);
-               }
-            }
-         }
-      }
-   }
-   const uint64_t hashBytes = e.alloc_bytes ? e.alloc_bytes
-      : ((uint64_t)(e.row_pitch ? e.row_pitch : e.width * bpp) * e.height * e.array_size * e.depth0);
-   e.hash = QuickHash(e.cpu_ptr, (size_t)hashBytes);
-   e.gpu_dirty = false;
-   e.dirty_mask = 0;
-}
-
-static void FlushDirtyTextures(PvrD12Ctx *c, void *cpu_ptr_filter = NULL)
-{
-   if (!c || !c->pipe) return;
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (!e.res || !e.gpu_dirty) continue;
-      if (cpu_ptr_filter && e.cpu_ptr != cpu_ptr_filter) continue;
-      FlushTexEntry(c, e);
-   }
-}
-
-static struct pipe_resource *GetCachedTex(PvrD12Ctx *c, void *cpu_ptr,
-                                          enum pipe_texture_target target,
-                                          uint32_t width, uint32_t height,
-                                          uint32_t depth0, uint32_t arraySize,
-                                          uint32_t mipLevels, uint32_t rowPitch,
-                                          uint32_t dxgiFmt, unsigned bind, bool isDepth,
-                                          bool uploadIfMiss, bool checkHashUpload,
-                                          uint64_t allocBytes = 0ULL,
-                                          enum pipe_resource_usage usage = PIPE_USAGE_DEFAULT,
-                                          uint32_t sampleCount = 1u,
-                                          size_t *outSlot = NULL,
-                                          unsigned extraFlags = 0u)
-{
-   width = width ? width : 1u;
-   height = (target == PIPE_TEXTURE_1D || target == PIPE_TEXTURE_1D_ARRAY) ? 1u : (height ? height : 1u);
-   depth0 = depth0 ? depth0 : 1u;
-   arraySize = arraySize ? arraySize : 1u;
-   mipLevels = mipLevels ? mipLevels : 1u;
-   const uint32_t sc = (sampleCount > 1u) ? sampleCount : 1u;
-   enum pipe_format srcFmt = isDepth ? TranslateDsvFormat(dxgiFmt)
-                                     : FormatTranslate((DXGI_FORMAT)dxgiFmt, false);
-   if (srcFmt == PIPE_FORMAT_NONE) srcFmt = isDepth ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
-   enum pipe_format bcDecFmt = isDepth ? PIPE_FORMAT_NONE : sunxi_bc_decoded_format(srcFmt);
-   enum pipe_format fmt = (bcDecFmt != PIPE_FORMAT_NONE) ? bcDecFmt : srcFmt;
-   const bool isMulti = (bcDecFmt != PIPE_FORMAT_NONE || mipLevels > 1u || arraySize > 1u ||
-                         depth0 > 1u || target != PIPE_TEXTURE_2D);
-   if (sc > 1u) {
-      uploadIfMiss = false;
-      checkHashUpload = false;
-      usage = PIPE_USAGE_DEFAULT;
-      bind &= ~PIPE_BIND_LINEAR;
-   }
-   if (isMulti) {
-      usage = PIPE_USAGE_DEFAULT;
-      bind &= ~PIPE_BIND_LINEAR;
-   }
-   const uint64_t hashBytes = allocBytes ? allocBytes
-      : ((uint64_t)(rowPitch ? rowPitch : width * util_format_get_blocksize(srcFmt)) * height * arraySize * depth0);
-
-   size_t victim = 0;
-   uint64_t oldest = UINT64_MAX;
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr && e.target == target &&
-          e.width == width && e.height == height && e.depth0 == depth0 &&
-          e.array_size == arraySize && e.mip_levels == mipLevels &&
-          e.dxgi_format == dxgiFmt && (e.bind & bind) == bind && e.sample_count == sc) {
-         e.lru = ++c->lru_clock;
-         if (e.gpu_dirty || e.gpu_only || e.share_imported || (isDepth && e.gpu_depth_valid)) {
-            if (outSlot) *outSlot = i;
-            return e.res;
-         }
-         const uint64_t h = (checkHashUpload && cpu_ptr) ? QuickHash(cpu_ptr, (size_t)hashBytes) : 0ULL;
-         if (uploadIfMiss && (!checkHashUpload || e.hash != h) && cpu_ptr) {
-            if (IsResInBoundFb(c, e.res)) UnbindBoundFb(c);
-            UploadTexAllSubresources(c->pipe, e.res, cpu_ptr, target, width, height, depth0,
-                                     arraySize, mipLevels, rowPitch, allocBytes, srcFmt);
-            e.hash = h;
-            e.gpu_valid = true;
-         }
-         if (outSlot) *outSlot = i;
-         return e.res;
-      }
-      if (!e.res) { victim = i; oldest = 0; }
-      else if (e.lru < oldest) { oldest = e.lru; victim = i; }
-   }
-
-   /* If another cached texture overlaps this CPU range (e.g. Placed Resource aliasing
-    * with a different format/dimensions) and is GPU-dirty, flush it first. */
-   if (cpu_ptr && hashBytes) {
-      for (size_t i = 0; i < kTexCacheSlots; ++i) {
-         auto &e = c->tex_cache[i];
-         if (!e.res || !e.gpu_dirty || !e.cpu_ptr) continue;
-         const uint64_t eBytes = e.alloc_bytes ? e.alloc_bytes
-            : ((uint64_t)(e.row_pitch ? e.row_pitch : e.width * 4u) * e.height * e.array_size * e.depth0);
-         if (RangesOverlap(e.cpu_ptr, eBytes, cpu_ptr, hashBytes)) {
-            FlushTexEntry(c, e);
-         }
-      }
-   }
-
-   auto &slot = c->tex_cache[victim];
-   if (slot.res && slot.gpu_dirty && !slot.share_imported) {
-      FlushTexEntry(c, slot);
-   }
-   if (slot.res && IsResInBoundFb(c, slot.res)) {
-      UnbindBoundFb(c);
-   }
-   pipe_resource_reference(&slot.res, NULL);
-
-   const uint64_t h = (checkHashUpload && cpu_ptr) ? QuickHash(cpu_ptr, (size_t)hashBytes) : 0ULL;
-
-   struct pipe_resource templ;
-   memset(&templ, 0, sizeof templ);
-   templ.target = target;
-   templ.format = fmt;
-   templ.width0 = width;
-   templ.height0 = height;
-   templ.depth0 = depth0;
-   templ.array_size = arraySize;
-   templ.last_level = mipLevels - 1u;
-   if (sc > 1u) {
-      templ.nr_samples = sc;
-      templ.nr_storage_samples = sc;
-   }
-   templ.bind = bind;
-   templ.usage = usage;
-   templ.flags = extraFlags;
-   if (isDepth && (bind & PIPE_BIND_SAMPLER_VIEW)) {
-      templ.flags |= PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
-   }
-   slot.res = c->pipe->screen->resource_create(c->pipe->screen, &templ);
-   slot.cpu_ptr = cpu_ptr;
-   slot.target = target;
-   slot.width = width;
-   slot.height = height;
-   slot.depth0 = depth0;
-   slot.array_size = arraySize;
-   slot.mip_levels = mipLevels;
-   slot.row_pitch = rowPitch;
-   slot.dxgi_format = dxgiFmt;
-   slot.sample_count = sc;
-   slot.alloc_bytes = allocBytes;
-   slot.bind = bind;
-   slot.hash = h;
-   slot.lru = ++c->lru_clock;
-   slot.gpu_depth_valid = false;
-   slot.gpu_dirty = false;
-   slot.gpu_valid = false;
-   slot.gpu_only = false;
-   slot.share_exported = false;
-   slot.share_imported = false;
-   slot.share_token = 0;
-   slot.dirty_mask = 0;
-   if (slot.res && uploadIfMiss && cpu_ptr) {
-      UploadTexAllSubresources(c->pipe, slot.res, cpu_ptr, target, width, height, depth0,
-                               arraySize, mipLevels, rowPitch, allocBytes, srcFmt);
-      slot.gpu_valid = true;
-   }
-   if (outSlot) *outSlot = victim;
-   return slot.res;
-}
-
-static struct pipe_resource *GetCachedTex2D(PvrD12Ctx *c, void *cpu_ptr,
-                                            uint32_t width, uint32_t height,
-                                            uint32_t rowPitch, uint32_t dxgiFmt,
-                                            unsigned bind, bool isDepth,
-                                            bool uploadIfMiss, bool checkHashUpload,
-                                            enum pipe_resource_usage usage = PIPE_USAGE_DEFAULT,
-                                            uint32_t sampleCount = 1u)
-{
-   return GetCachedTex(c, cpu_ptr, PIPE_TEXTURE_2D, width, height, 1u, 1u, 1u, rowPitch,
-                       dxgiFmt, bind, isDepth, uploadIfMiss, checkHashUpload, 0ULL, usage, sampleCount);
-}
-
-static void InvalidateCacheForPtr(PvrD12Ctx *c, void *cpu_ptr)
-{
-   if (!c || !cpu_ptr) return;
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      if (c->buf_cache[i].res && c->buf_cache[i].cpu_ptr == cpu_ptr) {
-         c->buf_cache[i].hash ^= 0x9e3779b97f4a7c15ULL;
-      }
-   }
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      if (c->tex_cache[i].res && c->tex_cache[i].cpu_ptr == cpu_ptr) {
-         c->tex_cache[i].hash ^= 0x9e3779b97f4a7c15ULL;
-      }
-   }
-}
-
-static struct pipe_resource *CreateUploadTex2D(struct pipe_context *pipe,
-                                               const SunxiPvrD12TexBinding &tb,
-                                               unsigned bind)
-{
-   enum pipe_format fmt = FormatTranslate((DXGI_FORMAT)tb.dxgi_format, false);
-   if (fmt == PIPE_FORMAT_NONE) fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
-   const bool is3d = (tb.res_is_3d != 0u || tb.dim == SUNXI_D12_TEX_DIM_3D);
-   const uint32_t depth0 = is3d ? (tb.depth_or_array ? tb.depth_or_array : 1u) : 1u;
-   const uint32_t arrSize = is3d ? 1u : (tb.depth_or_array ? tb.depth_or_array : 1u);
-   const uint32_t mips = tb.mip_levels ? tb.mip_levels : 1u;
-   struct pipe_resource templ = {};
-   templ.target = TranslateTexTarget(tb.dim, arrSize, is3d ? 1u : 0u);
-   templ.format = fmt;
-   templ.width0 = tb.width ? tb.width : 1u;
-   templ.height0 = (templ.target == PIPE_TEXTURE_1D || templ.target == PIPE_TEXTURE_1D_ARRAY) ? 1u : (tb.height ? tb.height : 1u);
-   templ.depth0 = depth0;
-   templ.array_size = arrSize;
-   templ.last_level = mips - 1u;
-   templ.bind = bind;
-   templ.usage = PIPE_USAGE_DEFAULT;
-   struct pipe_resource *res = pipe->screen->resource_create(pipe->screen, &templ);
-   if (res && tb.cpu_ptr) {
-      UploadTexAllSubresources(pipe, res, tb.cpu_ptr, templ.target, templ.width0, templ.height0,
-                               depth0, arrSize, mips, tb.row_pitch, tb.alloc_bytes, fmt);
-   }
-   return res;
-}
-
-static void ReadbackTex2D(struct pipe_context *pipe, struct pipe_resource *res,
-                          const SunxiPvrD12TexBinding &tb)
-{
-   if (!pipe || !res || !tb.cpu_ptr || !tb.width || !tb.height) return;
-   const bool is3d = (res->target == PIPE_TEXTURE_3D);
-   const uint32_t mips = tb.mip_levels ? tb.mip_levels : 1u;
-   const uint32_t mip = (tb.most_detailed_mip < mips) ? tb.most_detailed_mip : 0u;
-   const uint32_t depthOrArr = tb.depth_or_array ? tb.depth_or_array : 1u;
-   const uint32_t arrSize = is3d ? 1u : depthOrArr;
-   const uint32_t bpp = util_format_get_blocksize(res->format);
-   for (uint32_t s = 0; s < arrSize; ++s) {
-      SubresLayout sl = CalcSubresLayout(tb.width, tb.height, depthOrArr, mips, is3d, res->format, mip, s);
-      const unsigned rowBytes = sl.w * bpp;
-      for (uint32_t z = 0; z < sl.d; ++z) {
-         struct pipe_box rbox;
-         u_box_2d_zslice(0, 0, is3d ? z : s, sl.w, sl.h, &rbox);
-         struct pipe_transfer *xfer = NULL;
-         void *mapped = pipe->texture_map(pipe, res, mip, PIPE_MAP_READ, &rbox, &xfer);
-         if (mapped && xfer) {
-            uint8_t *dstBase = (uint8_t *)tb.cpu_ptr + sl.offset + (size_t)z * sl.slice_pitch;
-            const unsigned dstPitch = (arrSize == 1u && !is3d && mips == 1u && tb.row_pitch) ? tb.row_pitch : sl.row_pitch;
-            if (dstPitch == (unsigned)xfer->stride && rowBytes <= (unsigned)xfer->stride) {
-               memcpy(dstBase, mapped, (size_t)sl.h * dstPitch);
-            } else {
-               for (uint32_t y = 0; y < sl.h; ++y) {
-                  memcpy(dstBase + (size_t)y * dstPitch,
-                         (const uint8_t *)mapped + (size_t)y * xfer->stride, rowBytes);
-               }
-            }
-            pipe->texture_unmap(pipe, xfer);
-         }
-      }
-   }
-}
-
-static void *GetOrCreateSamplerCso(PvrD12Ctx *c, const SunxiPvrD12SamplerBinding &sd)
+/* lowest: the finest level that the view lets a sampler read. */
+static void *GetOrCreateSamplerCso(PvrD12Ctx *c, const SunxiPvrD12SamplerBinding &sd, float lowest)
 {
    struct pipe_sampler_state ps = {};
    ps.seamless_cube_map = 1;
@@ -1034,291 +523,2081 @@ static void *GetOrCreateSamplerCso(PvrD12Ctx *c, const SunxiPvrD12SamplerBinding
       ps.min_lod = 0.0f;
       ps.max_lod = 3.402823466e+38f;
    }
-   for (int k = 0; k < 4; ++k) ps.border_color.f[k] = sd.border_color[k];
-   for (size_t k = 0; k < kCsoCacheSlots; ++k) {
-      if (c->samp_cache[k].valid && memcmp(&c->samp_cache[k].key, &ps, sizeof(ps)) == 0) {
-         return c->samp_cache[k].cso;
-      }
+   if (lowest > ps.min_lod) {
+      ps.min_lod = lowest;
+      ps.max_lod = MAX2(ps.max_lod, lowest);
    }
-   size_t s = c->samp_next++ % kCsoCacheSlots;
-   if (c->samp_cache[s].valid && c->samp_cache[s].cso)
-      c->pipe->delete_sampler_state(c->pipe, c->samp_cache[s].cso);
-   c->samp_cache[s].key = ps;
-   c->samp_cache[s].cso = c->pipe->create_sampler_state(c->pipe, &ps);
-   c->samp_cache[s].valid = true;
-   return c->samp_cache[s].cso;
+   for (int k = 0; k < 4; ++k) ps.border_color.f[k] = sd.border_color[k];
+   struct pipe_context *pipe = c->pipe;
+   return CachedCso(c->samp_cache, c->samp_next, ps,
+      [pipe](const struct pipe_sampler_state *k) { return pipe->create_sampler_state(pipe, k); },
+      [pipe](void *s) { pipe->delete_sampler_state(pipe, s); });
 }
 
-static struct pipe_sampler_view *CreateViewForSrvSlot(
-   PvrD12Ctx *c, unsigned tReg,
-   const SunxiPvrD12TexBinding *texSrvs, uint32_t numTexSrvs,
-   const SunxiPvrD12BufBinding *bufSrvs, uint32_t numBufSrvs)
-{
-   struct pipe_context *pipe = c->pipe;
-   for (uint32_t i = 0; i < numTexSrvs && i < SUNXI_D12_MAX_TEX_SRVS; ++i) {
-      const auto &t = texSrvs[i];
-      if (t.slot != tReg || !t.cpu_ptr || !t.width || !t.height) continue;
-      const bool is3d = (t.res_is_3d != 0u || t.dim == SUNXI_D12_TEX_DIM_3D);
-      const uint32_t depth0 = is3d ? (t.depth_or_array ? t.depth_or_array : 1u) : 1u;
-      const uint32_t arraySize = is3d ? 1u : (t.depth_or_array ? t.depth_or_array : 1u);
-      const uint32_t mipLevels = t.mip_levels ? t.mip_levels : 1u;
-      const enum pipe_texture_target resTarget = TranslateTexTarget(t.dim, arraySize, is3d ? 1u : 0u);
+/* ---- Buffers ---- */
 
-      /* Reuse GPU-resident depth, rendered color RT, or imported shared texture directly (zero readback/re-upload!) */
-      struct pipe_resource *tex = NULL;
-      enum pipe_format viewFmt = PIPE_FORMAT_NONE;
-      for (size_t k = 0; k < kTexCacheSlots; ++k) {
-         auto &e = c->tex_cache[k];
-         if (e.res && e.cpu_ptr == t.cpu_ptr &&
-             (e.gpu_depth_valid || e.gpu_dirty || e.share_imported) &&
-             (e.bind & PIPE_BIND_SAMPLER_VIEW) &&
-             e.width == t.width && e.height == t.height && e.depth0 == depth0 &&
-             e.array_size == arraySize && e.mip_levels == mipLevels) {
-            if (IsResInBoundFb(c, e.res)) UnbindBoundFb(c);
-            e.lru = ++c->lru_clock;
-            tex = e.res;
-            if (e.gpu_depth_valid) {
-               viewFmt = e.res->format;
-            } else {
-               enum pipe_format reqFmt = FormatTranslate((DXGI_FORMAT)t.dxgi_format, false);
-               viewFmt = (reqFmt != PIPE_FORMAT_NONE &&
-                          util_format_get_blocksize(reqFmt) == util_format_get_blocksize(e.res->format))
-                         ? reqFmt : e.res->format;
-            }
-            break;
+static struct pipe_resource *CreateBuffer(struct pipe_context *pipe, uint64_t bytes)
+{
+   struct pipe_resource templ;
+   memset(&templ, 0, sizeof templ);
+   templ.target = PIPE_BUFFER;
+   templ.format = PIPE_FORMAT_R8_UNORM;
+   templ.width0 = (unsigned)bytes;
+   templ.height0 = 1;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   templ.bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_VERTEX_BUFFER |
+                PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_STREAM_OUTPUT;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   return bytes && bytes <= UINT32_MAX ? pipe->screen->resource_create(pipe->screen, &templ) : NULL;
+}
+
+static void WriteBuffer(struct pipe_context *pipe, struct pipe_resource *res, uint64_t offset, uint64_t bytes, const void *data)
+{
+   pipe->buffer_subdata(pipe, res, PIPE_MAP_WRITE, (unsigned)offset, (unsigned)bytes, data);
+}
+
+/* What shaders wrote has to be visible to what is not a shader. */
+static void FinishShaderWrites(PvrD12Ctx *c)
+{
+   if (c->shader_writes)
+      c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
+   c->shader_writes = false;
+}
+
+/* The buffer of a DEFAULT allocation, with its current contents. */
+static D12Buffer *GetBuffer(PvrD12Ctx *c, uint8_t *base, uint64_t bytes)
+{
+   auto it = c->buffers.find(base);
+   if (it != c->buffers.end() && it->second.bytes < bytes) {
+      /* The same address with another size: not the same allocation any more. */
+      pipe_resource_reference(&it->second.res, NULL);
+      c->buffers.erase(it);
+      it = c->buffers.end();
+   }
+   if (it == c->buffers.end()) {
+      D12Buffer b = { base, bytes, CreateBuffer(c->pipe, bytes), false, false };
+      if (!b.res)
+         return NULL;
+      for (const void *p : c->cpu_written)
+         b.cpu_newer = b.cpu_newer || (p >= base && p < base + bytes);
+      if (!b.cpu_newer) {
+         /* New memory is zero, without a look at the CPU shadow: that would make its pages resident. */
+         struct pipe_transfer *transfer = NULL;
+         void *map = pipe_buffer_map(c->pipe, b.res, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, &transfer);
+         if (map) {
+            memset(map, 0, (size_t)bytes);
+            pipe_buffer_unmap(c->pipe, transfer);
+         } else {
+            b.cpu_newer = true;
          }
       }
-      if (!tex) {
-         tex = GetCachedTex(c, t.cpu_ptr, resTarget, t.width, t.height, depth0, arraySize,
-                            mipLevels, t.row_pitch, t.dxgi_format, PIPE_BIND_SAMPLER_VIEW,
-                            false, true, true, t.alloc_bytes);
-         if (!tex) return NULL;
-         viewFmt = tex->format;
-      }
-
-      const uint32_t firstMip = (t.most_detailed_mip < mipLevels) ? t.most_detailed_mip : (mipLevels - 1u);
-      uint32_t lastMip = mipLevels - 1u;
-      if (t.view_mip_levels && t.view_mip_levels != 0xFFFFFFFFu) {
-         uint32_t lm = firstMip + t.view_mip_levels - 1u;
-         if (lm < lastMip) lastMip = lm;
-      }
-      const uint32_t firstLayer = (!is3d && t.first_array_slice < arraySize) ? t.first_array_slice : 0u;
-      uint32_t lastLayer = is3d ? 0u : (arraySize - 1u);
-      if (!is3d && t.view_array_size && t.view_array_size != 0xFFFFFFFFu) {
-         uint32_t ll = firstLayer + t.view_array_size - 1u;
-         if (ll < lastLayer) lastLayer = ll;
-      }
-
-      enum pipe_texture_target viewTarget = resTarget;
-      if (!is3d) {
-         if (t.dim == SUNXI_D12_TEX_DIM_1D) viewTarget = PIPE_TEXTURE_1D;
-         else if (t.dim == SUNXI_D12_TEX_DIM_1D_ARRAY) viewTarget = PIPE_TEXTURE_1D_ARRAY;
-         else if (t.dim == SUNXI_D12_TEX_DIM_CUBE) viewTarget = PIPE_TEXTURE_CUBE;
-         else if (t.dim == SUNXI_D12_TEX_DIM_CUBE_ARRAY) viewTarget = PIPE_TEXTURE_CUBE_ARRAY;
-         else if (t.dim == SUNXI_D12_TEX_DIM_2D_ARRAY) viewTarget = PIPE_TEXTURE_2D_ARRAY;
-         else viewTarget = PIPE_TEXTURE_2D;
-      }
-
-      struct pipe_sampler_view tmpl = {};
-      tmpl.format = viewFmt;
-      tmpl.target = viewTarget;
-      tmpl.u.tex.first_level = firstMip;
-      tmpl.u.tex.last_level = lastMip;
-      tmpl.u.tex.first_layer = firstLayer;
-      tmpl.u.tex.last_layer = lastLayer;
-      tmpl.swizzle_r = PIPE_SWIZZLE_X;
-      tmpl.swizzle_g = PIPE_SWIZZLE_Y;
-      tmpl.swizzle_b = PIPE_SWIZZLE_Z;
-      tmpl.swizzle_a = PIPE_SWIZZLE_W;
-      return pipe->create_sampler_view(pipe, tex, &tmpl);
+      it = c->buffers.emplace(base, b).first;
    }
-   for (uint32_t i = 0; i < numBufSrvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-      const auto &b = bufSrvs[i];
-      if (b.slot != tReg || !b.is_typed || !b.cpu_ptr || !b.size_bytes) continue;
-      enum pipe_format fmt = FormatTranslate((DXGI_FORMAT)b.dxgi_format, false);
-      if (fmt == PIPE_FORMAT_NONE) fmt = PIPE_FORMAT_R32_FLOAT;
-      struct pipe_resource *buf = GetCachedBuffer(c, b.cpu_ptr, b.size_bytes, kStorageBufBind);
-      if (!buf) return NULL;
-      struct pipe_sampler_view tmpl = {};
-      tmpl.format = fmt;
-      tmpl.target = PIPE_BUFFER;
-      tmpl.u.buf.offset = 0;
-      tmpl.u.buf.size = (unsigned)b.size_bytes;
-      tmpl.swizzle_r = PIPE_SWIZZLE_X;
-      tmpl.swizzle_g = PIPE_SWIZZLE_Y;
-      tmpl.swizzle_b = PIPE_SWIZZLE_Z;
-      tmpl.swizzle_a = PIPE_SWIZZLE_W;
-      return pipe->create_sampler_view(pipe, buf, &tmpl);
+   D12Buffer &b = it->second;
+   if (b.cpu_newer) {
+      WriteBuffer(c->pipe, b.res, 0, b.bytes, b.base);
+      b.cpu_newer = false;
    }
+   return &b;
+}
+
+/* The buffer that contains an address, if there is one. */
+static D12Buffer *FindBuffer(PvrD12Ctx *c, const void *ptr)
+{
+   auto it = c->buffers.upper_bound((uint8_t *)ptr);
+   if (it == c->buffers.begin())
+      return NULL;
+   --it;
+   return (const uint8_t *)ptr < it->second.base + it->second.bytes ? &it->second : NULL;
+}
+
+/* The CPU changed an upload or readback heap in the middle of an execution. */
+static void ForgetRanges(PvrD12Ctx *c, const uint8_t *from, uint64_t bytes)
+{
+   for (auto it = c->ranges.begin(); it != c->ranges.end();) {
+      if (it->first.first < from + bytes && from < it->first.first + it->first.second) {
+         pipe_resource_reference(&it->second.res, NULL);
+         it = c->ranges.erase(it);
+      } else {
+         ++it;
+      }
+   }
+   for (auto &m : c->mirrors)
+      if (m.first.first < from + bytes && from < m.first.first + m.first.second)
+         m.second.execution = 0;
+}
+
+/*
+ * Where the GPU finds a range of a buffer: *offset in the result, which stays
+ * valid until EndExecute. writable: the shader may write it.
+ */
+static struct pipe_resource *BufferFor(PvrD12Ctx *c, const SunxiD12BufView &v, unsigned *offset, bool writable = false)
+{
+   *offset = 0;
+   if (!v.bytes || !v.base)
+      return NULL;
+   if (v.kind == SUNXI_D12_MEM_DEFAULT) {
+      D12Buffer *b = GetBuffer(c, v.base, v.base_bytes);
+      if (!b || v.offset + v.bytes > b->bytes)
+         return NULL;
+      if (writable)
+         b->gpu_newer = c->shader_writes = true;
+      *offset = (unsigned)v.offset;
+      return b->res;
+   }
+
+   const uint8_t *from = v.base + v.offset;
+   const D12RangeKey key(from, v.bytes);
+   if (v.bytes <= kStreamBytes && !writable) {
+      if (v.kind != SUNXI_D12_MEM_INLINE) {
+         auto it = c->ranges.find(key);
+         if (it != c->ranges.end()) {
+            *offset = it->second.offset;
+            return it->second.res;
+         }
+      }
+      D12Range r = {};
+      void *map = NULL;
+      u_upload_alloc_ref(c->pipe->stream_uploader, 0, (unsigned)v.bytes, 256, &r.offset, &r.res, &map);
+      if (!r.res || !map)
+         return NULL;
+      memcpy(map, from, (size_t)v.bytes);
+      u_upload_unmap(c->pipe->stream_uploader);
+      /* Root constants: the key only has to be unique, for EndExecute to release it. */
+      const D12RangeKey k = v.kind == SUNXI_D12_MEM_INLINE ? D12RangeKey(NULL, ++c->inline_serial) : key;
+      c->ranges.emplace(k, r);
+      *offset = r.offset;
+      return r.res;
+   }
+
+   D12Mirror &m = c->mirrors[key];
+   if (!m.res) {
+      m.res = CreateBuffer(c->pipe, v.bytes);
+      if (!m.res) {
+         c->mirrors.erase(key);
+         return NULL;
+      }
+      m.shadow.assign(from, from + v.bytes);
+      WriteBuffer(c->pipe, m.res, 0, v.bytes, m.shadow.data());
+   } else if (m.execution != c->execution) {
+      const uint64_t page = 4096;
+      for (uint64_t at = 0; at < v.bytes;) {
+         if (!memcmp(&m.shadow[(size_t)at], from + at, (size_t)MIN2(page, v.bytes - at))) {
+            at += page;
+            continue;
+         }
+         const uint64_t start = at;
+         while (at < v.bytes && memcmp(&m.shadow[(size_t)at], from + at, (size_t)MIN2(page, v.bytes - at)))
+            at += page;
+         const uint64_t end = MIN2(at, v.bytes);
+         memcpy(&m.shadow[(size_t)start], from + start, (size_t)(end - start));
+         WriteBuffer(c->pipe, m.res, start, end - start, &m.shadow[(size_t)start]);
+      }
+   }
+   m.execution = c->execution;
+   if (writable)
+      m.gpu_wrote = c->shader_writes = true;
+   return m.res;
+}
+
+/* ---- Textures ---- */
+
+static void UploadTexAllSubresources(struct pipe_context *pipe, const D12Texture &t)
+{
+   struct pipe_resource *res = t.res;
+   const enum pipe_format srcFmt = t.source;
+   const bool isBc = (sunxi_bc_decoded_format(srcFmt) != PIPE_FORMAT_NONE);
+   const bool is1d = (t.id.type == 1u), is3d = (t.id.type == 3u);
+   const uint32_t h0 = is1d ? 1u : t.id.height, layers = is3d ? 1u : t.id.depth_or_array;
+   for (uint32_t s = 0; s < layers; ++s) {
+      for (uint32_t m = 0; m < t.id.mips; ++m) {
+         SubresLayout sl = CalcSubresLayout(t.id.width, h0, t.id.depth_or_array, t.id.mips, is3d, srcFmt, m, s);
+         if (t.id.alloc_bytes && sl.offset + sl.slice_pitch * sl.d > t.id.alloc_bytes)
+            continue;
+         const uint8_t *src = (const uint8_t *)t.id.key + sl.offset;
+         struct pipe_box box;
+         if (is3d)
+            u_box_3d(0, 0, 0, sl.w, sl.h, sl.d, &box);
+         else
+            u_box_2d_zslice(0, 0, s, sl.w, sl.h, &box);
+         if (isBc) {
+            const enum pipe_format dstLin = util_format_linear(res->format);
+            const enum pipe_format srcLin = util_format_linear(srcFmt);
+            const uint32_t dstRp = sl.w * util_format_get_blocksize(res->format);
+            const uint64_t dstSp = (uint64_t)dstRp * sl.h;
+            std::vector<uint8_t> dec((size_t)(dstSp * sl.d), 0);
+            for (uint32_t k = 0; k < sl.d; ++k)
+               util_format_translate(dstLin, dec.data() + (size_t)k * dstSp, dstRp, 0, 0,
+                                     srcLin, src + (size_t)k * sl.slice_pitch, sl.row_pitch, 0, 0, sl.w, sl.h);
+            pipe->texture_subdata(pipe, res, m, PIPE_MAP_WRITE, &box, dec.data(), dstRp, (unsigned)dstSp);
+         } else {
+            pipe->texture_subdata(pipe, res, m, PIPE_MAP_WRITE, &box, src, sl.row_pitch, (unsigned)sl.slice_pitch);
+         }
+      }
+   }
+}
+
+/* The CPU shadow gets what the GPU has. */
+static void ReadTexture(PvrD12Ctx *c, D12Texture &t)
+{
+   if (t.id.samples > 1u || sunxi_bc_decoded_format(t.source) != PIPE_FORMAT_NONE)
+      return;
+   struct pipe_context *pipe = c->pipe;
+   FinishShaderWrites(c);
+   const bool is1d = (t.id.type == 1u), is3d = (t.id.type == 3u);
+   const uint32_t h0 = is1d ? 1u : t.id.height, layers = is3d ? 1u : t.id.depth_or_array;
+   for (uint32_t s = 0; s < layers; ++s) {
+      for (uint32_t m = 0; m < t.id.mips; ++m) {
+         SubresLayout sl = CalcSubresLayout(t.id.width, h0, t.id.depth_or_array, t.id.mips, is3d, t.res->format, m, s);
+         if (t.id.alloc_bytes && sl.offset + sl.slice_pitch * sl.d > t.id.alloc_bytes)
+            continue;
+         const size_t rowBytes = (size_t)sl.w * util_format_get_blocksize(t.res->format);
+         for (uint32_t z = 0; z < sl.d; ++z) {
+            struct pipe_box box;
+            u_box_2d_zslice(0, 0, is3d ? z : s, sl.w, sl.h, &box);
+            struct pipe_transfer *xfer = NULL;
+            const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, t.res, m, PIPE_MAP_READ, &box, &xfer);
+            if (!map || !xfer)
+               continue;
+            uint8_t *dst = (uint8_t *)t.id.key + sl.offset + (size_t)z * sl.slice_pitch;
+            for (uint32_t y = 0; y < sl.h; ++y)
+               memcpy(dst + (size_t)y * sl.row_pitch, map + (size_t)y * xfer->stride, rowBytes);
+            pipe->texture_unmap(pipe, xfer);
+         }
+      }
+   }
+}
+
+static bool SameTexture(const SunxiD12Tex &a, const SunxiD12Tex &b)
+{
+   return a.key == b.key && a.type == b.type && a.width == b.width && a.height == b.height &&
+          a.depth_or_array == b.depth_or_array && a.mips == b.mips && a.samples == b.samples;
+}
+
+static D12Texture *FindTexture(PvrD12Ctx *c, const void *key)
+{
+   for (auto &t : c->textures)
+      if (t.id.key == key)
+         return &t;
    return NULL;
 }
 
-static unsigned BindStageTexAndSamplers(
-   PvrD12Ctx *c, mesa_shader_stage stage, const PvrD12Shader *sh,
-   const SunxiPvrD12TexBinding *texSrvs, uint32_t numTexSrvs,
-   const SunxiPvrD12BufBinding *bufSrvs, uint32_t numBufSrvs,
-   const SunxiPvrD12SamplerBinding *samplers, uint32_t numSamplers,
-   struct pipe_sampler_view *svs[DXBC_NIR_MAX_TEX_SLOTS])
+static void DropTexture(D12Texture &t)
 {
-   struct pipe_context *pipe = c->pipe;
-   void *samps[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   unsigned maxSlot = 0;
-
-   auto findSamp = [&](int sReg) -> void * {
-      if (sReg >= 0) {
-         for (uint32_t i = 0; i < numSamplers && i < SUNXI_D12_MAX_TEX_SRVS; ++i) {
-            if ((int)samplers[i].slot == sReg) {
-               return GetOrCreateSamplerCso(c, samplers[i]);
-            }
-         }
-      }
-      return c->sampler_linear;
-   };
-
-   if (sh && sh->bindings.tex_count > 0) {
-      const unsigned n = sh->bindings.tex_count < DXBC_NIR_MAX_TEX_SLOTS
-                            ? sh->bindings.tex_count : DXBC_NIR_MAX_TEX_SLOTS;
-      for (unsigned u = 0; u < n; ++u) {
-         svs[u] = CreateViewForSrvSlot(c, sh->bindings.tex_view[u],
-                                       texSrvs, numTexSrvs, bufSrvs, numBufSrvs);
-         samps[u] = findSamp(sh->bindings.tex_sampler[u]);
-      }
-      maxSlot = n;
-   } else {
-      for (uint32_t i = 0; i < numTexSrvs && i < SUNXI_D12_MAX_TEX_SRVS; ++i) {
-         const unsigned slot = texSrvs[i].slot;
-         if (slot >= DXBC_NIR_MAX_TEX_SLOTS) continue;
-         svs[slot] = CreateViewForSrvSlot(c, slot, texSrvs, numTexSrvs, NULL, 0);
-         samps[slot] = findSamp((int)slot);
-         if (slot + 1 > maxSlot) maxSlot = slot + 1;
-      }
-      for (uint32_t i = 0; i < numBufSrvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-         const unsigned slot = bufSrvs[i].slot;
-         if (!bufSrvs[i].is_typed || slot >= DXBC_NIR_MAX_TEX_SLOTS || svs[slot]) continue;
-         svs[slot] = CreateViewForSrvSlot(c, slot, NULL, 0, bufSrvs, numBufSrvs);
-         samps[slot] = c->sampler_point;
-         if (slot + 1 > maxSlot) maxSlot = slot + 1;
-      }
-      for (uint32_t i = 0; i < numSamplers && i < SUNXI_D12_MAX_TEX_SRVS; ++i) {
-         const unsigned slot = samplers[i].slot;
-         if (slot >= DXBC_NIR_MAX_TEX_SLOTS) continue;
-         samps[slot] = GetOrCreateSamplerCso(c, samplers[i]);
-         if (slot + 1 > maxSlot) maxSlot = slot + 1;
-      }
-   }
-
-   if (maxSlot > 0) {
-      pipe->set_sampler_views(pipe, stage, 0, maxSlot, 0, svs);
-      pipe->bind_sampler_states(pipe, stage, 0, maxSlot, samps);
-   }
-   return maxSlot;
+   for (auto &v : t.views)
+      pipe_sampler_view_reference(&v.second, NULL);
+   t.views.clear();
+   pipe_resource_reference(&t.res, NULL);
 }
 
-static void UnbindStageTex(struct pipe_context *pipe, mesa_shader_stage stage,
-                           struct pipe_sampler_view *svs[DXBC_NIR_MAX_TEX_SLOTS],
-                           unsigned maxSlot)
+static void UnbindBoundFb(PvrD12Ctx *c)
 {
-   if (maxSlot > 0) {
-      pipe->set_sampler_views(pipe, stage, 0, maxSlot, 0, NULL);
-      for (unsigned s = 0; s < maxSlot; ++s) {
-         pipe_sampler_view_reference(&svs[s], NULL);
+   if (!c->has_bound_fb)
+      return;
+   struct pipe_framebuffer_state none = {};
+   c->pipe->set_framebuffer_state(c->pipe, &none);
+   c->has_bound_fb = false;
+}
+
+static enum pipe_format TextureFormat(const SunxiD12Tex &id)
+{
+   if (id.flags & SUNXI_D12_TEX_DEPTH_STENCIL)
+      return TranslateDsvFormat(id.dxgi_format);
+   const enum pipe_format f = FormatTranslate((DXGI_FORMAT)id.dxgi_format, false);
+   return f == PIPE_FORMAT_A8_UNORM ? PIPE_FORMAT_R8_UNORM : f;
+}
+
+static bool IsPlanar(uint32_t dxgi)
+{
+   return dxgi == DXGI_FORMAT_NV12 || dxgi == DXGI_FORMAT_P010 || dxgi == DXGI_FORMAT_P016;
+}
+
+/* The image of a texture, with its current contents. */
+static D12Texture *GetTexture(PvrD12Ctx *c, const SunxiD12Tex &id, unsigned extraFlags = 0)
+{
+   if (!id.key || !id.width || !id.height || IsPlanar(id.dxgi_format))
+      return NULL;
+   for (auto &t : c->textures) {
+      if (!SameTexture(t.id, id))
+         continue;
+      if (t.cpu_newer) {
+         UploadTexAllSubresources(c->pipe, t);
+         t.cpu_newer = false;
+      }
+      return &t;
+   }
+
+   const enum pipe_format source = TextureFormat(id);
+   if (source == PIPE_FORMAT_NONE)
+      return NULL;
+   const enum pipe_format decoded = sunxi_bc_decoded_format(source);
+   struct pipe_resource templ;
+   memset(&templ, 0, sizeof templ);
+   const uint32_t layers = id.type == 3u ? 1u : id.depth_or_array;
+   templ.target = id.type == 3u ? PIPE_TEXTURE_3D :
+                  id.type == 1u ? (layers > 1u ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D) :
+                  layers == 1u ? PIPE_TEXTURE_2D :
+                  id.width == id.height && layers % 6u == 0u && id.samples <= 1u ?
+                     (layers == 6u ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_CUBE_ARRAY) : PIPE_TEXTURE_2D_ARRAY;
+   templ.format = decoded != PIPE_FORMAT_NONE ? decoded : source;
+   templ.width0 = id.width;
+   templ.height0 = id.type == 1u ? 1u : id.height;
+   templ.depth0 = id.type == 3u ? id.depth_or_array : 1u;
+   templ.array_size = layers;
+   templ.last_level = id.mips - 1u;
+   if (id.samples > 1u)
+      templ.nr_samples = templ.nr_storage_samples = id.samples;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   if (id.flags & SUNXI_D12_TEX_DEPTH_STENCIL) {
+      templ.bind |= PIPE_BIND_DEPTH_STENCIL;
+      templ.flags |= PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+   } else if ((id.flags & (SUNXI_D12_TEX_RENDER_TARGET | SUNXI_D12_TEX_UNORDERED)) || id.samples > 1u) {
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
+   }
+   if (id.flags & SUNXI_D12_TEX_UNORDERED)
+      templ.bind |= PIPE_BIND_SHADER_IMAGE;
+   if (id.flags & SUNXI_D12_TEX_SHARED)
+      templ.bind |= PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+   templ.flags |= extraFlags;
+   D12Texture t = {};
+   t.id = id;
+   t.source = source;
+   t.res = c->pipe->screen->resource_create(c->pipe->screen, &templ);
+   if (!t.res && (templ.bind & PIPE_BIND_SHARED) && (templ.bind & PIPE_BIND_SHADER_IMAGE)) {
+      /* Not both: presents then go through the CPU. */
+      templ.bind &= ~(PIPE_BIND_SHARED | PIPE_BIND_LINEAR);
+      t.res = c->pipe->screen->resource_create(c->pipe->screen, &templ);
+   }
+   if (!t.res) {
+      sunxi_trace_printf("SUNXI_UMD: D3D12 texture %ux%ux%u mips %u samples %u format %u flags 0x%x: no image\n",
+                         id.width, id.height, id.depth_or_array, id.mips, id.samples, id.dxgi_format, id.flags);
+      return NULL;
+   }
+   c->textures.push_front(std::move(t));
+   D12Texture *r = &c->textures.front();
+   if (c->cpu_written.erase(id.key))
+      UploadTexAllSubresources(c->pipe, *r);
+   return r;
+}
+
+static void SetSwizzle(struct pipe_sampler_view *v, uint32_t mapping)
+{
+   if (!mapping)
+      return;
+   const unsigned char from[6] = { v->swizzle_r, v->swizzle_g, v->swizzle_b, v->swizzle_a, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1 };
+   v->swizzle_r = from[MIN2(mapping & 7u, 5u)];
+   v->swizzle_g = from[MIN2(mapping >> 3 & 7u, 5u)];
+   v->swizzle_b = from[MIN2(mapping >> 6 & 7u, 5u)];
+   v->swizzle_a = from[MIN2(mapping >> 9 & 7u, 5u)];
+}
+
+/* The format to see a texture in; for a depth image and A8 also the channels. */
+static enum pipe_format ViewFormat(const D12Texture &t, uint32_t dxgi, struct pipe_sampler_view *v)
+{
+   const struct pipe_resource *res = t.res;
+   if (util_format_is_depth_or_stencil(res->format)) {
+      const bool stencil = dxgi == DXGI_FORMAT_X24_TYPELESS_G8_UINT || dxgi == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+      if (v) {
+         v->swizzle_r = stencil ? PIPE_SWIZZLE_0 : PIPE_SWIZZLE_X;
+         v->swizzle_g = stencil ? PIPE_SWIZZLE_X : PIPE_SWIZZLE_0;
+         v->swizzle_b = PIPE_SWIZZLE_0;
+         v->swizzle_a = PIPE_SWIZZLE_1;
+      }
+      switch (res->format) {
+      case PIPE_FORMAT_Z24X8_UNORM:
+      case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+         return stencil ? PIPE_FORMAT_X24S8_UINT : PIPE_FORMAT_Z24X8_UNORM;
+      case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+         return stencil ? PIPE_FORMAT_X32_S8X24_UINT : PIPE_FORMAT_Z32_FLOAT;
+      default:
+         return res->format;
       }
    }
+   enum pipe_format f = dxgi ? FormatTranslate((DXGI_FORMAT)dxgi, false) : res->format;
+   const enum pipe_format decoded = sunxi_bc_decoded_format(f);
+   if (decoded != PIPE_FORMAT_NONE)
+      f = decoded;
+   if (f == PIPE_FORMAT_A8_UNORM) {
+      if (v) {
+         v->swizzle_a = v->swizzle_r;
+         v->swizzle_r = v->swizzle_g = v->swizzle_b = PIPE_SWIZZLE_0;
+      }
+      f = PIPE_FORMAT_R8_UNORM;
+   }
+   return f == PIPE_FORMAT_NONE || util_format_get_blocksize(f) != util_format_get_blocksize(res->format) ? res->format : f;
+}
+
+/* The layers (slices of a volume) of a view, at one of its levels. */
+static void ViewLayers(const D12Texture &t, const SunxiD12TexView &v, unsigned level, unsigned *first, unsigned *last)
+{
+   const unsigned all = t.id.type == 3u ? u_minify(t.id.depth_or_array, level) : t.id.depth_or_array;
+   *first = MIN2(v.first_layer, all - 1u);
+   *last = v.num_layers ? MIN2(*first + v.num_layers, all) - 1u : all - 1u;
+}
+
+static struct pipe_sampler_view *TextureView(PvrD12Ctx *c, const SunxiD12TexView &v)
+{
+   D12Texture *t = GetTexture(c, v.tex);
+   if (!t)
+      return NULL;
+   const D12ViewKey key = { v.dxgi_format, v.dim, v.first_mip, v.num_mips, v.first_layer, v.num_layers, v.swizzle };
+   for (auto &e : t->views)
+      if (!memcmp(&e.first, &key, sizeof key))
+         return e.second;
+   struct pipe_sampler_view tmpl;
+   memset(&tmpl, 0, sizeof tmpl);
+   tmpl.swizzle_r = PIPE_SWIZZLE_X;
+   tmpl.swizzle_g = PIPE_SWIZZLE_Y;
+   tmpl.swizzle_b = PIPE_SWIZZLE_Z;
+   tmpl.swizzle_a = PIPE_SWIZZLE_W;
+   tmpl.format = ViewFormat(*t, v.dxgi_format, &tmpl);
+   SetSwizzle(&tmpl, v.swizzle);
+   static const enum pipe_texture_target targets[7] = {
+      PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE, PIPE_TEXTURE_CUBE_ARRAY,
+      PIPE_TEXTURE_3D, PIPE_TEXTURE_1D, PIPE_TEXTURE_1D_ARRAY };
+   tmpl.target = targets[MIN2(v.dim, 6u)];
+   tmpl.u.tex.first_level = MIN2(v.first_mip, t->id.mips - 1u);
+   tmpl.u.tex.last_level = v.num_mips ? MIN2(v.first_mip + v.num_mips, t->id.mips) - 1u : t->id.mips - 1u;
+   if (t->id.type != 3u) {
+      unsigned first, last;
+      ViewLayers(*t, v, 0, &first, &last);
+      tmpl.u.tex.first_layer = first;
+      tmpl.u.tex.last_layer = last;
+   }
+   struct pipe_sampler_view *view = c->pipe->create_sampler_view(c->pipe, t->res, &tmpl);
+   if (view)
+      t->views.push_back({ key, view });
+   else
+      sunxi_trace_printf("SUNXI_UMD: D3D12 view of a %ux%ux%u texture (format %s, target %u): format %s, target %u, levels %u-%u, layers %u-%u refused\n",
+                         t->id.width, t->id.height, t->id.depth_or_array, util_format_short_name(t->res->format), t->res->target,
+                         util_format_short_name(tmpl.format), tmpl.target, tmpl.u.tex.first_level, tmpl.u.tex.last_level,
+                         tmpl.u.tex.first_layer, tmpl.u.tex.last_layer);
+   return view;
+}
+
+/* What a null descriptor gives: zeros. */
+static struct pipe_sampler_view *NullView(PvrD12Ctx *c, unsigned dim)
+{
+   if (dim > 7u)
+      dim = SUNXI_D12_TEX_DIM_2D;
+   struct pipe_sampler_view **slot = &c->null_views[dim];
+   if (*slot)
+      return *slot;
+   struct pipe_context *pipe = c->pipe;
+   struct pipe_sampler_view v;
+   memset(&v, 0, sizeof v);
+   if (dim == 7u) {
+      u_sampler_view_default_template(&v, c->zero, PIPE_FORMAT_R32G32B32A32_FLOAT);
+      v.u.buf.offset = 0;
+      v.u.buf.size = c->zero->width0;
+      *slot = pipe->create_sampler_view(pipe, c->zero, &v);
+      return *slot;
+   }
+   struct pipe_resource templ;
+   memset(&templ, 0, sizeof templ);
+   static const enum pipe_texture_target targets[7] = {
+      PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE, PIPE_TEXTURE_CUBE_ARRAY,
+      PIPE_TEXTURE_3D, PIPE_TEXTURE_1D, PIPE_TEXTURE_1D_ARRAY };
+   templ.target = targets[dim];
+   templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   templ.width0 = templ.height0 = templ.depth0 = 1;
+   templ.array_size = dim == SUNXI_D12_TEX_DIM_CUBE || dim == SUNXI_D12_TEX_DIM_CUBE_ARRAY ? 6 : 1;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   struct pipe_resource *res = pipe->screen->resource_create(pipe->screen, &templ);
+   if (!res)
+      return NULL;
+   for (unsigned l = 0; l < templ.array_size; ++l) {
+      const uint32_t zero = 0;
+      struct pipe_box box;
+      u_box_2d_zslice(0, 0, (int)l, 1, 1, &box);
+      pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box, &zero, 4, 4);
+   }
+   u_sampler_view_default_template(&v, res, res->format);
+   *slot = pipe->create_sampler_view(pipe, res, &v);
+   pipe_resource_reference(&res, NULL);
+   return *slot;
+}
+
+/* ---- What shaders see ---- */
+
+static const SunxiD12Binding *FindBinding(const SunxiD12Stage &s, uint32_t cls, uint32_t reg)
+{
+   for (uint32_t i = 0; i < s.num_bindings; ++i)
+      if (s.bindings[i].cls == cls && s.bindings[i].reg == reg)
+         return &s.bindings[i];
+   return NULL;
+}
+
+/* Views of this draw only, to release after it. */
+struct StageViews {
+   std::vector<struct pipe_sampler_view *> own;
+   ~StageViews()
+   {
+      for (auto &v : own)
+         pipe_sampler_view_reference(&v, NULL);
+   }
+};
+
+static struct pipe_sampler_view *SrvView(PvrD12Ctx *c, const SunxiD12Binding *b, StageViews &views)
+{
+   if (!b)
+      return NullView(c, SUNXI_D12_TEX_DIM_2D);
+   if (!b->is_buffer) {
+      struct pipe_sampler_view *v = b->tex.tex.key ? TextureView(c, b->tex) : NULL;
+      return v ? v : NullView(c, b->tex.dim);
+   }
+   unsigned offset;
+   struct pipe_resource *res = BufferFor(c, b->buf, &offset);
+   if (!res)
+      return NullView(c, 7);
+   struct pipe_sampler_view tmpl;
+   memset(&tmpl, 0, sizeof tmpl);
+   tmpl.format = FormatTranslate((DXGI_FORMAT)b->buf.dxgi_format, false);
+   if (tmpl.format == PIPE_FORMAT_NONE)
+      tmpl.format = PIPE_FORMAT_R32_UINT;
+   tmpl.target = PIPE_BUFFER;
+   tmpl.u.buf.offset = offset;
+   tmpl.u.buf.size = (unsigned)b->buf.bytes;
+   tmpl.swizzle_r = PIPE_SWIZZLE_X;
+   tmpl.swizzle_g = PIPE_SWIZZLE_Y;
+   tmpl.swizzle_b = PIPE_SWIZZLE_Z;
+   tmpl.swizzle_a = PIPE_SWIZZLE_W;
+   struct pipe_sampler_view *v = c->pipe->create_sampler_view(c->pipe, res, &tmpl);
+   if (!v)
+      return NullView(c, 7);
+   views.own.push_back(v);
+   return v;
+}
+
+static uint32_t UsedCbvs(const struct nir_shader *nir)
+{
+   uint32_t mask = 0;
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo)
+      mask |= var->data.binding < 32 ? 1u << var->data.binding : 0u;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+            if (i->intrinsic != nir_intrinsic_load_ubo && i->intrinsic != nir_intrinsic_load_ubo_vec4)
+               continue;
+            if (!nir_src_is_const(i->src[0]))
+               return 0x3fffu;
+            mask |= 1u << (nir_src_as_uint(i->src[0]) & 31u);
+         }
+      }
+   }
+   return mask;
+}
+
+/* The texture units and constant buffers that the code uses. */
+static void NoteUses(PvrD12Shader *sh)
+{
+   sh->cbvs = UsedCbvs(sh->nir);
+   sh->units = 0;
+   nir_foreach_function_impl(impl, sh->nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               sh->units = MAX2(sh->units, nir_instr_as_tex(instr)->texture_index + 1);
+         }
+      }
+   }
+   sh->units = MIN2(sh->units, (unsigned)DXBC_NIR_MAX_TEX_SLOTS);
+}
+
+static void BindStage(PvrD12Ctx *c, mesa_shader_stage stage, const PvrD12Shader *sh, const SunxiD12Stage &s, StageViews &views)
+{
+   struct pipe_context *pipe = c->pipe;
+
+   for (uint32_t mask = sh->cbvs; mask;) {
+      const unsigned reg = u_bit_scan(&mask);
+      const SunxiD12Binding *b = FindBinding(s, SUNXI_D12_BIND_CBV, reg);
+      struct pipe_constant_buffer cb;
+      memset(&cb, 0, sizeof cb);
+      if (b) {
+         SunxiD12BufView v = b->buf;
+         v.bytes = MIN2(v.bytes, (uint64_t)65536) & ~3ull;
+         unsigned offset;
+         cb.buffer = BufferFor(c, v, &offset);
+         cb.buffer_offset = offset;
+         cb.buffer_size = (unsigned)v.bytes;
+      }
+      if (!cb.buffer) {
+         cb.buffer = c->zero;
+         cb.buffer_offset = 0;
+         cb.buffer_size = c->zero->width0;
+      }
+      if (reg == 0) {
+         const unsigned most = c->screen->shader_caps[stage].max_const_buffer0_size;
+         if (most)
+            cb.buffer_size = MIN2(cb.buffer_size, most);
+      }
+      pipe->set_constant_buffer(pipe, stage, reg, &cb);
+   }
+
+   struct pipe_sampler_view *svs[DXBC_NIR_MAX_TEX_SLOTS] = {};
+   void *samplers[DXBC_NIR_MAX_TEX_SLOTS] = {};
+   const struct dxbc_nir_bindings &bind = sh->bindings;
+   const unsigned units = sh->units;
+   for (unsigned u = 0; u < units; ++u) {
+      const unsigned t = bind.tex_count ? bind.tex_view[u] : u;
+      const int smp = bind.tex_count ? bind.tex_sampler[u] : (int)u;
+      const SunxiD12Binding *tb = FindBinding(s, SUNXI_D12_BIND_SRV, t);
+      svs[u] = SrvView(c, tb, views);
+      const float lowest = tb && !tb->is_buffer ? tb->tex.min_lod - (float)tb->tex.first_mip : 0.0f;
+      const SunxiD12Binding *sb = smp >= 0 ? FindBinding(s, SUNXI_D12_BIND_SAMPLER, (uint32_t)smp) : NULL;
+      samplers[u] = sb ? GetOrCreateSamplerCso(c, sb->sampler, lowest) : c->sampler_linear;
+   }
+   if (units) {
+      pipe->set_sampler_views(pipe, stage, 0, units, 0, svs);
+      pipe->bind_sampler_states(pipe, stage, 0, units, samplers);
+   }
+
+   if (bind.images && pipe->set_shader_images) {
+      struct pipe_image_view images[32] = {};
+      const unsigned count = util_last_bit(bind.images);
+      for (uint32_t mask = bind.images; mask;) {
+         const unsigned reg = u_bit_scan(&mask);
+         const SunxiD12Binding *b = FindBinding(s, SUNXI_D12_BIND_UAV, reg);
+         if (!b)
+            continue;
+         struct pipe_image_view &im = images[reg];
+         im.access = im.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+         if (b->is_buffer) {
+            unsigned offset;
+            im.resource = BufferFor(c, b->buf, &offset, true);
+            im.format = FormatTranslate((DXGI_FORMAT)b->buf.dxgi_format, false);
+            im.u.buf.offset = offset;
+            im.u.buf.size = (unsigned)b->buf.bytes;
+         } else if (D12Texture *t = GetTexture(c, b->tex.tex)) {
+            im.resource = t->res;
+            im.format = ViewFormat(*t, b->tex.dxgi_format, NULL);
+            im.u.tex.level = MIN2(b->tex.first_mip, t->id.mips - 1u);
+            unsigned first, last;
+            ViewLayers(*t, b->tex, im.u.tex.level, &first, &last);
+            im.u.tex.first_layer = first;
+            im.u.tex.last_layer = last;
+            t->gpu_newer = c->shader_writes = true;
+         }
+      }
+      pipe->set_shader_images(pipe, stage, 0, count, 0, images);
+   }
+
+   if (bind.num_ssbos && pipe->set_shader_buffers) {
+      struct pipe_shader_buffer ssbos[DXBC_NIR_MAX_SSBOS] = {};
+      unsigned writable = 0;
+      const unsigned count = MIN2(bind.num_ssbos, (unsigned)DXBC_NIR_MAX_SSBOS);
+      for (unsigned k = 0; k < count; ++k) {
+         const bool srv = bind.ssbo_srv[k];
+         const SunxiD12Binding *b = FindBinding(s, srv ? SUNXI_D12_BIND_SRV : SUNXI_D12_BIND_UAV, bind.ssbo_reg[k]);
+         const SunxiD12BufView *v = b ? (bind.ssbo_counter[k] ? &b->counter : &b->buf) : NULL;
+         unsigned offset = 0;
+         ssbos[k].buffer = v ? BufferFor(c, *v, &offset, !srv) : NULL;
+         if (ssbos[k].buffer) {
+            ssbos[k].buffer_offset = offset;
+            ssbos[k].buffer_size = (unsigned)v->bytes;
+            if (!srv)
+               writable |= 1u << k;
+         } else if (srv) {
+            ssbos[k].buffer = c->zero;
+            ssbos[k].buffer_size = c->zero->width0;
+         }
+      }
+      pipe->set_shader_buffers(pipe, stage, 0, count, ssbos, writable);
+   }
+}
+
+static void UnbindStage(PvrD12Ctx *c, mesa_shader_stage stage, const PvrD12Shader *sh)
+{
+   struct pipe_context *pipe = c->pipe;
+   const struct dxbc_nir_bindings &bind = sh->bindings;
+   const unsigned units = sh->units;
+   if (units)
+      pipe->set_sampler_views(pipe, stage, 0, units, 0, NULL);
+   if (bind.images && pipe->set_shader_images)
+      pipe->set_shader_images(pipe, stage, 0, util_last_bit(bind.images), 0, NULL);
+   if (bind.num_ssbos && pipe->set_shader_buffers)
+      pipe->set_shader_buffers(pipe, stage, 0, MIN2(bind.num_ssbos, (unsigned)DXBC_NIR_MAX_SSBOS), NULL, 0);
+   for (uint32_t mask = sh->cbvs; mask;)
+      pipe->set_constant_buffer(pipe, stage, u_bit_scan(&mask), NULL);
+}
+
+/* A surface of a target view. */
+static bool SurfaceFor(PvrD12Ctx *c, const SunxiD12TexView &v, struct pipe_surface *s, D12Texture **texture)
+{
+   memset(s, 0, sizeof *s);
+   D12Texture *t = GetTexture(c, v.tex);
+   if (!t)
+      return false;
+   s->texture = t->res;
+   s->format = util_format_is_depth_or_stencil(t->res->format) ? t->res->format : ViewFormat(*t, v.dxgi_format, NULL);
+   s->level = MIN2(v.first_mip, t->id.mips - 1u);
+   unsigned first, last;
+   ViewLayers(*t, v, s->level, &first, &last);
+   s->first_layer = first;
+   s->last_layer = last;
+   *texture = t;
+   return true;
+}
+
+static void SetFramebuffer(PvrD12Ctx *c, const struct pipe_framebuffer_state &fb)
+{
+   if (c->has_bound_fb && !memcmp(&c->bound_fb, &fb, sizeof fb))
+      return;
+   c->pipe->set_framebuffer_state(c->pipe, &fb);
+   c->bound_fb = fb;
+   c->has_bound_fb = true;
 }
 
 } // namespace
 
-extern "C" int pvr_native_os_process_gpu_priority(void);
+struct D12Lock {
+   PvrD12Ctx *c;
+   explicit D12Lock(PvrD12Ctx *ctx) : c(ctx) { EnterCriticalSection(&c->lock); }
+   ~D12Lock() { LeaveCriticalSection(&c->lock); }
+};
 
-extern "C" int __stdcall SunxiPvrD12CreateContext(void **outCtx)
+extern "C" void __stdcall SunxiD12ShaderUsed(const void *shader, SunxiD12Used *out)
 {
-   if (!outCtx) return -1;
-   *outCtx = NULL;
-   auto *c = (PvrD12Ctx *)calloc(1, sizeof(PvrD12Ctx));
-   if (!c) return -1;
-   InitializeCriticalSection(&c->lock);
-   c->screen = d3d10_create_screen();
-   if (!c->screen) {
-      DeleteCriticalSection(&c->lock);
-      free(c);
+   memset(out, 0, sizeof *out);
+   const auto *sh = (const PvrD12Shader *)shader;
+   if (!sh || !sh->nir)
+      return;
+   const struct dxbc_nir_bindings &b = sh->bindings;
+   out->cbvs = sh->cbvs;
+   out->is_vertex = sh->nir->info.stage == MESA_SHADER_VERTEX;
+   out->threads = b.cs_threads;
+   static_assert(DXBC_NIR_CBV == SUNXI_D12_BIND_CBV && DXBC_NIR_SRV == SUNXI_D12_BIND_SRV && DXBC_NIR_UAV == SUNXI_D12_BIND_UAV &&
+                 DXBC_NIR_SAMPLER == SUNXI_D12_BIND_SAMPLER && ARRAY_SIZE(b.moved) <= ARRAY_SIZE(out->moved), "the same registers");
+   for (unsigned k = 0; k < b.num_moved; ++k)
+      out->moved[out->num_moved++] = { b.moved[k].kind, b.moved[k].slot, b.moved[k].count, b.moved[k].space, b.moved[k].reg };
+   for (uint32_t &bytes : out->cbv_bytes)
+      bytes = 65536;
+   nir_foreach_variable_with_modes(var, sh->nir, nir_var_mem_ubo) {
+      const unsigned size = glsl_get_explicit_size(glsl_without_array(var->type), false);
+      if (var->data.binding < ARRAY_SIZE(out->cbv_bytes) && size && size < 65536)
+         out->cbv_bytes[var->data.binding] = align(size, 256);
+   }
+   const unsigned units = sh->units;
+   for (unsigned u = 0; u < units; ++u) {
+      const unsigned t = b.tex_count ? b.tex_view[u] : u;
+      const int s = b.tex_count ? b.tex_sampler[u] : (int)u;
+      out->srvs[t / 32 & 3] |= 1u << t % 32;
+      if (s >= 0 && s < 32)
+         out->samplers |= 1u << s;
+   }
+   out->uavs[0] = b.images;
+   for (unsigned k = 0; k < b.num_ssbos && k < DXBC_NIR_MAX_SSBOS; ++k) {
+      const unsigned r = b.ssbo_reg[k];
+      if (b.ssbo_srv[k])
+         out->srvs[r / 32 & 3] |= 1u << r % 32;
+      else
+         out->uavs[r / 32 & 1] |= 1u << r % 32;
+   }
+}
+
+extern "C" int __stdcall SunxiD12Dispatch(void *ctx, const SunxiD12DispatchDesc *desc)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !desc || !desc->cs.shader)
+      return -1;
+   auto *sh = (PvrD12Shader *)desc->cs.shader;
+   if (sh->stage != SUNXI_D12_STAGE_CS || !sh->cso)
       return -2;
+   if (!desc->indirect.bytes && (!desc->gx || !desc->gy || !desc->gz))
+      return 0;
+   D12Lock lock(c);
+   struct pipe_context *pipe = c->pipe;
+   UnbindBoundFb(c);
+   struct pipe_grid_info grid;
+   memset(&grid, 0, sizeof grid);
+   grid.work_dim = 3;
+   for (unsigned i = 0; i < 3; ++i)
+      grid.block[i] = sh->nir->info.workgroup_size[i];
+   uint32_t groups[3] = { desc->gx, desc->gy, desc->gz };
+   if (desc->indirect.bytes >= 12) {
+      unsigned offset;
+      if (sh->bindings.cs_split_factor <= 1 && desc->indirect.kind == SUNXI_D12_MEM_DEFAULT) {
+         FinishShaderWrites(c);
+         grid.indirect = BufferFor(c, desc->indirect, &offset);
+         grid.indirect_offset = offset;
+      }
+      if (!grid.indirect) {
+         const uint8_t *cpu = desc->indirect.base + desc->indirect.offset;
+         if (desc->indirect.kind == SUNXI_D12_MEM_DEFAULT) {
+            struct pipe_resource *res = BufferFor(c, desc->indirect, &offset);
+            if (!res)
+               return -3;
+            pipe_buffer_read(pipe, res, offset, 12, groups);
+         } else {
+            memcpy(groups, cpu, 12);
+         }
+         if (!groups[0] || !groups[1] || !groups[2])
+            return 0;
+      }
    }
-   const int gpuPrio = pvr_native_os_process_gpu_priority();
-   const unsigned ctxFlags = (gpuPrio > 0) ? PIPE_CONTEXT_HIGH_PRIORITY
-                           : (gpuPrio < 0) ? PIPE_CONTEXT_LOW_PRIORITY : 0u;
-   c->pipe = c->screen->context_create(c->screen, NULL, ctxFlags);
-   if (!c->pipe) {
-      c->screen->destroy(c->screen);
-      DeleteCriticalSection(&c->lock);
-      free(c);
-      return -3;
+   if (!grid.indirect) {
+      for (unsigned i = 0; i < 3; ++i)
+         grid.grid[i] = groups[i];
+      if (sh->bindings.cs_split_factor > 1)
+         grid.grid[sh->bindings.cs_split_dim] *= sh->bindings.cs_split_factor;
    }
-
-   struct pipe_blend_state blend;
-   memset(&blend, 0, sizeof blend);
-   for (unsigned i = 0; i < SUNXI_D12_MAX_RTVS; ++i)
-      blend.rt[i].colormask = PIPE_MASK_RGBA;
-   c->blend_default = c->pipe->create_blend_state(c->pipe, &blend);
-
-   struct pipe_depth_stencil_alpha_state dsa;
-   memset(&dsa, 0, sizeof dsa);
-   c->dsa_default = c->pipe->create_depth_stencil_alpha_state(c->pipe, &dsa);
-
-   struct pipe_sampler_state samp;
-   memset(&samp, 0, sizeof samp);
-   samp.seamless_cube_map = 1;
-   samp.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-   samp.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-   samp.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-   samp.min_img_filter = PIPE_TEX_FILTER_LINEAR;
-   samp.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
-   samp.min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
-   samp.max_lod = 3.402823466e+38f;
-   c->sampler_linear = c->pipe->create_sampler_state(c->pipe, &samp);
-
-   samp.min_img_filter = PIPE_TEX_FILTER_NEAREST;
-   samp.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
-   samp.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
-   c->sampler_point = c->pipe->create_sampler_state(c->pipe, &samp);
-
-   if (c->pipe->set_sample_mask)
-      c->pipe->set_sample_mask(c->pipe, ~0u);
-
-   *outCtx = c;
-   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: SunxiPvrD12CreateContext OK screen=%s (cached BOs+DSV+Blend+MRT)\n",
-                      GetCurrentProcessId(), c->screen->get_name(c->screen));
+   StageViews views;
+   BindStage(c, MESA_SHADER_COMPUTE, sh, desc->cs, views);
+   pipe->bind_compute_state(pipe, sh->cso);
+   pipe->launch_grid(pipe, &grid);
+   UnbindStage(c, MESA_SHADER_COMPUTE, sh);
    return 0;
 }
+
+static void SetRasterizer(PvrD12Ctx *c, const SunxiD12DrawDesc *d, bool discard)
+{
+   struct pipe_rasterizer_state r;
+   memset(&r, 0, sizeof r);
+   r.flatshade_first = 1;
+   r.fill_front = r.fill_back = d->wireframe ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
+   r.cull_face = d->cull_mode == 2 ? PIPE_FACE_FRONT : d->cull_mode == 3 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
+   r.front_ccw = d->front_ccw != 0;
+   r.scissor = 1;
+   r.multisample = 1;
+   r.half_pixel_center = 1;
+   r.clip_halfz = 1;
+   r.depth_clip_near = r.depth_clip_far = !d->depth_clip_disable;
+   r.depth_clamp = 1;
+   r.point_quad_rasterization = 1;
+   r.point_size = 1.0f;
+   r.point_line_tri_clip = 1;
+   r.line_width = 1.0f;
+   r.offset_units = d->depth_bias;
+   r.offset_scale = d->slope_scaled_depth_bias;
+   r.offset_clamp = d->depth_bias_clamp;
+   r.offset_tri = r.offset_line = r.offset_point = r.offset_units != 0.0f || r.offset_scale != 0.0f;
+   r.rasterizer_discard = discard;
+   struct pipe_context *pipe = c->pipe;
+   pipe->bind_rasterizer_state(pipe, CachedCso(c->rast_cache, c->rast_next, r,
+      [pipe](const struct pipe_rasterizer_state *k) { return pipe->create_rasterizer_state(pipe, k); },
+      [pipe](void *s) { pipe->delete_rasterizer_state(pipe, s); }));
+}
+
+/* alphaTargets: the A8 targets, whose alpha is in red (TextureFormat). */
+static void SetBlend(PvrD12Ctx *c, const SunxiD12DrawDesc *d, uint32_t alphaTargets)
+{
+   struct pipe_blend_state b;
+   memset(&b, 0, sizeof b);
+   b.alpha_to_coverage = d->alpha_to_coverage != 0;
+   b.logicop_enable = d->logic_op_enable != 0;
+   b.logicop_func = TranslateLogicOp(d->logic_op);
+   b.independent_blend_enable = d->independent_blend != 0 || alphaTargets;
+   b.max_rt = d->num_rtvs ? d->num_rtvs - 1u : 0u;
+   for (unsigned i = 0; i < SUNXI_D12_MAX_RTVS; ++i) {
+      const SunxiPvrD12RtBlendDesc &rb = d->rt_blends[d->independent_blend ? i : 0];
+      struct pipe_rt_blend_state &rt = b.rt[i];
+      const bool alpha = alphaTargets >> i & 1u;
+      rt.colormask = !alpha ? rb.write_mask & 15u : rb.write_mask & PIPE_MASK_A ? PIPE_MASK_R : 0;
+      if (!rb.blend_enable || b.logicop_enable)
+         continue;
+      rt.blend_enable = 1;
+      rt.rgb_func = TranslateBlendOp(rb.blend_op);
+      rt.rgb_src_factor = TranslateBlendFactor(rb.src_blend, false);
+      rt.rgb_dst_factor = TranslateBlendFactor(rb.dst_blend, false);
+      rt.alpha_func = TranslateBlendOp(rb.blend_op_alpha);
+      rt.alpha_src_factor = TranslateBlendFactor(rb.src_blend_alpha, true);
+      rt.alpha_dst_factor = TranslateBlendFactor(rb.dst_blend_alpha, true);
+      if (alpha) {
+         rt.rgb_func = rt.alpha_func;
+         rt.rgb_src_factor = AlphaFactorInRed(rt.alpha_src_factor);
+         rt.rgb_dst_factor = AlphaFactorInRed(rt.alpha_dst_factor);
+      }
+   }
+   struct pipe_context *pipe = c->pipe;
+   pipe->bind_blend_state(pipe, CachedCso(c->blend_cache, c->blend_next, b,
+      [pipe](const struct pipe_blend_state *k) { return pipe->create_blend_state(pipe, k); },
+      [pipe](void *s) { pipe->delete_blend_state(pipe, s); }));
+   struct pipe_blend_color color;
+   memcpy(color.color, d->blend_factor, sizeof color.color);
+   pipe->set_blend_color(pipe, &color);
+   if (pipe->set_sample_mask)
+      pipe->set_sample_mask(pipe, d->sample_mask);
+}
+
+static void SetDepthStencil(PvrD12Ctx *c, const SunxiD12DrawDesc *d, bool target)
+{
+   struct pipe_depth_stencil_alpha_state s;
+   memset(&s, 0, sizeof s);
+   if (target && d->depth_enable) {
+      s.depth_enabled = 1;
+      s.depth_writemask = d->depth_write != 0;
+      s.depth_func = TranslateCompareFunc(d->depth_func);
+   }
+   if (target && d->stencil_enable) {
+      const SunxiPvrD12StencilOpDesc *faces[2] = { &d->stencil_front, &d->stencil_back };
+      for (unsigned i = 0; i < 2; ++i) {
+         s.stencil[i].enabled = 1;
+         s.stencil[i].func = TranslateCompareFunc(faces[i]->func);
+         s.stencil[i].fail_op = TranslateStencilOp(faces[i]->fail_op);
+         s.stencil[i].zfail_op = TranslateStencilOp(faces[i]->depth_fail_op);
+         s.stencil[i].zpass_op = TranslateStencilOp(faces[i]->pass_op);
+         s.stencil[i].valuemask = d->stencil_read_mask & 255u;
+         s.stencil[i].writemask = d->stencil_write_mask & 255u;
+      }
+   }
+   struct pipe_context *pipe = c->pipe;
+   pipe->bind_depth_stencil_alpha_state(pipe, CachedCso(c->dsa_cache, c->dsa_next, s,
+      [pipe](const struct pipe_depth_stencil_alpha_state *k) { return pipe->create_depth_stencil_alpha_state(pipe, k); },
+      [pipe](void *p) { pipe->delete_depth_stencil_alpha_state(pipe, p); }));
+   struct pipe_stencil_ref ref = {};
+   ref.ref_value[0] = (uint8_t)d->stencil_ref_front;
+   ref.ref_value[1] = (uint8_t)d->stencil_ref_back;
+   pipe->set_stencil_ref(pipe, ref);
+}
+
+static void SetVertices(PvrD12Ctx *c, const SunxiD12DrawDesc *d)
+{
+   struct pipe_context *pipe = c->pipe;
+   struct pipe_vertex_buffer vbs[SUNXI_D12_MAX_VBS];
+   memset(vbs, 0, sizeof vbs);
+   unsigned count = MIN2(d->num_vbs, SUNXI_D12_MAX_VBS);
+   for (uint32_t i = 0; i < count; ++i) {
+      unsigned offset;
+      vbs[i].buffer.resource = BufferFor(c, d->vbs[i], &offset);
+      vbs[i].buffer_offset = offset;
+   }
+   PvrVelemKey key;
+   memset(&key, 0, sizeof key);
+   for (uint32_t i = 0; i < d->num_elems && i < SUNXI_D12_MAX_ELEMS; ++i) {
+      const SunxiPvrD12InputElem &e = d->elems[i];
+      if (e.input_register >= SUNXI_D12_MAX_ELEMS || e.input_slot >= SUNXI_D12_MAX_VBS)
+         continue;
+      struct pipe_vertex_element &v = key.elems[e.input_register];
+      v.src_offset = e.aligned_byte_offset;
+      /* A step rate of 0: the first instance's value for all of them. */
+      v.instance_divisor = e.per_instance ? (e.instance_step_rate ? e.instance_step_rate : UINT32_MAX) : 0;
+      v.vertex_buffer_index = e.input_slot;
+      v.src_format = FormatTranslate((DXGI_FORMAT)e.dxgi_format, false);
+      v.src_stride = d->vb_strides[e.input_slot];
+      struct pipe_vertex_buffer &vb = vbs[e.input_slot];
+      if (!vb.buffer.resource || vb.buffer.resource == c->zero) {   /* nothing bound: it reads 0 */
+         vb.buffer.resource = c->zero;
+         vb.buffer_offset = 0;
+         v.src_offset = 0;
+         v.src_stride = 0;
+         count = MAX2(count, e.input_slot + 1u);
+      }
+      key.count = MAX2(key.count, e.input_register + 1u);
+   }
+   /* Registers without an element hold system values or are not read. The driver takes no gaps. */
+   for (unsigned r = 0; r < key.count; ++r) {
+      if (key.elems[r].src_format != PIPE_FORMAT_NONE)
+         continue;
+      for (unsigned k = 0; k < key.count; ++k) {
+         if (key.elems[k].src_format == PIPE_FORMAT_NONE)
+            continue;
+         key.elems[r] = key.elems[k];
+         key.elems[r].src_offset &= ~3u;
+         key.elems[r].src_format = PIPE_FORMAT_R32_FLOAT;
+         break;
+      }
+   }
+   void *cso = CachedCso(c->velem_cache, c->velem_next, key,
+      [pipe](const PvrVelemKey *k) { return pipe->create_vertex_elements_state(pipe, k->count, k->elems); },
+      [pipe](void *s) { pipe->delete_vertex_elements_state(pipe, s); });
+   pipe->bind_vertex_elements_state(pipe, cso);
+   pipe->set_vertex_buffers(pipe, count, vbs);
+}
+
+/* The 4 byte counter of a stream output buffer. */
+static uint32_t ReadCounter(PvrD12Ctx *c, const SunxiD12BufView &v)
+{
+   uint32_t value = 0;
+   unsigned offset;
+   if (v.bytes < 4)
+      return 0;
+   if (v.kind == SUNXI_D12_MEM_DEFAULT) {
+      if (struct pipe_resource *res = BufferFor(c, v, &offset))
+         pipe_buffer_read(c->pipe, res, offset, 4, &value);
+   } else {
+      memcpy(&value, v.base + v.offset, 4);
+   }
+   return value;
+}
+
+extern "C" int __stdcall SunxiD12Draw(void *ctx, const SunxiD12DrawDesc *d)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !d)
+      return -1;
+   if (!d->count || !d->instance_count)
+      return 0;
+   auto *vs = (PvrD12Shader *)d->stages[SUNXI_D12_STAGE_VS].shader;
+   auto *ps = (PvrD12Shader *)d->stages[SUNXI_D12_STAGE_PS].shader;
+   auto *gs = (PvrD12Shader *)d->stages[SUNXI_D12_STAGE_GS].shader;
+   auto *hs = (PvrD12Shader *)d->stages[SUNXI_D12_STAGE_HS].shader;
+   auto *ds = (PvrD12Shader *)d->stages[SUNXI_D12_STAGE_DS].shader;
+   if (!vs || !vs->cso || (ps && !ps->cso) || (gs && !gs->cso) || !hs != !ds)
+      return -2;
+   D12Lock lock(c);
+   struct pipe_context *pipe = c->pipe;
+   const PvrD12Shader *so = gs;
+   if (gs && gs->vertex_so) {
+      vs = gs;
+      gs = NULL;
+   }
+
+   struct pipe_framebuffer_state fb;
+   memset(&fb, 0, sizeof fb);
+   unsigned width = ~0u, height = ~0u, layers = ~0u, samples = 0;
+   uint32_t alphaTargets = 0;
+   auto bound = [&](const struct pipe_surface &s, const D12Texture &t) {
+      width = MIN2(width, u_minify(t.id.width, s.level));
+      height = MIN2(height, t.id.type == 1u ? 1u : u_minify(t.id.height, s.level));
+      layers = MIN2(layers, s.last_layer - s.first_layer + 1u);
+      samples = MAX2(samples, t.id.samples);
+   };
+   for (uint32_t i = 0; i < d->num_rtvs && i < SUNXI_D12_MAX_RTVS; ++i) {
+      D12Texture *t;
+      if (!d->rtvs[i].tex.key)
+         continue;
+      if (!SurfaceFor(c, d->rtvs[i], &fb.cbufs[i], &t))
+         return -3;
+      fb.nr_cbufs = i + 1;
+      t->gpu_newer = true;
+      if ((d->rtvs[i].dxgi_format ? d->rtvs[i].dxgi_format : t->id.dxgi_format) == DXGI_FORMAT_A8_UNORM)
+         alphaTargets |= 1u << i;
+      bound(fb.cbufs[i], *t);
+   }
+   if (d->dsv.tex.key) {
+      D12Texture *t;
+      if (!SurfaceFor(c, d->dsv, &fb.zsbuf, &t))
+         return -3;
+      if ((d->depth_enable && d->depth_write) || d->stencil_enable)
+         t->gpu_newer = true;
+      bound(fb.zsbuf, *t);
+   }
+   if (width == ~0u) {   /* no targets: the size of what is drawn */
+      float w = 1, h = 1;
+      for (uint32_t i = 0; i < d->num_viewports; ++i) {
+         w = MAX2(w, d->viewports[i].x + d->viewports[i].width);
+         h = MAX2(h, d->viewports[i].y + d->viewports[i].height);
+      }
+      width = (unsigned)CLAMP(w, 1.0f, 8192.0f);
+      height = (unsigned)CLAMP(h, 1.0f, 8192.0f);
+      layers = 1;
+      samples = d->sample_count;
+   }
+   fb.width = width;
+   fb.height = height;
+   fb.layers = layers;
+   fb.samples = samples > 1u ? samples : 0;
+   SetFramebuffer(c, fb);
+
+   struct pipe_viewport_state vps[SUNXI_D12_MAX_VIEWPORTS];
+   struct pipe_scissor_state scs[SUNXI_D12_MAX_VIEWPORTS];
+   memset(vps, 0, sizeof vps);
+   memset(scs, 0, sizeof scs);
+   const unsigned nvp = CLAMP(MAX2(d->num_viewports, d->num_scissors), 1u, SUNXI_D12_MAX_VIEWPORTS);
+   for (unsigned i = 0; i < nvp; ++i) {
+      if (i < d->num_viewports) {
+         const SunxiD12Viewport &v = d->viewports[i];
+         vps[i].scale[0] = v.width * 0.5f;
+         vps[i].scale[1] = v.height * -0.5f;
+         vps[i].scale[2] = v.max_depth - v.min_depth;
+         vps[i].translate[0] = v.x + v.width * 0.5f;
+         vps[i].translate[1] = v.y + v.height * 0.5f;
+         vps[i].translate[2] = v.min_depth;
+      }
+      vps[i].swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+      vps[i].swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+      vps[i].swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+      vps[i].swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+      if (i < d->num_scissors) {
+         const SunxiD12Rect &r = d->scissors[i];
+         scs[i].minx = (unsigned)CLAMP(r.left, 0, (int)width);
+         scs[i].miny = (unsigned)CLAMP(r.top, 0, (int)height);
+         scs[i].maxx = (unsigned)CLAMP(r.right, (int)scs[i].minx, (int)width);
+         scs[i].maxy = (unsigned)CLAMP(r.bottom, (int)scs[i].miny, (int)height);
+      }
+   }
+   pipe->set_viewport_states(pipe, 0, nvp, vps);
+   pipe->set_scissor_states(pipe, 0, nvp, scs);
+
+   /* Direct3D: nothing is rasterized without a pixel shader, depth and stencil. */
+   const bool zs = fb.zsbuf.texture != NULL;
+   SetRasterizer(c, d, (!ps && !(zs && (d->depth_enable || d->stencil_enable))) || (so && so->no_raster));
+   SetBlend(c, d, alphaTargets);
+   SetDepthStencil(c, d, zs);
+   SetVertices(c, d);
+
+   StageViews views;
+   BindStage(c, MESA_SHADER_VERTEX, vs, d->stages[SUNXI_D12_STAGE_VS], views);
+   if (ps)
+      BindStage(c, MESA_SHADER_FRAGMENT, ps, d->stages[SUNXI_D12_STAGE_PS], views);
+   if (gs)
+      BindStage(c, MESA_SHADER_GEOMETRY, gs, d->stages[SUNXI_D12_STAGE_GS], views);
+   void *tes = NULL;
+   if (hs) {
+      BindStage(c, MESA_SHADER_TESS_CTRL, hs, d->stages[SUNXI_D12_STAGE_HS], views);
+      BindStage(c, MESA_SHADER_TESS_EVAL, ds, d->stages[SUNXI_D12_STAGE_DS], views);
+      tes = GetOrCreateTesCso(pipe, ds, hs);
+      if (!tes)
+         return -5;
+   }
+   pipe->bind_vs_state(pipe, vs->cso);
+   if (pipe->bind_tcs_state)
+      pipe->bind_tcs_state(pipe, hs ? hs->cso : NULL);
+   if (pipe->bind_tes_state)
+      pipe->bind_tes_state(pipe, tes);
+   if (pipe->bind_gs_state)
+      pipe->bind_gs_state(pipe, gs ? gs->cso : NULL);
+   pipe->bind_fs_state(pipe, !ps ? c->empty_fs : FsCso(pipe, ps, alphaTargets | (IsDualSrcBlend(d) ? kFsDualSource : 0u)));
+   if (d->topology >= 33u && d->topology <= 64u && pipe->set_patch_vertices)
+      pipe->set_patch_vertices(pipe, (uint8_t)(d->topology - 32u));
+
+   /* Stream output: append where the counter in the application's buffer says. */
+   unsigned numSo = 0;
+   if (so && d->num_so && pipe->set_stream_output_targets) {
+      unsigned offsets[SUNXI_D12_MAX_SO] = {};
+      bool any = false;
+      for (uint32_t i = 0; i < d->num_so && i < SUNXI_D12_MAX_SO; ++i) {
+         const SunxiD12StreamOut &o = d->so[i];
+         if (c->so[i] && d->so_append) {
+            offsets[i] = ~0u;
+            any = true;
+            continue;
+         }
+         pipe_so_target_reference(&c->so[i], NULL);
+         unsigned offset;
+         struct pipe_resource *res = BufferFor(c, o.buf, &offset, true);
+         if (!res)
+            continue;
+         const uint32_t filled = MIN2((uint64_t)ReadCounter(c, o.filled), o.buf.bytes);
+         c->so[i] = pipe->create_stream_output_target(pipe, res, offset, (unsigned)o.buf.bytes);
+         offsets[i] = filled;
+         any = any || c->so[i];
+      }
+      if (any) {
+         numSo = MIN2(d->num_so, SUNXI_D12_MAX_SO);
+         pipe->set_stream_output_targets(pipe, numSo, c->so, offsets, MESA_PRIM_UNKNOWN);
+      }
+   }
+
+   struct pipe_draw_info info;
+   memset(&info, 0, sizeof info);
+   info.mode = TranslateTopology(d->topology);
+   info.instance_count = d->instance_count;
+   info.start_instance = d->start_instance;
+   info.max_index = ~0u;
+   struct pipe_draw_start_count_bias draw = {};
+   draw.start = d->start;
+   draw.count = d->count;
+   bool drawable = true;
+   if (d->indexed) {
+      unsigned offset;
+      struct pipe_resource *ib = BufferFor(c, d->ib, &offset);
+      info.index_size = d->ib_is_32 ? 4 : 2;
+      if (ib) {
+         info.index.resource = ib;
+         draw.start += offset / info.index_size;
+         draw.index_bias = d->base_vertex;
+         const bool strip = d->topology == 3u || d->topology == 5u || d->topology == 11u || d->topology == 13u;
+         info.primitive_restart = strip && d->strip_cut;
+         info.restart_index = d->ib_is_32 ? 0xffffffffu : 0xffffu;
+      } else {
+         drawable = false;
+      }
+   }
+   if (drawable)
+      pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
+
+   if (numSo) {
+      /* The counters of the application. */
+      for (unsigned i = 0; i < numSo; ++i) {
+         if (!c->so[i])
+            continue;
+         const uint32_t filled = pipe->stream_output_target_offset ? pipe->stream_output_target_offset(c->so[i]) : 0;
+         const SunxiD12BufView &f = d->so[i].filled;
+         unsigned offset;
+         if (f.bytes >= 4 && f.kind == SUNXI_D12_MEM_DEFAULT) {
+            if (struct pipe_resource *res = BufferFor(c, f, &offset, true))
+               WriteBuffer(pipe, res, offset, 4, &filled);
+         } else if (f.bytes >= 4) {
+            memcpy(f.base + f.offset, &filled, 4);
+         }
+      }
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_UNKNOWN);
+      c->shader_writes = true;
+   }
+
+   UnbindStage(c, MESA_SHADER_VERTEX, vs);
+   if (ps)
+      UnbindStage(c, MESA_SHADER_FRAGMENT, ps);
+   if (gs)
+      UnbindStage(c, MESA_SHADER_GEOMETRY, gs);
+   if (hs) {
+      UnbindStage(c, MESA_SHADER_TESS_CTRL, hs);
+      UnbindStage(c, MESA_SHADER_TESS_EVAL, ds);
+   }
+   return 0;
+}
+
+/* ---- Clears ---- */
+
+static void ClearColor(enum pipe_format format, const float in[4], union pipe_color_union *out)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      if (util_format_is_pure_sint(format))
+         out->i[i] = in[i] != in[i] ? 0 : in[i] <= -2147483648.0f ? INT32_MIN : in[i] >= 2147483648.0f ? INT32_MAX : (int32_t)in[i];
+      else if (util_format_is_pure_uint(format))
+         out->ui[i] = !(in[i] >= 0.0f) ? 0 : in[i] >= 4294967296.0f ? UINT32_MAX : (uint32_t)in[i];
+      else
+         out->f[i] = in[i];
+   }
+}
+
+/* rects within width x height; false: they cover all of it (or there are none) */
+static bool ClipRects(uint32_t n, const SunxiD12Rect *rects, unsigned width, unsigned height, std::vector<SunxiD12Rect> *out)
+{
+   if (!n || !rects)
+      return false;
+   for (uint32_t i = 0; i < n; ++i) {
+      const SunxiD12Rect r = { MAX2(rects[i].left, 0), MAX2(rects[i].top, 0), MIN2(rects[i].right, (int)width), MIN2(rects[i].bottom, (int)height) };
+      if (r.right - r.left == (int)width && r.bottom - r.top == (int)height)
+         return false;
+      if (r.left < r.right && r.top < r.bottom)
+         out->push_back(r);
+   }
+   return true;
+}
+
+static void ClearWhole(PvrD12Ctx *c, const struct pipe_surface &s, const D12Texture &t, unsigned buffers,
+                       const struct pipe_scissor_state *scissor, const union pipe_color_union *color, float depth, unsigned stencil)
+{
+   struct pipe_framebuffer_state fb;
+   memset(&fb, 0, sizeof fb);
+   fb.width = u_minify(t.id.width, s.level);
+   fb.height = t.id.type == 1u ? 1u : u_minify(t.id.height, s.level);
+   fb.layers = s.last_layer - s.first_layer + 1u;
+   fb.samples = t.id.samples > 1u ? t.id.samples : 0;
+   if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
+      fb.zsbuf = s;
+   } else {
+      fb.cbufs[0] = s;
+      fb.nr_cbufs = 1;
+   }
+   SetFramebuffer(c, fb);
+   static const union pipe_color_union none = {};
+   c->pipe->clear(c->pipe, buffers, ~0u, 0xff, scissor, color ? color : &none, depth, stencil);
+}
+
+extern "C" int __stdcall SunxiD12ClearRtv(void *ctx, const SunxiD12TexView *view, const float color[4],
+                                          uint32_t num_rects, const SunxiD12Rect *rects)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !view)
+      return -1;
+   D12Lock lock(c);
+   struct pipe_surface s;
+   D12Texture *t;
+   if (!SurfaceFor(c, *view, &s, &t))
+      return -2;
+   t->gpu_newer = true;
+   union pipe_color_union cc;
+   ClearColor(s.format, color, &cc);
+   if (view->dxgi_format == DXGI_FORMAT_A8_UNORM)
+      cc.f[0] = cc.f[3];
+   std::vector<SunxiD12Rect> parts;
+   if (!ClipRects(num_rects, rects, u_minify(t->id.width, s.level), t->id.type == 1u ? 1u : u_minify(t->id.height, s.level), &parts)) {
+      ClearWhole(c, s, *t, PIPE_CLEAR_COLOR0, NULL, &cc, 0, 0);
+      return 0;
+   }
+   UnbindBoundFb(c);
+   struct pipe_context *pipe = c->pipe;
+   for (const SunxiD12Rect &r : parts) {
+      const unsigned w = r.right - r.left, h = r.bottom - r.top;
+      struct pipe_resource *patch = NULL;
+      for (unsigned l = s.first_layer; l <= s.last_layer; ++l) {
+         if (!patch && pvr_native_clear_rect(pipe, t->res, s.level, l, s.format, &cc, r.left, r.top, w, h))
+            continue;
+         /* Refused (samples, volumes): a cleared image of the size, copied into place. */
+         if (!patch) {
+            D12Texture p = {};
+            p.id = t->id;
+            p.id.type = 2;
+            p.id.width = w;
+            p.id.height = h;
+            struct pipe_resource templ = *t->res;
+            templ.target = PIPE_TEXTURE_2D;
+            templ.width0 = w;
+            templ.height0 = h;
+            templ.depth0 = templ.array_size = 1;
+            templ.last_level = 0;
+            templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            templ.flags = 0;
+            memset(&templ.reference, 0, sizeof templ.reference);
+            templ.next = NULL;
+            patch = pipe->screen->resource_create(pipe->screen, &templ);
+            if (!patch)
+               return -3;
+            struct pipe_surface ps = {};
+            ps.texture = patch;
+            ps.format = s.format;
+            ClearWhole(c, ps, p, PIPE_CLEAR_COLOR0, NULL, &cc, 0, 0);
+            UnbindBoundFb(c);
+         }
+         struct pipe_box box;
+         u_box_2d(0, 0, w, h, &box);
+         pipe->resource_copy_region(pipe, t->res, s.level, r.left, r.top, l, patch, 0, &box);
+      }
+      pipe_resource_reference(&patch, NULL);
+   }
+   return 0;
+}
+
+extern "C" int __stdcall SunxiD12ClearDsv(void *ctx, const SunxiD12TexView *view, uint32_t flags, float depth,
+                                          uint32_t stencil, uint32_t num_rects, const SunxiD12Rect *rects)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !view)
+      return -1;
+   D12Lock lock(c);
+   struct pipe_surface s;
+   D12Texture *t;
+   if (!SurfaceFor(c, *view, &s, &t))
+      return -2;
+   const struct util_format_description *desc = util_format_description(s.format);
+   const unsigned buffers = ((flags & SUNXI_D12_CLEAR_DEPTH) && util_format_has_depth(desc) ? PIPE_CLEAR_DEPTH : 0) |
+                            ((flags & SUNXI_D12_CLEAR_STENCIL) && util_format_has_stencil(desc) ? PIPE_CLEAR_STENCIL : 0);
+   if (!buffers)
+      return 0;
+   t->gpu_newer = true;
+   std::vector<SunxiD12Rect> parts;
+   if (!ClipRects(num_rects, rects, u_minify(t->id.width, s.level), t->id.type == 1u ? 1u : u_minify(t->id.height, s.level), &parts)) {
+      ClearWhole(c, s, *t, buffers, NULL, NULL, depth, stencil);
+      return 0;
+   }
+   for (const SunxiD12Rect &r : parts) {
+      struct pipe_scissor_state sc = {};
+      sc.minx = (unsigned)r.left;
+      sc.miny = (unsigned)r.top;
+      sc.maxx = (unsigned)r.right;
+      sc.maxy = (unsigned)r.bottom;
+      ClearWhole(c, s, *t, buffers, &sc, NULL, depth, stencil);
+   }
+   return 0;
+}
+
+/* One element of a UAV clear. Integers go into the channels as they are, whatever the format. */
+static unsigned ClearElement(enum pipe_format format, bool isFloat, const uint32_t values[4], uint8_t out[16])
+{
+   memset(out, 0, 16);
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned bytes = util_format_get_blocksize(format);
+   if (isFloat) {
+      float f[4];
+      memcpy(f, values, sizeof f);
+      util_format_pack_rgba(format, out, f, 1);
+      return bytes;
+   }
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned channel = desc->swizzle[i];
+      if (channel > 3u || (i && desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS))
+         continue;
+      const unsigned size = desc->channel[channel].size, shift = desc->channel[channel].shift;
+      const uint64_t v = size >= 32u ? values[i] : values[i] & ((1u << size) - 1u);
+      for (unsigned b = 0; b < size; ++b)
+         if (v >> b & 1u)
+            out[(shift + b) / 8] |= 1u << (shift + b) % 8;
+   }
+   return bytes;
+}
+
+extern "C" int __stdcall SunxiD12ClearUav(void *ctx, const SunxiD12Binding *view, uint32_t is_float,
+                                          const uint32_t values[4], uint32_t num_rects, const SunxiD12Rect *rects)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !view)
+      return -1;
+   D12Lock lock(c);
+   struct pipe_context *pipe = c->pipe;
+   FinishShaderWrites(c);
+   uint8_t element[16];
+   if (view->is_buffer) {
+      const enum pipe_format f = view->buf.is_typed ? FormatTranslate((DXGI_FORMAT)view->buf.dxgi_format, false) : PIPE_FORMAT_R32_UINT;
+      const unsigned size = ClearElement(f == PIPE_FORMAT_NONE ? PIPE_FORMAT_R32_UINT : f, is_float != 0, values, element);
+      const uint64_t count = view->buf.bytes / size;
+      std::vector<SunxiD12Rect> parts;
+      if (!ClipRects(num_rects, rects, (unsigned)MIN2(count, (uint64_t)INT32_MAX), 1, &parts))
+         parts.push_back({ 0, 0, (int32_t)MIN2(count, (uint64_t)INT32_MAX), 1 });
+      unsigned offset;
+      struct pipe_resource *res = BufferFor(c, view->buf, &offset, true);
+      if (!res)
+         return -2;
+      std::vector<uint8_t> chunk;
+      for (const SunxiD12Rect &r : parts) {
+         uint64_t at = (uint64_t)r.left * size, end = (uint64_t)r.right * size;
+         if (pipe->clear_buffer && end - at >= 4096 && size != 12) {
+            pipe->clear_buffer(pipe, res, (unsigned)(offset + at), (unsigned)(end - at), element, (int)size);
+            continue;
+         }
+         const uint64_t step = MIN2(end - at, (uint64_t)size * 4096);
+         if (chunk.size() < step) {
+            chunk.resize((size_t)step);
+            for (size_t i = 0; i < step; ++i)
+               chunk[i] = element[i % size];
+         }
+         for (; at < end; at += step)
+            WriteBuffer(pipe, res, offset + at, MIN2(step, end - at), chunk.data());
+      }
+      return 0;
+   }
+
+   D12Texture *t = GetTexture(c, view->tex.tex);
+   if (!t)
+      return -2;
+   t->gpu_newer = true;
+   UnbindBoundFb(c);
+   const enum pipe_format f = ViewFormat(*t, view->tex.dxgi_format, NULL);
+   const unsigned size = ClearElement(f, is_float != 0, values, element);
+   const unsigned level = MIN2(view->tex.first_mip, t->id.mips - 1u);
+   const unsigned w = u_minify(t->id.width, level), h = t->id.type == 1u ? 1u : u_minify(t->id.height, level);
+   std::vector<SunxiD12Rect> parts;
+   if (!ClipRects(num_rects, rects, w, h, &parts))
+      parts.push_back({ 0, 0, (int32_t)w, (int32_t)h });
+   unsigned first, last;
+   ViewLayers(*t, view->tex, level, &first, &last);
+   for (const SunxiD12Rect &r : parts) {
+      const unsigned rw = r.right - r.left, rh = r.bottom - r.top;
+      std::vector<uint8_t> data((size_t)rw * rh * size);
+      for (size_t i = 0; i < data.size(); i += size)
+         memcpy(&data[i], element, size);
+      for (unsigned l = first; l <= last; ++l) {
+         struct pipe_box box;
+         u_box_2d_zslice(r.left, r.top, (int)l, rw, rh, &box);
+         pipe->texture_subdata(pipe, t->res, level, PIPE_MAP_WRITE, &box, data.data(), rw * size, rw * rh * size);
+      }
+   }
+   return 0;
+}
+
+/* ---- Copies ---- */
+
+extern "C" int __stdcall SunxiD12CopyBuffer(void *ctx, const SunxiD12BufView *dst, const SunxiD12BufView *src)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !dst || !src || !dst->base || !src->base)
+      return -1;
+   const uint64_t bytes = MIN2(dst->bytes, src->bytes);
+   if (!bytes)
+      return 0;
+   if (dst->offset + bytes > dst->base_bytes || src->offset + bytes > src->base_bytes)
+      return -2;
+   D12Lock lock(c);
+   struct pipe_context *pipe = c->pipe;
+   FinishShaderWrites(c);
+   D12Buffer *from = src->kind == SUNXI_D12_MEM_DEFAULT ? GetBuffer(c, src->base, src->base_bytes) : NULL;
+   if (src->kind == SUNXI_D12_MEM_DEFAULT && !from)
+      return -3;
+   const uint8_t *cpu = src->base + src->offset;
+   if (dst->kind == SUNXI_D12_MEM_DEFAULT) {
+      D12Buffer *to = GetBuffer(c, dst->base, dst->base_bytes);
+      if (!to)
+         return -3;
+      if (from) {
+         struct pipe_box box;
+         u_box_1d((int)src->offset, (int)bytes, &box);
+         pipe->resource_copy_region(pipe, to->res, 0, (unsigned)dst->offset, 0, 0, from->res, 0, &box);
+      } else {
+         WriteBuffer(pipe, to->res, dst->offset, bytes, cpu);
+      }
+      to->gpu_newer = true;
+      return 0;
+   }
+   uint8_t *out = dst->base + dst->offset;
+   if (from)
+      pipe_buffer_read(pipe, from->res, (unsigned)src->offset, (unsigned)bytes, out);
+   else
+      memmove(out, cpu, (size_t)bytes);
+   ForgetRanges(c, out, bytes);
+   return 0;
+}
+
+/* Rows between memory and one plane of a packed depth and stencil image. */
+static unsigned PlaneBytes(enum pipe_format format, unsigned plane)
+{
+   if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT || format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+      return plane ? 1u : 4u;
+   return util_format_get_blocksize(format);
+}
+
+static void PlaneRow(enum pipe_format format, unsigned plane, uint8_t *memory, uint8_t *image, unsigned width, bool toMemory)
+{
+   const unsigned size = util_format_get_blocksize(format);
+   if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      for (unsigned x = 0; x < width; ++x) {
+         uint32_t v;
+         memcpy(&v, image + x * 4, 4);
+         if (toMemory && plane) {
+            memory[x] = v >> 24;
+         } else if (toMemory) {
+            v &= 0xffffffu;
+            memcpy(memory + x * 4, &v, 4);
+         } else {
+            uint32_t m = 0;
+            memcpy(&m, memory + x * (plane ? 1 : 4), plane ? 1 : 4);
+            v = plane ? (v & 0xffffffu) | m << 24 : (v & 0xff000000u) | (m & 0xffffffu);
+            memcpy(image + x * 4, &v, 4);
+         }
+      }
+   } else if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+      for (unsigned x = 0; x < width; ++x) {
+         uint8_t *p = image + x * 8 + (plane ? 4 : 0), *m = memory + x * (plane ? 1 : 4);
+         memcpy(toMemory ? m : p, toMemory ? p : m, plane ? 1 : 4);
+      }
+   } else {
+      memcpy(toMemory ? memory : image, toMemory ? image : memory, (size_t)width * size);
+   }
+}
+
+extern "C" int __stdcall SunxiD12CopyTexture(void *ctx, const SunxiD12CopyDesc *d)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !d || !d->width || !d->height || !d->depth)
+      return -1;
+   D12Lock lock(c);
+   struct pipe_context *pipe = c->pipe;
+   const SunxiD12CopySide *sides[2] = { &d->dst, &d->src };
+   for (const SunxiD12CopySide *s : sides) {
+      if (!s->tex.key)
+         continue;
+      const enum pipe_format f = TextureFormat(s->tex);
+      if (IsPlanar(s->tex.dxgi_format) || f == PIPE_FORMAT_NONE || sunxi_bc_decoded_format(f) != PIPE_FORMAT_NONE)
+         return 1;
+   }
+   FinishShaderWrites(c);
+   UnbindBoundFb(c);
+   D12Texture *image[2] = {};
+   unsigned level[2] = {}, layer[2] = {}, plane[2] = {};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!sides[i]->tex.key)
+         continue;
+      image[i] = GetTexture(c, sides[i]->tex);
+      if (!image[i])
+         return -2;
+      const unsigned layers = sides[i]->tex.type == 3u ? 1u : sides[i]->tex.depth_or_array, mips = sides[i]->tex.mips;
+      level[i] = sides[i]->subresource % mips;
+      layer[i] = sides[i]->subresource / mips % layers;
+      plane[i] = sides[i]->subresource / (mips * layers);
+   }
+   D12Texture *dst = image[0], *src = image[1];
+   if (dst)
+      dst->gpu_newer = true;
+   if (dst && src) {
+      struct pipe_box box;
+      u_box_3d(d->src.x, d->src.y, d->src.z + layer[1], d->width, d->height, d->depth, &box);
+      pipe->resource_copy_region(pipe, dst->res, level[0], d->dst.x, d->dst.y, d->dst.z + layer[0], src->res, level[1], &box);
+      return 0;
+   }
+   if (!dst && !src)
+      return -1;
+
+   /* Between an image and rows in a buffer. */
+   const bool toMemory = src != NULL;
+   D12Texture *t = toMemory ? src : dst;
+   const SunxiD12CopySide &ts = toMemory ? d->src : d->dst, &bs = toMemory ? d->dst : d->src;
+   const unsigned k = toMemory ? 1 : 0;
+   const enum pipe_format format = t->res->format;
+   const bool packed = PlaneBytes(format, plane[k]) != util_format_get_blocksize(format) || format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   const size_t rowBytes = (size_t)d->width * PlaneBytes(format, plane[k]);
+   const size_t total = (size_t)(d->depth - 1) * bs.slice_pitch + (size_t)(d->height - 1) * bs.row_pitch + rowBytes;
+   if (bs.buf.offset + total > bs.buf.base_bytes)
+      return -2;
+   uint8_t *memory = bs.buf.base + bs.buf.offset;
+   std::vector<uint8_t> temporary;
+   D12Buffer *b = NULL;
+   if (bs.buf.kind == SUNXI_D12_MEM_DEFAULT) {
+      b = GetBuffer(c, bs.buf.base, bs.buf.base_bytes);
+      if (!b)
+         return -2;
+      temporary.resize(total);
+      memory = temporary.data();
+      /* Also for writing: what is between the rows stays. */
+      pipe_buffer_read(pipe, b->res, (unsigned)bs.buf.offset, (unsigned)total, memory);
+   }
+   struct pipe_box box;
+   u_box_3d(ts.x, ts.y, ts.z + layer[k], d->width, d->height, d->depth, &box);
+   if (!toMemory && !packed) {
+      pipe->texture_subdata(pipe, t->res, level[k], PIPE_MAP_WRITE, &box, memory, bs.row_pitch, bs.slice_pitch);
+      return 0;
+   }
+   for (uint32_t z = 0; z < d->depth; ++z) {
+      box.z = (int)(ts.z + layer[k] + z);
+      box.depth = 1;
+      struct pipe_transfer *xfer = NULL;
+      uint8_t *map = (uint8_t *)pipe->texture_map(pipe, t->res, level[k], toMemory ? PIPE_MAP_READ : PIPE_MAP_READ_WRITE, &box, &xfer);
+      if (!map || !xfer)
+         return -3;
+      for (uint32_t y = 0; y < d->height; ++y)
+         PlaneRow(format, plane[k], memory + (size_t)z * bs.slice_pitch + (size_t)y * bs.row_pitch,
+                  map + (size_t)y * xfer->stride, d->width, toMemory);
+      pipe->texture_unmap(pipe, xfer);
+   }
+   if (toMemory && b) {
+      WriteBuffer(pipe, b->res, bs.buf.offset, total, memory);
+      b->gpu_newer = true;
+   } else if (toMemory) {
+      ForgetRanges(c, memory, total);
+   }
+   return 0;
+}
+
+extern "C" int __stdcall SunxiD12Resolve(void *ctx, const SunxiD12ResolveDesc *d)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !d)
+      return -1;
+   D12Lock lock(c);
+   FinishShaderWrites(c);
+   UnbindBoundFb(c);
+   D12Texture *dst = GetTexture(c, d->dst), *src = GetTexture(c, d->src);
+   if (!dst || !src)
+      return -2;
+   dst->gpu_newer = true;
+   struct pipe_blit_info blit;
+   memset(&blit, 0, sizeof blit);
+   blit.src.resource = src->res;
+   blit.src.format = ViewFormat(*src, d->dxgi_format, NULL);
+   blit.src.level = d->src_subresource % d->src.mips;
+   u_box_2d_zslice(d->src_x, d->src_y, d->src_subresource / d->src.mips % d->src.depth_or_array, d->width, d->height, &blit.src.box);
+   blit.dst.resource = dst->res;
+   blit.dst.format = ViewFormat(*dst, d->dxgi_format, NULL);
+   blit.dst.level = d->dst_subresource % d->dst.mips;
+   u_box_2d_zslice(d->dst_x, d->dst_y, d->dst_subresource / d->dst.mips % d->dst.depth_or_array, d->width, d->height, &blit.dst.box);
+   blit.mask = util_format_is_depth_or_stencil(src->res->format) ? PIPE_MASK_Z : PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   struct pipe_resource *between = NULL;
+   if (!(dst->res->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL))) {
+      /* The driver resolves by drawing: into an image of its own first. */
+      struct pipe_resource templ = *dst->res;
+      memset(&templ.reference, 0, sizeof templ.reference);
+      templ.next = NULL;
+      templ.target = PIPE_TEXTURE_2D;
+      templ.width0 = d->width;
+      templ.height0 = d->height;
+      templ.depth0 = templ.array_size = 1;
+      templ.last_level = 0;
+      templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+      templ.flags = 0;
+      between = c->screen->resource_create(c->screen, &templ);
+      if (!between)
+         return -3;
+      blit.dst.resource = between;
+      blit.dst.level = 0;
+      u_box_2d(0, 0, d->width, d->height, &blit.dst.box);
+   }
+   c->pipe->blit(c->pipe, &blit);
+   if (between) {
+      struct pipe_box box;
+      u_box_2d(0, 0, d->width, d->height, &box);
+      c->pipe->resource_copy_region(c->pipe, dst->res, d->dst_subresource % d->dst.mips, d->dst_x, d->dst_y,
+                                    d->dst_subresource / d->dst.mips % d->dst.depth_or_array, between, 0, &box);
+      pipe_resource_reference(&between, NULL);
+   }
+   return 0;
+}
+
+/* ---- Queries ---- */
+
+extern "C" void *__stdcall SunxiD12QueryCreate(void *ctx, uint32_t type)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c)
+      return NULL;
+   D12Lock lock(c);
+   return c->pipe->create_query(c->pipe, type == SUNXI_D12_QUERY_STREAM_OUT ? PIPE_QUERY_SO_STATISTICS : PIPE_QUERY_OCCLUSION_COUNTER, 0);
+}
+
+extern "C" void __stdcall SunxiD12QueryDestroy(void *ctx, void *query)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !query)
+      return;
+   D12Lock lock(c);
+   c->pipe->destroy_query(c->pipe, (struct pipe_query *)query);
+}
+
+extern "C" void __stdcall SunxiD12QueryBegin(void *ctx, void *query)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !query)
+      return;
+   D12Lock lock(c);
+   c->pipe->begin_query(c->pipe, (struct pipe_query *)query);
+}
+
+extern "C" void __stdcall SunxiD12QueryEnd(void *ctx, void *query)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !query)
+      return;
+   D12Lock lock(c);
+   c->pipe->end_query(c->pipe, (struct pipe_query *)query);
+}
+
+extern "C" int __stdcall SunxiD12QueryResult(void *ctx, void *query, uint64_t results[2])
+{
+   results[0] = results[1] = 0;
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !query)
+      return -1;
+   D12Lock lock(c);
+   union pipe_query_result r;
+   memset(&r, 0, sizeof r);
+   if (!c->pipe->get_query_result(c->pipe, (struct pipe_query *)query, true, &r))
+      return -2;
+   results[0] = r.so_statistics.num_primitives_written;   /* also u64 */
+   results[1] = r.so_statistics.primitives_storage_needed;
+   return 0;
+}
+
+/* ---- Between command lists and the CPU ---- */
+
+extern "C" void __stdcall SunxiD12Barrier(void *ctx)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c)
+      return;
+   D12Lock lock(c);
+   FinishShaderWrites(c);
+}
+
+extern "C" void __stdcall SunxiD12EndExecute(void *ctx)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c)
+      return;
+   D12Lock lock(c);
+   FinishShaderWrites(c);
+   for (auto &r : c->ranges)
+      pipe_resource_reference(&r.second.res, NULL);
+   c->ranges.clear();
+   for (auto it = c->mirrors.begin(); it != c->mirrors.end();) {
+      D12Mirror &m = it->second;
+      if (m.gpu_wrote) {
+         pipe_buffer_read(c->pipe, m.res, 0, (unsigned)it->first.second, m.shadow.data());
+         memcpy((uint8_t *)it->first.first, m.shadow.data(), (size_t)it->first.second);
+         m.gpu_wrote = false;
+      }
+      if (c->execution - m.execution > kMirrorLife) {
+         pipe_resource_reference(&m.res, NULL);
+         it = c->mirrors.erase(it);
+      } else {
+         ++it;
+      }
+   }
+   ++c->execution;
+   c->pipe->flush(c->pipe, NULL, PIPE_FLUSH_ASYNC);
+}
+
+extern "C" int __stdcall SunxiPvrD12SyncCpu(void *ctx, void *cpu_ptr, uint32_t invalidate_after)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr)
+      return -1;
+   D12Lock lock(c);
+   bool known = false;
+   for (auto &t : c->textures) {
+      if (t.id.key != cpu_ptr)
+         continue;
+      known = true;
+      if (t.gpu_newer || t.imported)
+         ReadTexture(c, t);
+      t.gpu_newer = false;
+      t.cpu_newer = (t.cpu_newer || invalidate_after) && !t.imported;
+   }
+   if (!known && invalidate_after)
+      c->cpu_written.insert(cpu_ptr);
+   if (D12Buffer *b = FindBuffer(c, cpu_ptr)) {
+      if (b->gpu_newer) {
+         FinishShaderWrites(c);
+         pipe_buffer_read(c->pipe, b->res, 0, (unsigned)b->bytes, b->base);
+      }
+      b->gpu_newer = false;
+      b->cpu_newer = b->cpu_newer || invalidate_after;
+   }
+   return 0;
+}
+
+extern "C" void __stdcall SunxiD12Evict(void *ctx, void *cpu_ptr, uint64_t bytes, const SunxiD12Tex *tex)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr)
+      return;
+   D12Lock lock(c);
+   uint8_t *from = (uint8_t *)cpu_ptr, *to = from + bytes;
+   for (auto it = c->textures.begin(); it != c->textures.end();) {
+      uint8_t *key = (uint8_t *)it->id.key;
+      if (tex ? !SameTexture(it->id, *tex) : key < from || key >= to) {
+         ++it;
+         continue;
+      }
+      UnbindBoundFb(c);
+      DropTexture(*it);
+      it = c->textures.erase(it);
+   }
+   if (tex)
+      return;
+   for (auto it = c->cpu_written.begin(); it != c->cpu_written.end();)
+      it = *it >= from && *it < to ? c->cpu_written.erase(it) : std::next(it);
+   for (auto it = c->buffers.lower_bound(from); it != c->buffers.end() && it->first < to;) {
+      pipe_resource_reference(&it->second.res, NULL);
+      it = c->buffers.erase(it);
+   }
+   for (auto it = c->mirrors.lower_bound(D12RangeKey(from, 0)); it != c->mirrors.end() && it->first.first < to;) {
+      pipe_resource_reference(&it->second.res, NULL);
+      it = c->mirrors.erase(it);
+   }
+}
+
+/* DiscardResource: a tile-based GPU need not load or store what it holds. */
+extern "C" void __stdcall SunxiPvrD12InvalidateTex(void *ctx, void *cpu_ptr)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr)
+      return;
+   D12Lock lock(c);
+   D12Texture *t = FindTexture(c, cpu_ptr);
+   if (t && c->pipe->invalidate_resource)
+      c->pipe->invalidate_resource(c->pipe, t->res);
+}
+
+/* ---- Surfaces shared between processes and shown ---- */
+
+static SunxiD12Tex SharedTexture(void *cpu_ptr, uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t dxgi_format)
+{
+   SunxiD12Tex id = {};
+   id.key = cpu_ptr;
+   id.type = 2;
+   id.width = width;
+   id.height = height;
+   id.depth_or_array = id.mips = id.samples = 1;
+   id.dxgi_format = dxgi_format;
+   id.flags = SUNXI_D12_TEX_RENDER_TARGET | SUNXI_D12_TEX_SHARED;
+   id.row_pitch = row_pitch;
+   id.alloc_bytes = (uint64_t)row_pitch * height;
+   return id;
+}
+
+extern "C" int __stdcall SunxiPvrD12ShareExport(
+   void *ctx, void *cpu_ptr, uint64_t share_token,
+   uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t dxgi_format,
+   uint32_t is_presentable)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr || !share_token || !width || !height)
+      return -1;
+   if (!pvr_native_owns_screen(c->screen))
+      return -2;
+   D12Lock lock(c);
+   D12Texture *t = GetTexture(c, SharedTexture(cpu_ptr, width, height, row_pitch, dxgi_format),
+                              is_presentable ? SUNXI_D12_RESOURCE_FLAG_ENGINE : 0u);
+   if (!t)
+      return -3;
+   UnbindBoundFb(c);
+   if (!pvr_native_share_export(c->pipe, t->res, share_token))
+      return -4;
+   t->share_token = share_token;
+   return 0;
+}
+
+extern "C" int __stdcall SunxiPvrD12ShareImport(
+   void *ctx, void *cpu_ptr, uint64_t share_token,
+   uint32_t width, uint32_t height, uint32_t share_pitch, uint32_t row_pitch,
+   uint32_t dxgi_format)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr || !share_token || !width || !height)
+      return -1;
+   if (!pvr_native_owns_screen(c->screen))
+      return -2;
+   D12Lock lock(c);
+   D12Texture *old = FindTexture(c, cpu_ptr);
+   if (old && old->imported && old->share_token == share_token)
+      return 0;
+   enum pipe_format fmt = FormatTranslate((DXGI_FORMAT)dxgi_format, false);
+   if (fmt == PIPE_FORMAT_NONE)
+      fmt = PIPE_FORMAT_B8G8R8A8_UNORM;
+   const unsigned cpp = util_format_get_blocksize(fmt);
+   struct pipe_resource templ = {};
+   templ.target = PIPE_TEXTURE_2D;
+   templ.format = fmt;
+   templ.width0 = width;
+   templ.height0 = height;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   struct pipe_resource *res = pvr_native_share_import(c->screen, &templ, share_token,
+                                                       share_pitch ? share_pitch : ((width * cpp + 63u) & ~63u));
+   if (!res)
+      return -3;
+   for (auto it = c->textures.begin(); it != c->textures.end();) {
+      if (it->id.key != cpu_ptr) {
+         ++it;
+         continue;
+      }
+      UnbindBoundFb(c);
+      DropTexture(*it);
+      it = c->textures.erase(it);
+   }
+   D12Texture t = {};
+   t.id = SharedTexture(cpu_ptr, width, height, row_pitch ? row_pitch : ((width * cpp + 255u) & ~255u), dxgi_format);
+   t.res = res;
+   t.source = fmt;
+   t.imported = true;
+   t.share_token = share_token;
+   c->textures.push_front(std::move(t));
+   return 0;
+}
+
+/* 0: not possible, 1: *out_seq is the GPU's work to wait for, 2: done. */
+extern "C" int __stdcall SunxiPvrD12Present(
+   void *ctx, void *cpu_ptr, uint64_t share_token,
+   uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t dxgi_format,
+   uint32_t force_wait, uint64_t *out_seq)
+{
+   if (out_seq)
+      *out_seq = 0;
+   auto *c = (PvrD12Ctx *)ctx;
+   if (!c || !cpu_ptr || !share_token || !width || !height || !pvr_native_owns_screen(c->screen))
+      return 0;
+   D12Lock lock(c);
+   FinishShaderWrites(c);
+   UnbindBoundFb(c);
+   D12Texture *t = FindTexture(c, cpu_ptr);
+   if (!t || t->id.width != width || t->id.height != height || t->id.samples > 1u)
+      t = GetTexture(c, SharedTexture(cpu_ptr, width, height, row_pitch, dxgi_format), SUNXI_D12_RESOURCE_FLAG_ENGINE);
+   if (!t)
+      return 0;
+   if (t->cpu_newer) {
+      UploadTexAllSubresources(c->pipe, *t);
+      t->cpu_newer = false;
+   }
+   uint64_t seq = 0;
+   if (!force_wait && pvr_native_share_flush(c->pipe, t->res, share_token, &seq)) {
+      t->share_token = share_token;
+      if (out_seq)
+         *out_seq = seq;
+      return 1;
+   }
+   if (pvr_native_share_export(c->pipe, t->res, share_token) && pvr_native_share_present(c->pipe, t->res)) {
+      t->share_token = share_token;
+      return 2;
+   }
+   return 0;
+}
+
+extern "C" int pvr_native_os_process_gpu_priority(void);
 
 extern "C" void __stdcall SunxiPvrD12DestroyContext(void *ctx)
 {
    auto *c = (PvrD12Ctx *)ctx;
-   if (!c) return;
-   EnterCriticalSection(&c->lock);
-   for (size_t i = 0; i < kTexCacheSlots; ++i) pipe_resource_reference(&c->tex_cache[i].res, NULL);
-   for (size_t i = 0; i < kBufCacheSlots; ++i) pipe_resource_reference(&c->buf_cache[i].res, NULL);
-   if (c->pipe) {
-      for (size_t i = 0; i < kCsoCacheSlots; ++i) {
-         if (c->rast_cache[i].valid && c->rast_cache[i].cso) c->pipe->delete_rasterizer_state(c->pipe, c->rast_cache[i].cso);
-         if (c->blend_cache[i].valid && c->blend_cache[i].cso) c->pipe->delete_blend_state(c->pipe, c->blend_cache[i].cso);
-         if (c->dsa_cache[i].valid && c->dsa_cache[i].cso) c->pipe->delete_depth_stencil_alpha_state(c->pipe, c->dsa_cache[i].cso);
-         if (c->samp_cache[i].valid && c->samp_cache[i].cso) c->pipe->delete_sampler_state(c->pipe, c->samp_cache[i].cso);
-         if (c->velem_cache[i].valid && c->velem_cache[i].cso) c->pipe->delete_vertex_elements_state(c->pipe, c->velem_cache[i].cso);
-      }
-      if (c->blend_default) c->pipe->delete_blend_state(c->pipe, c->blend_default);
-      if (c->dsa_default) c->pipe->delete_depth_stencil_alpha_state(c->pipe, c->dsa_default);
-      if (c->sampler_linear) c->pipe->delete_sampler_state(c->pipe, c->sampler_linear);
-      if (c->sampler_point) c->pipe->delete_sampler_state(c->pipe, c->sampler_point);
-      c->pipe->destroy(c->pipe);
-      c->pipe = NULL;
+   if (!c)
+      return;
+   struct pipe_context *pipe = c->pipe;
+   if (pipe) {
+      UnbindBoundFb(c);
+      for (auto &t : c->textures)
+         DropTexture(t);
+      for (auto &b : c->buffers)
+         pipe_resource_reference(&b.second.res, NULL);
+      for (auto &r : c->ranges)
+         pipe_resource_reference(&r.second.res, NULL);
+      for (auto &m : c->mirrors)
+         pipe_resource_reference(&m.second.res, NULL);
+      for (auto &v : c->null_views)
+         pipe_sampler_view_reference(&v, NULL);
+      for (auto &s : c->so)
+         pipe_so_target_reference(&s, NULL);
+      pipe_resource_reference(&c->zero, NULL);
+      for (auto &e : c->rast_cache)
+         if (e.valid) pipe->delete_rasterizer_state(pipe, e.cso);
+      for (auto &e : c->blend_cache)
+         if (e.valid) pipe->delete_blend_state(pipe, e.cso);
+      for (auto &e : c->dsa_cache)
+         if (e.valid) pipe->delete_depth_stencil_alpha_state(pipe, e.cso);
+      for (auto &e : c->samp_cache)
+         if (e.valid) pipe->delete_sampler_state(pipe, e.cso);
+      for (auto &e : c->velem_cache)
+         if (e.valid) pipe->delete_vertex_elements_state(pipe, e.cso);
+      if (c->sampler_linear)
+         pipe->delete_sampler_state(pipe, c->sampler_linear);
+      if (c->empty_fs)
+         pipe->delete_fs_state(pipe, c->empty_fs);
+      pipe->destroy(pipe);
    }
-   if (c->screen) {
+   if (c->screen)
       c->screen->destroy(c->screen);
-      c->screen = NULL;
-   }
-   LeaveCriticalSection(&c->lock);
    DeleteCriticalSection(&c->lock);
-   free(c);
+   delete c;
+}
+
+extern "C" int __stdcall SunxiPvrD12CreateContext(void **outCtx)
+{
+   if (!outCtx)
+      return -1;
+   *outCtx = NULL;
+   auto *c = new (std::nothrow) PvrD12Ctx();
+   if (!c)
+      return -1;
+   InitializeCriticalSection(&c->lock);
+   c->execution = 1;
+   c->screen = d3d10_create_screen();
+   if (!c->screen || !pvr_native_owns_screen(c->screen)) {   /* not on the CPU: D3D12 has WARP for that */
+      sunxi_trace_printf("SUNXI_UMD[pid=%lu]: D3D12 needs the GPU, got %s\n", GetCurrentProcessId(),
+                         c->screen ? c->screen->get_name(c->screen) : "no screen");
+      SunxiPvrD12DestroyContext(c);
+      return -2;
+   }
+   const int gpuPrio = pvr_native_os_process_gpu_priority();
+   c->pipe = c->screen->context_create(c->screen, NULL, gpuPrio > 0 ? PIPE_CONTEXT_HIGH_PRIORITY :
+                                                        gpuPrio < 0 ? PIPE_CONTEXT_LOW_PRIORITY : 0u);
+   if (!c->pipe) {
+      SunxiPvrD12DestroyContext(c);
+      return -3;
+   }
+   struct pipe_context *pipe = c->pipe;
+   struct pipe_sampler_state samp;
+   memset(&samp, 0, sizeof samp);
+   samp.seamless_cube_map = 1;
+   samp.wrap_s = samp.wrap_t = samp.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   samp.min_img_filter = samp.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+   samp.min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
+   samp.max_lod = 3.402823466e+38f;
+   c->sampler_linear = pipe->create_sampler_state(pipe, &samp);
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, c->screen->nir_options[MESA_SHADER_FRAGMENT], "no pixel shader");
+   nir_shader_gather_info(b.shader, b.impl);
+   struct pipe_shader_state fs;
+   memset(&fs, 0, sizeof fs);
+   fs.type = PIPE_SHADER_IR_NIR;
+   fs.ir.nir = b.shader;
+   c->empty_fs = pipe->create_fs_state(pipe, &fs);
+
+   const std::vector<uint8_t> zeros(65536);
+   c->zero = CreateBuffer(pipe, zeros.size());
+   if (!c->zero || !c->empty_fs || !c->sampler_linear) {
+      SunxiPvrD12DestroyContext(c);
+      return -4;
+   }
+   WriteBuffer(pipe, c->zero, 0, zeros.size(), zeros.data());
+   *outCtx = c;
+   sunxi_trace_printf("SUNXI_UMD[pid=%lu]: SunxiPvrD12CreateContext OK screen=%s\n",
+                      GetCurrentProcessId(), c->screen->get_name(c->screen));
+   return 0;
 }
 
 static void LowerD3d12RobustSsbo(struct nir_shader *nir)
@@ -1372,7 +2651,7 @@ static void LowerD3d12RobustSsbo(struct nir_shader *nir)
  * ============================================================================ */
 
 static constexpr uint32_t kD12NirCacheMagic   = 0x4E445853u; /* 'SXDN' */
-static constexpr uint32_t kD12NirCacheVersion = 1u;
+static constexpr uint32_t kD12NirCacheVersion = 2u;
 static constexpr uint32_t kD12NirCacheMaxSize = 1024u * 1024u;
 static constexpr size_t   kD12NirRamSlots     = 128u;
 
@@ -1697,11 +2976,34 @@ static void D12NirCacheStore(const blake3_hash key, const struct dxbc_nir_bindin
    blob_finish(&b);
 }
 
-extern "C" int __stdcall SunxiPvrD12CompileShader(
+static void StreamOutput(const SunxiD12SoDesc *so, struct pipe_stream_output_info *info)
+{
+   unsigned at[SUNXI_D12_MAX_SO] = {};
+   for (uint32_t i = 0; i < so->num_entries; ++i) {
+      const SunxiD12SoEntry &e = so->entries[i];
+      if (e.slot >= SUNXI_D12_MAX_SO || !e.mask)
+         continue;
+      const unsigned first = ffs(e.mask) - 1, count = util_last_bit(e.mask) - first;
+      if (e.reg != ~0u && info->num_outputs < PIPE_MAX_SO_OUTPUTS) {
+         struct pipe_stream_output &o = info->output[info->num_outputs++];
+         o.register_index = e.reg;
+         o.start_component = first;
+         o.num_components = count;
+         o.output_buffer = e.slot;
+         o.dst_offset = at[e.slot];
+         o.stream = e.stream;
+      }
+      at[e.slot] += count;
+   }
+   for (unsigned i = 0; i < SUNXI_D12_MAX_SO; ++i)
+      info->stride[i] = i < so->num_strides && so->strides[i] ? so->strides[i] / 4 : at[i];
+}
+
+extern "C" int __stdcall SunxiD12CompileShader(
    void *ctx, uint32_t stage, const uint32_t *code, uint32_t codeBytes,
    const SunxiPvrD12SigEntry *inSigs, uint32_t numIn,
    const SunxiPvrD12SigEntry *outSigs, uint32_t numOut,
-   void **outShader, char *errBuf, uint32_t errCap)
+   const SunxiD12SoDesc *so, void **outShader, char *errBuf, uint32_t errCap)
 {
    auto *c = (PvrD12Ctx *)ctx;
    if (!c || !c->pipe || !code || codeBytes < 8 || !outShader) return -1;
@@ -1715,6 +3017,18 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
    else if (stage == SUNXI_D12_STAGE_HS) ms = MESA_SHADER_TESS_CTRL;
    else if (stage == SUNXI_D12_STAGE_DS) ms = MESA_SHADER_TESS_EVAL;
    else return -2;
+
+   /* Stream output. The "geometry shader" of a pipeline without one is the code of
+    * its vertex shader: the program type in the version token tells. */
+   struct pipe_stream_output_info soInfo;
+   memset(&soInfo, 0, sizeof soInfo);
+   bool vertexSo = false;
+   if (so) {
+      vertexSo = stage == SUNXI_D12_STAGE_GS && code[0] >> 16 == 1u;
+      if (vertexSo)
+         ms = MESA_SHADER_VERTEX;
+      StreamOutput(so, &soInfo);
+   }
 
    EnterCriticalSection(&c->lock);
 
@@ -1749,6 +3063,8 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
    in.max_ssbos = c->screen->shader_caps[ms].max_shader_buffers;
    in.max_threads_per_group = c->screen->compute_caps.max_threads_per_block;
    in.bindings = &bindings;
+   if (so)
+      in.stream_output = &soInfo;
 
    blake3_hash nirCacheKey;
    bool tryNirCache = false;
@@ -1767,6 +3083,7 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
          _mesa_blake3_update(&bh, &stage, sizeof(stage));
          _mesa_blake3_update(&bh, &codeBytes, sizeof(codeBytes));
          _mesa_blake3_update(&bh, code, codeBytes);
+         _mesa_blake3_update(&bh, &soInfo, sizeof soInfo);
          _mesa_blake3_update(&bh, &numIn, sizeof(numIn));
          if (numIn && inSigs) _mesa_blake3_update(&bh, inSigs, numIn * sizeof(*inSigs));
          _mesa_blake3_update(&bh, &numOut, sizeof(numOut));
@@ -1797,6 +3114,8 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
       }
       /* D3D12 robustBufferAccess2 semantics: OOB SSBO reads return 0, OOB writes are dropped. */
       LowerD3d12RobustSsbo(nir);
+      if (getenv("SUNXI_D3D12_DUMP_NIR"))
+         nir_print_shader(nir, stderr);
       if (tryNirCache)
          D12NirCacheStore(nirCacheKey, &bindings, nir);
    }
@@ -1809,6 +3128,12 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
    }
    sh->stage = stage;
    sh->bindings = bindings;
+   sh->vertex_so = vertexSo;
+   sh->position_reg = -1;
+   for (uint32_t i = 0; i < numOut; ++i)
+      if (outSigs[i].system_value == 1 && !outSigs[i].is_patch_const)
+         sh->position_reg = (int)outSigs[i].reg;
+   sh->no_raster = so && so->rasterized_stream == ~0u;
 
    if (ms == MESA_SHADER_TESS_EVAL) {
       /* Domain shader tessellator metadata comes from the paired Hull shader;
@@ -1827,6 +3152,7 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
          memset(&ps, 0, sizeof ps);
          ps.type = PIPE_SHADER_IR_NIR;
          ps.ir.nir = nir;
+         ps.stream_output = soInfo;
          if (ms == MESA_SHADER_VERTEX) sh->cso = c->pipe->create_vs_state(c->pipe, &ps);
          else if (ms == MESA_SHADER_FRAGMENT) sh->cso = c->pipe->create_fs_state(c->pipe, &ps);
          else if (ms == MESA_SHADER_GEOMETRY) sh->cso = c->pipe->create_gs_state ? c->pipe->create_gs_state(c->pipe, &ps) : NULL;
@@ -1841,8 +3167,51 @@ extern "C" int __stdcall SunxiPvrD12CompileShader(
       }
    }
 
+   NoteUses(sh);
    *outShader = sh;
    LeaveCriticalSection(&c->lock);
+   return 0;
+}
+
+/* The vertex shader of a pipeline that has no geometry shader but stream output. */
+extern "C" int __stdcall SunxiD12VertexStreamOut(void *ctx, const void *vertex, const SunxiD12SoDesc *so, void **out)
+{
+   auto *c = (PvrD12Ctx *)ctx;
+   const auto *vs = (const PvrD12Shader *)vertex;
+   *out = NULL;
+   if (!c || !vs || !so || vs->stage != SUNXI_D12_STAGE_VS || !vs->nir)
+      return -1;
+   D12Lock lock(c);
+   struct pipe_shader_state state;
+   memset(&state, 0, sizeof state);
+   state.type = PIPE_SHADER_IR_NIR;
+   StreamOutput(so, &state.stream_output);
+   nir_shader *nir = nir_shader_clone(NULL, vs->nir);
+   char why[160] = "out of memory";
+   if (!nir || !dxbc_nir_set_stream_output(nir, &state.stream_output, vs->position_reg, why, sizeof why)) {
+      sunxi_trace_printf("SUNXI_UMD: D3D12 stream output of a vertex shader: %s\n", why);
+      ralloc_free(nir);
+      return -2;
+   }
+   auto *sh = (PvrD12Shader *)calloc(1, sizeof(PvrD12Shader));
+   if (!sh) {
+      ralloc_free(nir);
+      return -3;
+   }
+   sh->stage = SUNXI_D12_STAGE_GS;
+   sh->vertex_so = true;
+   sh->no_raster = so->rasterized_stream == ~0u;
+   sh->bindings = vs->bindings;
+   sh->nir = nir_shader_clone(NULL, nir);
+   NoteUses(sh);
+   state.ir.nir = nir;
+   sh->cso = c->pipe->create_vs_state(c->pipe, &state);
+   if (!sh->cso) {
+      ralloc_free(sh->nir);
+      free(sh);
+      return -4;
+   }
+   *out = sh;
    return 0;
 }
 
@@ -1855,16 +3224,15 @@ extern "C" void __stdcall SunxiPvrD12DestroyShader(void *ctx, void *shader)
    if (c->pipe) {
       if (sh->cso) {
          if (sh->stage == SUNXI_D12_STAGE_CS) c->pipe->delete_compute_state(c->pipe, sh->cso);
-         else if (sh->stage == SUNXI_D12_STAGE_VS) c->pipe->delete_vs_state(c->pipe, sh->cso);
+         else if (sh->stage == SUNXI_D12_STAGE_VS || sh->vertex_so) c->pipe->delete_vs_state(c->pipe, sh->cso);
          else if (sh->stage == SUNXI_D12_STAGE_PS) c->pipe->delete_fs_state(c->pipe, sh->cso);
          else if (sh->stage == SUNXI_D12_STAGE_GS && c->pipe->delete_gs_state) c->pipe->delete_gs_state(c->pipe, sh->cso);
          else if (sh->stage == SUNXI_D12_STAGE_HS && c->pipe->delete_tcs_state) c->pipe->delete_tcs_state(c->pipe, sh->cso);
          else if (sh->stage == SUNXI_D12_STAGE_DS && c->pipe->delete_tes_state) c->pipe->delete_tes_state(c->pipe, sh->cso);
       }
-      if (sh->dual_src_cso && sh->stage == SUNXI_D12_STAGE_PS) {
-         c->pipe->delete_fs_state(c->pipe, sh->dual_src_cso);
-         sh->dual_src_cso = NULL;
-      }
+      for (auto &v : sh->fs_variants)
+         if (v.cso)
+            c->pipe->delete_fs_state(c->pipe, v.cso);
       if (sh->stage == SUNXI_D12_STAGE_DS && c->pipe->delete_tes_state) {
          for (unsigned i = 0; i < 4u; ++i) {
             if (sh->tes_variants[i].cso) {
@@ -1877,1523 +3245,6 @@ extern "C" void __stdcall SunxiPvrD12DestroyShader(void *ctx, void *shader)
    if (sh->nir) ralloc_free(sh->nir);
    free(sh);
    LeaveCriticalSection(&c->lock);
-}
-
-extern "C" int __stdcall SunxiPvrD12Dispatch(void *ctx, const SunxiPvrD12DispatchDesc *desc)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !desc) return -1;
-   if (desc->flags & SUNXI_D12_DISPATCH_FLAG_FLUSH_DIRTY) {
-      EnterCriticalSection(&c->lock);
-      FlushDirtyBuffers(c);
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-   const bool isIndirect = ((desc->flags & SUNXI_D12_DISPATCH_FLAG_INDIRECT) != 0u) &&
-                           desc->indirect_cpu_ptr && desc->indirect_size_bytes >= 12u;
-   if (!desc->cs || (!isIndirect && (!desc->gx || !desc->gy || !desc->gz))) return -1;
-   auto *sh = (PvrD12Shader *)desc->cs;
-   if (sh->stage != SUNXI_D12_STAGE_CS || !sh->cso || !sh->nir) return -2;
-
-   EnterCriticalSection(&c->lock);
-   UnbindBoundFb(c);
-   struct pipe_context *pipe = c->pipe;
-
-   for (uint32_t i = 0; i < desc->num_cbvs && i < SUNXI_D12_MAX_CBVS; ++i) {
-      const auto &cb = desc->cbvs[i];
-      if (!cb.cpu_ptr || !cb.size_bytes) continue;
-      struct pipe_resource *res = GetCachedBuffer(c, cb.cpu_ptr, cb.size_bytes, PIPE_BIND_CONSTANT_BUFFER);
-      struct pipe_constant_buffer pcb = {};
-      pcb.buffer = res;
-      pcb.buffer_size = (unsigned)cb.size_bytes;
-      pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, cb.slot, &pcb);
-   }
-
-   struct pipe_resource *srvRes[SUNXI_D12_MAX_SRVS] = {};
-   struct pipe_resource *uavRes[SUNXI_D12_MAX_UAVS] = {};
-   size_t uavCacheSlots[SUNXI_D12_MAX_UAVS] = {};
-   bool uavHasSlot[SUNXI_D12_MAX_UAVS] = {};
-   struct pipe_resource *texUavRes[SUNXI_D12_MAX_TEX_UAVS] = {};
-   for (uint32_t i = 0; i < desc->num_srvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-      const auto &s = desc->srvs[i];
-      if (!s.cpu_ptr || !s.size_bytes || s.is_typed) continue;
-      srvRes[i] = GetCachedBuffer(c, s.cpu_ptr, s.size_bytes, kStorageBufBind);
-   }
-   for (uint32_t i = 0; i < desc->num_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-      const auto &u = desc->uavs[i];
-      if (!u.cpu_ptr || !u.size_bytes) continue;
-      size_t slotIdx = 0;
-      uavRes[i] = GetCachedBufferSlot(c, u.cpu_ptr, u.size_bytes, kStorageBufBind, &slotIdx, false);
-      if (uavRes[i] && (u.flags & SUNXI_D12_BUF_FLAG_DEFAULT_HEAP)) {
-         c->buf_cache[slotIdx].gpu_only = true;
-      }
-      if (uavRes[i]) {
-         uavCacheSlots[i] = slotIdx;
-         uavHasSlot[i] = true;
-      }
-   }
-   for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-      const auto &tu = desc->tex_uavs[i];
-      if (!tu.cpu_ptr || !tu.width || !tu.height || tu.slot >= 8u) continue;
-      texUavRes[i] = CreateUploadTex2D(pipe, tu, PIPE_BIND_SHADER_IMAGE | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
-   }
-
-   struct pipe_image_view images[8] = {};
-   for (uint32_t i = 0; i < desc->num_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-      const auto &u = desc->uavs[i];
-      if (!u.is_typed || !uavRes[i] || u.slot >= 8) continue;
-      images[u.slot].resource = uavRes[i];
-      images[u.slot].format = FormatTranslate((DXGI_FORMAT)u.dxgi_format, false);
-      images[u.slot].access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      images[u.slot].shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      images[u.slot].u.buf.offset = 0;
-      images[u.slot].u.buf.size = (unsigned)u.size_bytes;
-   }
-   for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-      const auto &tu = desc->tex_uavs[i];
-      if (!texUavRes[i] || tu.slot >= 8u) continue;
-      images[tu.slot].resource = texUavRes[i];
-      images[tu.slot].format = texUavRes[i]->format;
-      images[tu.slot].access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      images[tu.slot].shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
-      const uint32_t lvl = tu.most_detailed_mip <= texUavRes[i]->last_level ? tu.most_detailed_mip : 0u;
-      images[tu.slot].u.tex.level = lvl;
-      const uint32_t maxLayers = (texUavRes[i]->target == PIPE_TEXTURE_3D)
-         ? ((texUavRes[i]->depth0 >> lvl) ? (texUavRes[i]->depth0 >> lvl) : 1u)
-         : texUavRes[i]->array_size;
-      const uint32_t firstL = tu.first_array_slice < maxLayers ? tu.first_array_slice : 0u;
-      uint32_t lastL = maxLayers - 1u;
-      if (tu.view_array_size && tu.view_array_size != 0xFFFFFFFFu) {
-         uint32_t ll = firstL + tu.view_array_size - 1u;
-         if (ll < lastL) lastL = ll;
-      }
-      images[tu.slot].u.tex.first_layer = firstL;
-      images[tu.slot].u.tex.last_layer = lastL;
-   }
-   if (pipe->set_shader_images)
-      pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 8, 0, images);
-
-   struct pipe_sampler_view *csSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   const unsigned csMaxTex = BindStageTexAndSamplers(
-      c, MESA_SHADER_COMPUTE, sh,
-      desc->tex_srvs, desc->num_tex_srvs,
-      desc->srvs, desc->num_srvs,
-      desc->samplers, desc->num_samplers,
-      csSvs);
-
-   struct pipe_shader_buffer ssbos[DXBC_NIR_MAX_SSBOS] = {};
-   unsigned writable = 0;
-   for (unsigned k = 0; k < sh->bindings.num_ssbos && k < DXBC_NIR_MAX_SSBOS; ++k) {
-      unsigned reg = sh->bindings.ssbo_reg[k];
-      if (sh->bindings.ssbo_srv[k]) {
-         for (uint32_t i = 0; i < desc->num_srvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-            if (desc->srvs[i].slot == reg && srvRes[i]) {
-               ssbos[k].buffer = srvRes[i];
-               ssbos[k].buffer_offset = 0;
-               ssbos[k].buffer_size = (unsigned)desc->srvs[i].size_bytes;
-               break;
-            }
-         }
-      } else {
-         for (uint32_t i = 0; i < desc->num_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-            if (desc->uavs[i].slot == reg && uavRes[i]) {
-               ssbos[k].buffer = uavRes[i];
-               ssbos[k].buffer_offset = 0;
-               ssbos[k].buffer_size = (unsigned)desc->uavs[i].size_bytes;
-               writable |= 1u << k;
-               break;
-            }
-         }
-      }
-   }
-   if (pipe->set_shader_buffers)
-      pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, DXBC_NIR_MAX_SSBOS, ssbos, writable);
-
-   pipe->bind_compute_state(pipe, sh->cso);
-   struct pipe_grid_info grid = {};
-   grid.work_dim = 3;
-   grid.block[0] = sh->nir->info.workgroup_size[0];
-   grid.block[1] = sh->nir->info.workgroup_size[1];
-   grid.block[2] = sh->nir->info.workgroup_size[2];
-   if ((desc->flags & SUNXI_D12_DISPATCH_FLAG_INDIRECT) &&
-       desc->indirect_cpu_ptr && desc->indirect_size_bytes >= 12u &&
-       sh->bindings.cs_split_factor <= 1) {
-      struct pipe_resource *indRes = GetCachedBuffer(
-         c, desc->indirect_cpu_ptr, desc->indirect_size_bytes, kStorageBufBind);
-      if (indRes) {
-         grid.indirect = indRes;
-         grid.indirect_offset = desc->indirect_offset;
-      }
-   }
-   if (!grid.indirect) {
-      grid.grid[0] = desc->gx;
-      grid.grid[1] = desc->gy;
-      grid.grid[2] = desc->gz;
-      if (sh->bindings.cs_split_factor > 1)
-         grid.grid[sh->bindings.cs_split_dim] *= sh->bindings.cs_split_factor;
-   }
-
-   pipe->launch_grid(pipe, &grid);
-
-   const bool deferReadback =
-      ((desc->flags & SUNXI_D12_DISPATCH_FLAG_DEFER_READBACK) != 0u) &&
-      (desc->num_tex_uavs == 0u);
-
-   for (uint32_t i = 0; i < desc->num_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-      if (uavHasSlot[i]) {
-         c->buf_cache[uavCacheSlots[i]].gpu_dirty = true;
-      }
-   }
-
-   if (deferReadback) {
-      pipe->memory_barrier(pipe, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
-   } else {
-      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
-   }
-
-   if (getenv("SUNXI_D3D12_TRACE")) {
-      fprintf(stderr, "[d12-bridge] Dispatch (%u,%u,%u) blk=(%u,%u,%u) split=%u/%u tex_cnt=%u imgs=0x%x uavs=0x%x nssbo=%u csMaxTex=%u defer=%u\n",
-              grid.grid[0], grid.grid[1], grid.grid[2], grid.block[0], grid.block[1], grid.block[2],
-              sh->bindings.cs_split_dim, sh->bindings.cs_split_factor,
-              sh->bindings.tex_count, sh->bindings.images, sh->bindings.uavs, sh->bindings.num_ssbos, csMaxTex,
-              deferReadback ? 1u : 0u);
-      for (unsigned k = 0; k < sh->bindings.tex_count && k < 4; ++k)
-         fprintf(stderr, "  texUnit[%u]: t%u s%d sv=%p\n", k, sh->bindings.tex_view[k], sh->bindings.tex_sampler[k], csSvs[k]);
-      for (unsigned k = 0; k < sh->bindings.num_ssbos && k < 6; ++k)
-         fprintf(stderr, "  ssbo[%u]: %s%u buf=%p sz=%u wr=%u\n", k,
-                 sh->bindings.ssbo_srv[k] ? "t" : "u", sh->bindings.ssbo_reg[k],
-                 ssbos[k].buffer, ssbos[k].buffer_size, (writable >> k) & 1u);
-      for (uint32_t i = 0; i < desc->num_srvs && i < 4; ++i)
-         fprintf(stderr, "  inSrv[%u]: slot=%u typed=%u fmt=%u sz=%llu\n", i,
-                 desc->srvs[i].slot, desc->srvs[i].is_typed, desc->srvs[i].dxgi_format, (unsigned long long)desc->srvs[i].size_bytes);
-      for (uint32_t i = 0; i < desc->num_uavs && i < 6; ++i)
-         fprintf(stderr, "  inUav[%u]: slot=%u typed=%u fmt=%u sz=%llu res=%p\n", i,
-                 desc->uavs[i].slot, desc->uavs[i].is_typed, desc->uavs[i].dxgi_format, (unsigned long long)desc->uavs[i].size_bytes, uavRes[i]);
-      if (desc->num_cbvs > 0 && desc->cbvs[0].cpu_ptr && desc->cbvs[0].size_bytes >= 16) {
-         const uint32_t *dw = (const uint32_t *)desc->cbvs[0].cpu_ptr;
-         const unsigned nd = (unsigned)(desc->cbvs[0].size_bytes / 4);
-         fprintf(stderr, "  cbv0 (slot=%u sz=%llu):", desc->cbvs[0].slot, (unsigned long long)desc->cbvs[0].size_bytes);
-         for (unsigned d = 0; d < nd && d < 64; ++d) fprintf(stderr, " %08x", dw[d]);
-         fprintf(stderr, "\n");
-      }
-      if (getenv("SUNXI_D3D12_DUMP_NIR") && desc->num_uavs == 4) {
-         nir_print_shader(sh->nir, stderr);
-      }
-      fflush(stderr);
-   }
-
-   if (!deferReadback) {
-      FlushDirtyBuffers(c);
-      for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-         if (texUavRes[i]) {
-            ReadbackTex2D(pipe, texUavRes[i], desc->tex_uavs[i]);
-            InvalidateCacheForPtr(c, desc->tex_uavs[i].cpu_ptr);
-         }
-      }
-   }
-
-   UnbindStageTex(pipe, MESA_SHADER_COMPUTE, csSvs, csMaxTex);
-   if (pipe->set_shader_images) pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 8, 0, NULL);
-   if (pipe->set_shader_buffers) pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   for (uint32_t i = 0; i < desc->num_cbvs && i < SUNXI_D12_MAX_CBVS; ++i) {
-      pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, desc->cbvs[i].slot, NULL);
-   }
-   for (uint32_t i = 0; i < SUNXI_D12_MAX_TEX_UAVS; ++i) pipe_resource_reference(&texUavRes[i], NULL);
-
-   LeaveCriticalSection(&c->lock);
-   return 0;
-}
-
-extern "C" int __stdcall SunxiPvrD12Draw(void *ctx, const SunxiPvrD12DrawDesc *desc)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !desc) return -1;
-
-   /* Hardware MSAA resolve path (ResolveSubresource / ResolveSubresourceRegion) */
-   if (desc->flags & SUNXI_D12_DRAW_FLAG_RESOLVE_MS) {
-      if (desc->num_rtvs == 0 || !desc->rtvs[0].cpu_ptr || !desc->rtvs[0].width || !desc->rtvs[0].height ||
-          !desc->resolve_dst_cpu_ptr || !desc->resolve_dst_width || !desc->resolve_dst_height)
-         return -1;
-      EnterCriticalSection(&c->lock);
-      FlushDirtyBuffers(c);
-      struct pipe_context *pipe = c->pipe;
-      const auto &srcRt = desc->rtvs[0];
-      const uint32_t sc = (desc->sample_count > 1u) ? desc->sample_count : 1u;
-      const unsigned srcBind = (sc > 1u)
-         ? (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)
-         : (PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR);
-      struct pipe_resource *srcRes = GetCachedTex2D(
-         c, srcRt.cpu_ptr, srcRt.width, srcRt.height, srcRt.row_pitch, srcRt.dxgi_format,
-         srcBind, false, (sc == 1u) && !(desc->flags & SUNXI_D12_DRAW_FLAG_RT_RESIDENT), false,
-         (sc > 1u) ? PIPE_USAGE_DEFAULT : PIPE_USAGE_STAGING, sc);
-      if (!srcRes) {
-         LeaveCriticalSection(&c->lock);
-         return -3;
-      }
-      if (desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_RTV0) {
-         struct pipe_framebuffer_state cfb = {};
-         cfb.width = srcRt.width;
-         cfb.height = srcRt.height;
-         cfb.layers = 1;
-         cfb.samples = (sc > 1u) ? sc : 0;
-         cfb.nr_cbufs = 1;
-         cfb.cbufs[0].texture = srcRes;
-         cfb.cbufs[0].format = srcRes->format;
-         pipe->set_framebuffer_state(pipe, &cfb);
-         union pipe_color_union cc = {};
-         for (int k = 0; k < 4; ++k) cc.f[k] = desc->clear_color[k];
-         pipe->clear(pipe, PIPE_CLEAR_COLOR0, ~0u, 0xff, NULL, &cc, 1.0f, 0);
-      }
-      /* Flush/unbind active FB so prior MSAA tile stores complete before resolve blit */
-      struct pipe_framebuffer_state emptyFb = {};
-      pipe->set_framebuffer_state(pipe, &emptyFb);
-      c->has_bound_fb = false;
-
-      const uint32_t dstW = desc->resolve_dst_width;
-      const uint32_t dstH = desc->resolve_dst_height;
-      const uint32_t rw = desc->resolve_w ? desc->resolve_w : (srcRt.width < dstW ? srcRt.width : dstW);
-      const uint32_t rh = desc->resolve_h ? desc->resolve_h : (srcRt.height < dstH ? srcRt.height : dstH);
-      const uint32_t sx = desc->resolve_src_x;
-      const uint32_t sy = desc->resolve_src_y;
-      const uint32_t dx = desc->resolve_dst_x;
-      const uint32_t dy = desc->resolve_dst_y;
-      const bool fullOverwrite = (dx == 0u && dy == 0u && rw == dstW && rh == dstH);
-
-      size_t dstSlot = 0;
-      struct pipe_resource *dstRes = GetCachedTex(
-         c, desc->resolve_dst_cpu_ptr, PIPE_TEXTURE_2D, dstW, dstH, 1u, 1u, 1u,
-         desc->resolve_dst_row_pitch, desc->resolve_dst_dxgi_format,
-         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR, false,
-         !fullOverwrite, false, 0ULL, PIPE_USAGE_DEFAULT, 1u, &dstSlot);
-      if (!dstRes) {
-         LeaveCriticalSection(&c->lock);
-         return -4;
-      }
-
-      struct pipe_blit_info blit = {};
-      blit.src.resource = srcRes;
-      blit.src.level = 0;
-      blit.src.format = srcRes->format;
-      blit.src.box.x = (int)sx;
-      blit.src.box.y = (int)sy;
-      blit.src.box.z = 0;
-      blit.src.box.width = (int)rw;
-      blit.src.box.height = (int)rh;
-      blit.src.box.depth = 1;
-      blit.dst.resource = dstRes;
-      blit.dst.level = 0;
-      blit.dst.format = dstRes->format;
-      blit.dst.box.x = (int)dx;
-      blit.dst.box.y = (int)dy;
-      blit.dst.box.z = 0;
-      blit.dst.box.width = (int)rw;
-      blit.dst.box.height = (int)rh;
-      blit.dst.box.depth = 1;
-      blit.mask = PIPE_MASK_RGBA;
-      blit.filter = PIPE_TEX_FILTER_NEAREST;
-      pipe->blit(pipe, &blit);
-
-      if (desc->flags & SUNXI_D12_DRAW_FLAG_DEFER_READBACK) {
-         auto &de = c->tex_cache[dstSlot];
-         if (de.res == dstRes) {
-            de.gpu_dirty = true;
-            de.gpu_valid = true;
-            de.dirty_mask |= 1ULL;
-         }
-      } else {
-         SunxiPvrD12TexBinding dstTb = {};
-         dstTb.cpu_ptr = desc->resolve_dst_cpu_ptr;
-         dstTb.width = dstW;
-         dstTb.height = dstH;
-         dstTb.row_pitch = desc->resolve_dst_row_pitch;
-         dstTb.dxgi_format = desc->resolve_dst_dxgi_format;
-         ReadbackTex2D(pipe, dstRes, dstTb);
-         InvalidateCacheForPtr(c, desc->resolve_dst_cpu_ptr);
-      }
-
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   /* GPU-only clear path (keeps cleared RTs/DSVs 100% GPU-resident without CPU fill/upload) */
-   if (desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_ONLY) {
-      EnterCriticalSection(&c->lock);
-      struct pipe_context *pipe = c->pipe;
-      const uint32_t sampleCount = (desc->sample_count > 1u) ? desc->sample_count : 1u;
-      const bool isMsaa = sampleCount > 1u;
-      struct pipe_framebuffer_state fb = {};
-      size_t rtSlot = 0;
-      bool hasRt = false;
-      size_t dsvSlot = 0;
-      bool hasDsv = false;
-      uint32_t fbW = 0, fbH = 0;
-      unsigned clearBufs = 0;
-      union pipe_color_union cc = {};
-      if ((desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_RTV0) && desc->num_rtvs > 0 &&
-          desc->rtvs[0].cpu_ptr && desc->rtvs[0].width && desc->rtvs[0].height) {
-         const auto &r = desc->rtvs[0];
-         const uint32_t resW = r.res_width ? r.res_width : r.width;
-         const uint32_t resH = r.res_height ? r.res_height : r.height;
-         const uint32_t resMips = r.res_mip_levels ? r.res_mip_levels : 1u;
-         const bool resIs3d = (r.res_is_3d != 0u);
-         const bool resIs1d = (r.res_is_1d != 0u);
-         const uint32_t resDepth0 = resIs3d ? (r.res_depth_or_array ? r.res_depth_or_array : 1u) : 1u;
-         const uint32_t resArray = resIs3d ? 1u : (r.res_depth_or_array ? r.res_depth_or_array : 1u);
-         const bool isMultiRt = (resIs1d || resMips > 1u || resArray > 1u || resDepth0 > 1u);
-         const enum pipe_texture_target rtTarget = resIs3d ? PIPE_TEXTURE_3D
-                                                  : resIs1d ? ((resArray > 1u) ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D)
-                                                  : ((resArray > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D);
-         const unsigned rtBind = (isMsaa || isMultiRt)
-            ? (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)
-            : (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
-         struct pipe_resource *rt0 = GetCachedTex(
-            c, r.cpu_ptr, rtTarget, resW, resH, resDepth0, resArray, resMips,
-            r.row_pitch, r.dxgi_format, rtBind, false, !isMsaa && isMultiRt, false,
-            r.alloc_bytes, PIPE_USAGE_DEFAULT, sampleCount, &rtSlot);
-         if (!rt0) {
-            LeaveCriticalSection(&c->lock);
-            return -3;
-         }
-         hasRt = true;
-         fb.nr_cbufs = 1;
-         fb.cbufs[0].texture = rt0;
-         fb.cbufs[0].format = rt0->format;
-         fb.cbufs[0].level = r.mip_slice < resMips ? r.mip_slice : 0u;
-         fb.cbufs[0].first_layer = r.first_array_slice;
-         fb.cbufs[0].last_layer = r.first_array_slice;
-         fbW = r.width;
-         fbH = r.height;
-         clearBufs |= PIPE_CLEAR_COLOR0;
-         for (int k = 0; k < 4; ++k) cc.f[k] = desc->clear_color[k];
-      }
-      if ((desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_DSV) && desc->dsv_cpu_ptr &&
-          desc->dsv_width && desc->dsv_height) {
-         const uint32_t dsvMips = desc->dsv_res_mip_levels ? desc->dsv_res_mip_levels : 1u;
-         const uint32_t dsvArr = desc->dsv_res_depth_or_array ? desc->dsv_res_depth_or_array : 1u;
-         const enum pipe_texture_target dsvTarget = (dsvArr > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
-         const unsigned dsvBind = isMsaa ? PIPE_BIND_DEPTH_STENCIL : (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW);
-         struct pipe_resource *dsv = GetCachedTex(
-            c, desc->dsv_cpu_ptr, dsvTarget, desc->dsv_width, desc->dsv_height,
-            1u, dsvArr, dsvMips, desc->dsv_row_pitch, desc->dsv_dxgi_format,
-            dsvBind, true, false, false, 0ULL, PIPE_USAGE_DEFAULT, sampleCount, &dsvSlot);
-         if (dsv) {
-            hasDsv = true;
-            fb.zsbuf.texture = dsv;
-            fb.zsbuf.format = dsv->format;
-            fb.zsbuf.level = desc->dsv_mip_slice < dsvMips ? desc->dsv_mip_slice : 0u;
-            fb.zsbuf.first_layer = desc->dsv_first_array_slice;
-            fb.zsbuf.last_layer = desc->dsv_first_array_slice;
-            if (!fbW) { fbW = desc->dsv_width; fbH = desc->dsv_height; }
-            const struct util_format_description *dfmt = util_format_description(dsv->format);
-            if (util_format_has_depth(dfmt)) clearBufs |= PIPE_CLEAR_DEPTH;
-            if (util_format_has_stencil(dfmt)) clearBufs |= PIPE_CLEAR_STENCIL;
-         }
-      }
-      if (clearBufs && fbW && fbH) {
-         fb.width = fbW;
-         fb.height = fbH;
-         fb.layers = 1;
-         fb.samples = isMsaa ? sampleCount : 0;
-         pipe->set_framebuffer_state(pipe, &fb);
-         c->bound_fb = fb;
-         c->has_bound_fb = true;
-         pipe->clear(pipe, clearBufs, ~0u, 0xff, NULL, &cc, desc->clear_depth, desc->clear_stencil);
-         if (hasRt) {
-            auto &re = c->tex_cache[rtSlot];
-            const uint32_t mips = re.mip_levels ? re.mip_levels : 1u;
-            const uint32_t subIdx = desc->rtvs[0].first_array_slice * mips + desc->rtvs[0].mip_slice;
-            re.gpu_dirty = true;
-            re.gpu_valid = true;
-            re.dirty_mask |= (subIdx < 64u) ? (1ULL << subIdx) : ~0ULL;
-         }
-         if (hasDsv) {
-            c->tex_cache[dsvSlot].gpu_depth_valid = true;
-         }
-      }
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   if (!desc->vs || !desc->ps || !desc->count) return -1;
-   uint32_t numRtvs = desc->num_rtvs;
-   if (numRtvs > SUNXI_D12_MAX_RTVS) numRtvs = SUNXI_D12_MAX_RTVS;
-   if (!numRtvs && !desc->dsv_cpu_ptr) return -1;
-   auto *vs = (PvrD12Shader *)desc->vs;
-   auto *ps = (PvrD12Shader *)desc->ps;
-   if (vs->stage != SUNXI_D12_STAGE_VS || ps->stage != SUNXI_D12_STAGE_PS || !vs->cso || !ps->cso)
-      return -2;
-   auto *gs = (PvrD12Shader *)desc->gs;
-   auto *hs = (PvrD12Shader *)desc->hs;
-   auto *ds = (PvrD12Shader *)desc->ds;
-   if (gs && (gs->stage != SUNXI_D12_STAGE_GS || !gs->cso)) return -2;
-   if ((hs && !ds) || (!hs && ds)) return -2;
-   if (hs && (hs->stage != SUNXI_D12_STAGE_HS || !hs->cso || !hs->nir)) return -2;
-   if (ds && (ds->stage != SUNXI_D12_STAGE_DS || !ds->nir)) return -2;
-
-   EnterCriticalSection(&c->lock);
-   FlushDirtyBuffers(c);
-   struct pipe_context *pipe = c->pipe;
-
-   const uint32_t sampleCount = (desc->sample_count > 1u) ? desc->sample_count : 1u;
-   const bool isMsaa = sampleCount > 1u;
-   const bool clearRt0 = (desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_RTV0) != 0;
-   const bool clearDsv = (desc->flags & SUNXI_D12_DRAW_FLAG_CLEAR_DSV) != 0;
-   const bool rtResident = (desc->flags & SUNXI_D12_DRAW_FLAG_RT_RESIDENT) != 0;
-   const bool dsvResident = (desc->flags & SUNXI_D12_DRAW_FLAG_DSV_RESIDENT) != 0;
-   const bool deferReadback = isMsaa || ((desc->flags & SUNXI_D12_DRAW_FLAG_DEFER_READBACK) != 0);
-
-   struct pipe_framebuffer_state fb = {};
-   struct pipe_resource *rts[SUNXI_D12_MAX_RTVS] = {};
-   size_t rtSlots[SUNXI_D12_MAX_RTVS] = {};
-   bool hasRtSlot[SUNXI_D12_MAX_RTVS] = {};
-   uint32_t fbW = 0, fbH = 0;
-   for (uint32_t i = 0; i < numRtvs; ++i) {
-      const auto &r = desc->rtvs[i];
-      if (!r.cpu_ptr || !r.width || !r.height) continue;
-      const uint32_t resW = r.res_width ? r.res_width : r.width;
-      const uint32_t resH = r.res_height ? r.res_height : r.height;
-      const uint32_t resMips = r.res_mip_levels ? r.res_mip_levels : 1u;
-      const bool resIs3d = (r.res_is_3d != 0u);
-      const bool resIs1d = (r.res_is_1d != 0u);
-      const uint32_t resDepth0 = resIs3d ? (r.res_depth_or_array ? r.res_depth_or_array : 1u) : 1u;
-      const uint32_t resArray = resIs3d ? 1u : (r.res_depth_or_array ? r.res_depth_or_array : 1u);
-      const bool isMultiRt = (resIs1d || resMips > 1u || resArray > 1u || resDepth0 > 1u);
-      const bool needUpload = !isMsaa && (isMultiRt || !(rtResident || (i == 0 && clearRt0)));
-      const enum pipe_texture_target rtTarget = resIs3d ? PIPE_TEXTURE_3D
-                                               : resIs1d ? ((resArray > 1u) ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D)
-                                               : ((resArray > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D);
-      const unsigned rtBind = (isMsaa || isMultiRt)
-         ? (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)
-         : (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
-      /* GPU-resident RT: binds as both RTV & SRV across passes with zero readback/re-upload */
-      rts[i] = GetCachedTex(c, r.cpu_ptr, rtTarget, resW, resH, resDepth0, resArray, resMips,
-                            r.row_pitch, r.dxgi_format, rtBind, false, needUpload, false,
-                            r.alloc_bytes, PIPE_USAGE_DEFAULT, sampleCount, &rtSlots[i]);
-      if (!rts[i]) {
-         LeaveCriticalSection(&c->lock);
-         return -3;
-      }
-      hasRtSlot[i] = true;
-      fb.cbufs[fb.nr_cbufs].texture = rts[i];
-      fb.cbufs[fb.nr_cbufs].format = rts[i]->format;
-      fb.cbufs[fb.nr_cbufs].level = r.mip_slice < resMips ? r.mip_slice : 0u;
-      fb.cbufs[fb.nr_cbufs].first_layer = r.first_array_slice;
-      fb.cbufs[fb.nr_cbufs].last_layer = r.first_array_slice;
-      if (!fbW) { fbW = r.width; fbH = r.height; }
-      ++fb.nr_cbufs;
-   }
-
-   struct pipe_resource *dsv = NULL;
-   size_t dsvSlot = 0;
-   bool hasDsvSlot = false;
-   if (desc->dsv_cpu_ptr && desc->dsv_width && desc->dsv_height) {
-      const bool needUpload = !isMsaa && !(dsvResident || clearDsv);
-      const uint32_t dsvMips = desc->dsv_res_mip_levels ? desc->dsv_res_mip_levels : 1u;
-      const uint32_t dsvArr = desc->dsv_res_depth_or_array ? desc->dsv_res_depth_or_array : 1u;
-      const enum pipe_texture_target dsvTarget = (dsvArr > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
-      const unsigned dsvBind = isMsaa
-         ? PIPE_BIND_DEPTH_STENCIL
-         : (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW);
-      dsv = GetCachedTex(c, desc->dsv_cpu_ptr, dsvTarget, desc->dsv_width, desc->dsv_height,
-                         1u, dsvArr, dsvMips, desc->dsv_row_pitch, desc->dsv_dxgi_format,
-                         dsvBind, true, needUpload, false, 0ULL, PIPE_USAGE_DEFAULT, sampleCount, &dsvSlot);
-      if (dsv) {
-         hasDsvSlot = true;
-         fb.zsbuf.texture = dsv;
-         fb.zsbuf.format = dsv->format;
-         fb.zsbuf.level = desc->dsv_mip_slice < dsvMips ? desc->dsv_mip_slice : 0u;
-         fb.zsbuf.first_layer = desc->dsv_first_array_slice;
-         fb.zsbuf.last_layer = desc->dsv_first_array_slice;
-         const uint32_t dmw = (desc->dsv_width >> fb.zsbuf.level) ? (desc->dsv_width >> fb.zsbuf.level) : 1u;
-         const uint32_t dmh = (desc->dsv_height >> fb.zsbuf.level) ? (desc->dsv_height >> fb.zsbuf.level) : 1u;
-         if (!fbW) { fbW = dmw; fbH = dmh; }
-      }
-   }
-
-   fb.width = fbW;
-   fb.height = fbH;
-   fb.layers = 1;
-   fb.samples = isMsaa ? sampleCount : 0;
-   if (!(rtResident && c->has_bound_fb && memcmp(&c->bound_fb, &fb, sizeof(fb)) == 0)) {
-      pipe->set_framebuffer_state(pipe, &fb);
-      c->bound_fb = fb;
-      c->has_bound_fb = true;
-   }
-
-   /* GPU-side clear fusion (eliminates multi-MB CPU clear + upload!) */
-   if (clearRt0 || clearDsv) {
-      unsigned clearBufs = 0;
-      union pipe_color_union cc = {};
-      if (clearRt0 && fb.nr_cbufs > 0) {
-         clearBufs |= PIPE_CLEAR_COLOR0;
-         for (int k = 0; k < 4; ++k) cc.f[k] = desc->clear_color[k];
-      }
-      if (clearDsv && dsv) {
-         const struct util_format_description *dfmt = util_format_description(dsv->format);
-         if (util_format_has_depth(dfmt))
-            clearBufs |= PIPE_CLEAR_DEPTH;
-         if (util_format_has_stencil(dfmt))
-            clearBufs |= PIPE_CLEAR_STENCIL;
-      }
-      if (clearBufs) {
-         pipe->clear(pipe, clearBufs, ~0u, 0xff, NULL, &cc, desc->clear_depth, desc->clear_stencil);
-      }
-   }
-
-   /* Rasterizer state (cached CSO — avoids per-draw alloc/delete!) */
-   struct pipe_rasterizer_state rast = {};
-   const unsigned fill = (desc->fill_mode == 2) ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
-   rast.fill_front = fill;
-   rast.fill_back = fill;
-   rast.cull_face = (desc->cull_mode == 2) ? PIPE_FACE_FRONT :
-                    (desc->cull_mode == 3) ? PIPE_FACE_BACK : PIPE_FACE_NONE;
-   rast.front_ccw = desc->front_ccw ? 1 : 0;
-   rast.half_pixel_center = 1;
-   rast.clip_halfz = 1;
-   rast.depth_clip_near = desc->depth_clip_disable ? 0 : 1;
-   rast.depth_clip_far = desc->depth_clip_disable ? 0 : 1;
-   rast.depth_clamp = 1;
-   if (desc->depth_bias != 0 || desc->slope_scaled_depth_bias != 0.0f) {
-      rast.offset_tri = 1;
-      rast.offset_line = 1;
-      rast.offset_point = 1;
-      rast.offset_units = (float)desc->depth_bias;
-      rast.offset_scale = desc->slope_scaled_depth_bias;
-      rast.offset_clamp = desc->depth_bias_clamp;
-   }
-   rast.scissor = desc->has_scissor ? 1 : 0;
-   rast.multisample = isMsaa ? 1 : 0;
-   void *rast_cso = NULL;
-   for (size_t i = 0; i < kCsoCacheSlots; ++i) {
-      if (c->rast_cache[i].valid && memcmp(&c->rast_cache[i].key, &rast, sizeof(rast)) == 0) {
-         rast_cso = c->rast_cache[i].cso;
-         break;
-      }
-   }
-   if (!rast_cso) {
-      size_t s = c->rast_next++ % kCsoCacheSlots;
-      if (c->rast_cache[s].valid && c->rast_cache[s].cso) pipe->delete_rasterizer_state(pipe, c->rast_cache[s].cso);
-      c->rast_cache[s].key = rast;
-      c->rast_cache[s].cso = pipe->create_rasterizer_state(pipe, &rast);
-      c->rast_cache[s].valid = true;
-      rast_cso = c->rast_cache[s].cso;
-   }
-   pipe->bind_rasterizer_state(pipe, rast_cso);
-
-   /* Blend state (cached CSO — prevents native_discard_shader_variants per draw!) */
-   bool anyCustomBlend = (desc->independent_blend_enable != 0u) ||
-                         (desc->blend_enable != 0u) ||
-                         (desc->logic_op_enable != 0u) ||
-                         (desc->alpha_to_coverage_enable != 0u) ||
-                         (desc->write_mask && desc->write_mask != 0xFu);
-   if (anyCustomBlend) {
-      struct pipe_blend_state bs = {};
-      bs.alpha_to_coverage = desc->alpha_to_coverage_enable ? 1 : 0;
-      bs.logicop_enable = desc->logic_op_enable ? 1 : 0;
-      bs.logicop_func = TranslateLogicOp(desc->logic_op);
-      bs.independent_blend_enable = (!bs.logicop_enable && desc->independent_blend_enable) ? 1 : 0;
-      if (bs.independent_blend_enable) {
-         for (unsigned i = 0; i < SUNXI_D12_MAX_RTVS; ++i) {
-            const auto &rb = desc->rt_blends[i];
-            bs.rt[i].blend_enable = rb.blend_enable ? 1 : 0;
-            bs.rt[i].rgb_func = TranslateBlendOp(rb.blend_op);
-            bs.rt[i].rgb_src_factor = TranslateBlendFactor(rb.src_blend, false);
-            bs.rt[i].rgb_dst_factor = TranslateBlendFactor(rb.dst_blend, false);
-            bs.rt[i].alpha_func = TranslateBlendOp(rb.blend_op_alpha);
-            bs.rt[i].alpha_src_factor = TranslateBlendFactor(rb.src_blend_alpha, true);
-            bs.rt[i].alpha_dst_factor = TranslateBlendFactor(rb.dst_blend_alpha, true);
-            bs.rt[i].colormask = rb.write_mask ? (rb.write_mask & 0xFu) : PIPE_MASK_RGBA;
-         }
-      } else {
-         for (unsigned i = 0; i < SUNXI_D12_MAX_RTVS; ++i)
-            bs.rt[i].colormask = PIPE_MASK_RGBA;
-         bs.rt[0].blend_enable = (!bs.logicop_enable && desc->blend_enable) ? 1 : 0;
-         bs.rt[0].rgb_func = TranslateBlendOp(desc->blend_op);
-         bs.rt[0].rgb_src_factor = TranslateBlendFactor(desc->src_blend, false);
-         bs.rt[0].rgb_dst_factor = TranslateBlendFactor(desc->dst_blend, false);
-         bs.rt[0].alpha_func = TranslateBlendOp(desc->blend_op_alpha);
-         bs.rt[0].alpha_src_factor = TranslateBlendFactor(desc->src_blend_alpha, true);
-         bs.rt[0].alpha_dst_factor = TranslateBlendFactor(desc->dst_blend_alpha, true);
-         bs.rt[0].colormask = desc->write_mask ? (desc->write_mask & 0xFu) : PIPE_MASK_RGBA;
-      }
-      void *blend_cso = NULL;
-      for (size_t i = 0; i < kCsoCacheSlots; ++i) {
-         if (c->blend_cache[i].valid && memcmp(&c->blend_cache[i].key, &bs, sizeof(bs)) == 0) {
-            blend_cso = c->blend_cache[i].cso;
-            break;
-         }
-      }
-      if (!blend_cso) {
-         size_t s = c->blend_next++ % kCsoCacheSlots;
-         if (c->blend_cache[s].valid && c->blend_cache[s].cso) pipe->delete_blend_state(pipe, c->blend_cache[s].cso);
-         c->blend_cache[s].key = bs;
-         c->blend_cache[s].cso = pipe->create_blend_state(pipe, &bs);
-         c->blend_cache[s].valid = true;
-         blend_cso = c->blend_cache[s].cso;
-      }
-      pipe->bind_blend_state(pipe, blend_cso);
-      struct pipe_blend_color bc = {};
-      for (int k = 0; k < 4; ++k) bc.color[k] = desc->blend_factor[k];
-      pipe->set_blend_color(pipe, &bc);
-   } else {
-      pipe->bind_blend_state(pipe, c->blend_default);
-   }
-
-   /* Depth/Stencil state (cached CSO) */
-   if (dsv && (desc->depth_enable || desc->stencil_enable)) {
-      struct pipe_depth_stencil_alpha_state dsa = {};
-      dsa.depth_enabled = desc->depth_enable ? 1 : 0;
-      dsa.depth_writemask = desc->depth_write ? 1 : 0;
-      dsa.depth_func = TranslateCompareFunc(desc->depth_func);
-      if (desc->stencil_enable) {
-         const uint8_t rMask = (desc->stencil_read_mask || desc->stencil_write_mask ||
-                                desc->stencil_front.func || desc->stencil_back.func)
-            ? (uint8_t)(desc->stencil_read_mask & 0xFFu) : 0xFFu;
-         const uint8_t wMask = (desc->stencil_read_mask || desc->stencil_write_mask ||
-                                desc->stencil_front.func || desc->stencil_back.func)
-            ? (uint8_t)(desc->stencil_write_mask & 0xFFu) : 0xFFu;
-         const bool hasExplicitFace = (desc->stencil_front_enable || desc->stencil_back_enable ||
-                                       desc->stencil_front.func || desc->stencil_back.func);
-         dsa.stencil[0].enabled = (!hasExplicitFace || desc->stencil_front_enable) ? 1 : 0;
-         dsa.stencil[0].func = desc->stencil_front.func ? TranslateCompareFunc(desc->stencil_front.func) : PIPE_FUNC_ALWAYS;
-         dsa.stencil[0].fail_op = TranslateStencilOp(desc->stencil_front.fail_op);
-         dsa.stencil[0].zfail_op = TranslateStencilOp(desc->stencil_front.depth_fail_op);
-         dsa.stencil[0].zpass_op = TranslateStencilOp(desc->stencil_front.pass_op);
-         dsa.stencil[0].valuemask = rMask;
-         dsa.stencil[0].writemask = wMask;
-
-         dsa.stencil[1].enabled = (!hasExplicitFace || desc->stencil_back_enable) ? 1 : 0;
-         dsa.stencil[1].func = desc->stencil_back.func ? TranslateCompareFunc(desc->stencil_back.func) : dsa.stencil[0].func;
-         dsa.stencil[1].fail_op = desc->stencil_back.fail_op ? TranslateStencilOp(desc->stencil_back.fail_op) : dsa.stencil[0].fail_op;
-         dsa.stencil[1].zfail_op = desc->stencil_back.depth_fail_op ? TranslateStencilOp(desc->stencil_back.depth_fail_op) : dsa.stencil[0].zfail_op;
-         dsa.stencil[1].zpass_op = desc->stencil_back.pass_op ? TranslateStencilOp(desc->stencil_back.pass_op) : dsa.stencil[0].zpass_op;
-         dsa.stencil[1].valuemask = rMask;
-         dsa.stencil[1].writemask = wMask;
-
-         struct pipe_stencil_ref sr = {};
-         sr.ref_value[0] = (uint8_t)desc->stencil_ref;
-         sr.ref_value[1] = (uint8_t)desc->stencil_ref;
-         pipe->set_stencil_ref(pipe, sr);
-      }
-      void *dsa_cso = NULL;
-      for (size_t i = 0; i < kCsoCacheSlots; ++i) {
-         if (c->dsa_cache[i].valid && memcmp(&c->dsa_cache[i].key, &dsa, sizeof(dsa)) == 0) {
-            dsa_cso = c->dsa_cache[i].cso;
-            break;
-         }
-      }
-      if (!dsa_cso) {
-         size_t s = c->dsa_next++ % kCsoCacheSlots;
-         if (c->dsa_cache[s].valid && c->dsa_cache[s].cso) pipe->delete_depth_stencil_alpha_state(pipe, c->dsa_cache[s].cso);
-         c->dsa_cache[s].key = dsa;
-         c->dsa_cache[s].cso = pipe->create_depth_stencil_alpha_state(pipe, &dsa);
-         c->dsa_cache[s].valid = true;
-         dsa_cso = c->dsa_cache[s].cso;
-      }
-      pipe->bind_depth_stencil_alpha_state(pipe, dsa_cso);
-   } else {
-      pipe->bind_depth_stencil_alpha_state(pipe, c->dsa_default);
-   }
-
-   /* Viewport & scissor */
-   struct pipe_viewport_state vp = {};
-   float vpw = desc->vp_w > 0.0f ? desc->vp_w : (float)fbW;
-   float vph = desc->vp_h > 0.0f ? desc->vp_h : (float)fbH;
-   vp.scale[0] = vpw * 0.5f;
-   vp.scale[1] = -vph * 0.5f;
-   vp.scale[2] = desc->vp_max_z - desc->vp_min_z;
-   vp.translate[0] = desc->vp_x + vpw * 0.5f;
-   vp.translate[1] = desc->vp_y + vph * 0.5f;
-   vp.translate[2] = desc->vp_min_z;
-   vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-   vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-   vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-   vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
-   pipe->set_viewport_states(pipe, 0, 1, &vp);
-
-   if (desc->has_scissor) {
-      struct pipe_scissor_state sc = {};
-      sc.minx = (unsigned)(desc->sc_left > 0 ? desc->sc_left : 0);
-      sc.miny = (unsigned)(desc->sc_top > 0 ? desc->sc_top : 0);
-      sc.maxx = (unsigned)(desc->sc_right > 0 ? desc->sc_right : (int32_t)fbW);
-      sc.maxy = (unsigned)(desc->sc_bottom > 0 ? desc->sc_bottom : (int32_t)fbH);
-      pipe->set_scissor_states(pipe, 0, 1, &sc);
-   }
-
-   /* Vertex elements (cached CSO) & cached vertex buffers */
-   PvrVelemKey vkey = {};
-   if (desc->num_elems > 0) {
-      unsigned maxReg = 0;
-      for (uint32_t i = 0; i < desc->num_elems && i < SUNXI_D12_MAX_ELEMS; ++i) {
-         const auto &e = desc->elems[i];
-         unsigned reg = e.input_register < SUNXI_D12_MAX_ELEMS ? e.input_register : i;
-         if (reg + 1 > maxReg) maxReg = reg + 1;
-         vkey.elems[reg].src_offset = e.aligned_byte_offset;
-         vkey.elems[reg].instance_divisor = e.instance_step_rate;
-         vkey.elems[reg].vertex_buffer_index = e.input_slot;
-         vkey.elems[reg].src_format = FormatTranslate((DXGI_FORMAT)e.dxgi_format, false);
-         vkey.elems[reg].src_stride = (e.input_slot < desc->num_vbs) ? desc->vbs[e.input_slot].stride_bytes : 0;
-      }
-      vkey.count = maxReg;
-   }
-   void *velems_cso = NULL;
-   for (size_t i = 0; i < kCsoCacheSlots; ++i) {
-      if (c->velem_cache[i].valid && memcmp(&c->velem_cache[i].key, &vkey, sizeof(vkey)) == 0) {
-         velems_cso = c->velem_cache[i].cso;
-         break;
-      }
-   }
-   if (!velems_cso) {
-      size_t s = c->velem_next++ % kCsoCacheSlots;
-      if (c->velem_cache[s].valid && c->velem_cache[s].cso) pipe->delete_vertex_elements_state(pipe, c->velem_cache[s].cso);
-      c->velem_cache[s].key = vkey;
-      c->velem_cache[s].cso = pipe->create_vertex_elements_state(pipe, vkey.count, vkey.elems);
-      c->velem_cache[s].valid = true;
-      velems_cso = c->velem_cache[s].cso;
-   }
-   pipe->bind_vertex_elements_state(pipe, velems_cso);
-   if (desc->num_elems > 0 && desc->num_vbs > 0) {
-      struct pipe_vertex_buffer pvbs[SUNXI_D12_MAX_VBS] = {};
-      for (uint32_t i = 0; i < desc->num_vbs && i < SUNXI_D12_MAX_VBS; ++i) {
-         if (desc->vbs[i].cpu_ptr && desc->vbs[i].size_bytes) {
-            pvbs[i].buffer.resource = GetCachedBuffer(c, desc->vbs[i].cpu_ptr,
-                                                      desc->vbs[i].size_bytes, PIPE_BIND_VERTEX_BUFFER);
-            pvbs[i].buffer_offset = 0;
-         }
-      }
-      pipe->set_vertex_buffers(pipe, desc->num_vbs, pvbs);
-   }
-
-   /* CBVs (cached BOs, updated on hash change).
-    * pvr_native's default constant buffer (slot 0 on VS/FS/GS) rejects bindings
-    * larger than shader_caps[stage].max_const_buffer0_size by silently unbinding
-    * them. Clamp per-stage slot-0 sizes (e.g. Root CBVs into large upload heaps)
-    * while preserving full UBO sizes for slots >= 1 and TCS/TES. */
-   auto bindGfxCbv = [&](mesa_shader_stage st, struct pipe_resource *res, uint32_t slot, uint64_t bytes) {
-      struct pipe_constant_buffer pcb = {};
-      pcb.buffer = res;
-      uint64_t sz = bytes;
-      if (slot == 0u && (st == MESA_SHADER_VERTEX || st == MESA_SHADER_FRAGMENT || st == MESA_SHADER_GEOMETRY)) {
-         const uint64_t cap = c->screen->shader_caps[st].max_const_buffer0_size;
-         if (cap && sz > cap) sz = cap;
-      }
-      sz &= ~3ULL;
-      if (!sz) return;
-      pcb.buffer_size = (unsigned)sz;
-      pipe->set_constant_buffer(pipe, st, slot, &pcb);
-   };
-   for (uint32_t i = 0; i < desc->num_cbvs && i < SUNXI_D12_MAX_CBVS; ++i) {
-      const auto &cb = desc->cbvs[i];
-      if (!cb.cpu_ptr || !cb.size_bytes) continue;
-      uint64_t uploadBytes = cb.size_bytes;
-      if (cb.slot == 0u && !(hs && ds)) {
-         const uint64_t vsCap = c->screen->shader_caps[MESA_SHADER_VERTEX].max_const_buffer0_size;
-         const uint64_t fsCap = c->screen->shader_caps[MESA_SHADER_FRAGMENT].max_const_buffer0_size;
-         const uint64_t maxCap = (vsCap > fsCap) ? vsCap : fsCap;
-         if (maxCap && uploadBytes > maxCap) uploadBytes = maxCap;
-      }
-      struct pipe_resource *res = GetCachedBuffer(c, cb.cpu_ptr, uploadBytes, PIPE_BIND_CONSTANT_BUFFER);
-      bindGfxCbv(MESA_SHADER_VERTEX, res, cb.slot, uploadBytes);
-      bindGfxCbv(MESA_SHADER_FRAGMENT, res, cb.slot, uploadBytes);
-      if (gs) bindGfxCbv(MESA_SHADER_GEOMETRY, res, cb.slot, uploadBytes);
-      if (hs && ds) {
-         bindGfxCbv(MESA_SHADER_TESS_CTRL, res, cb.slot, uploadBytes);
-         bindGfxCbv(MESA_SHADER_TESS_EVAL, res, cb.slot, uploadBytes);
-      }
-   }
-
-   /* Texture/Typed-Buffer SRVs + Dynamic/Static Samplers for PS (and VS/GS/HS/DS if needed) */
-   struct pipe_sampler_view *psSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   const unsigned psMaxTex = BindStageTexAndSamplers(
-      c, MESA_SHADER_FRAGMENT, ps,
-      desc->tex_srvs, desc->num_tex_srvs,
-      desc->buf_srvs, desc->num_buf_srvs,
-      desc->samplers, desc->num_samplers,
-      psSvs);
-   struct pipe_sampler_view *vsSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   unsigned vsMaxTex = 0;
-   if (vs->bindings.tex_count > 0) {
-      vsMaxTex = BindStageTexAndSamplers(
-         c, MESA_SHADER_VERTEX, vs,
-         desc->tex_srvs, desc->num_tex_srvs,
-         desc->buf_srvs, desc->num_buf_srvs,
-         desc->samplers, desc->num_samplers,
-         vsSvs);
-   }
-   struct pipe_sampler_view *gsSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   unsigned gsMaxTex = 0;
-   if (gs && gs->bindings.tex_count > 0) {
-      gsMaxTex = BindStageTexAndSamplers(
-         c, MESA_SHADER_GEOMETRY, gs,
-         desc->tex_srvs, desc->num_tex_srvs,
-         desc->buf_srvs, desc->num_buf_srvs,
-         desc->samplers, desc->num_samplers,
-         gsSvs);
-   }
-   struct pipe_sampler_view *hsSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   unsigned hsMaxTex = 0;
-   if (hs && ds && hs->bindings.tex_count > 0) {
-      hsMaxTex = BindStageTexAndSamplers(
-         c, MESA_SHADER_TESS_CTRL, hs,
-         desc->tex_srvs, desc->num_tex_srvs,
-         desc->buf_srvs, desc->num_buf_srvs,
-         desc->samplers, desc->num_samplers,
-         hsSvs);
-   }
-   struct pipe_sampler_view *dsSvs[DXBC_NIR_MAX_TEX_SLOTS] = {};
-   unsigned dsMaxTex = 0;
-   if (hs && ds && ds->bindings.tex_count > 0) {
-      dsMaxTex = BindStageTexAndSamplers(
-         c, MESA_SHADER_TESS_EVAL, ds,
-         desc->tex_srvs, desc->num_tex_srvs,
-         desc->buf_srvs, desc->num_buf_srvs,
-         desc->samplers, desc->num_samplers,
-         dsSvs);
-   }
-
-   /* PS/VS/GS/HS/DS Buffer SRVs, Buffer UAVs, and RWTexture2D UAVs */
-   struct pipe_resource *drawBufSrvRes[SUNXI_D12_MAX_SRVS] = {};
-   struct pipe_resource *drawBufUavRes[SUNXI_D12_MAX_UAVS] = {};
-   struct pipe_resource *drawTexUavRes[SUNXI_D12_MAX_TEX_UAVS] = {};
-   const bool hasDrawUavs = (desc->num_buf_uavs > 0 || desc->num_tex_uavs > 0);
-   const bool needPsBindings = hasDrawUavs || ps->bindings.num_ssbos > 0 || ps->bindings.images != 0;
-   const bool needVsSsbos = (vs->bindings.num_ssbos > 0 && desc->num_buf_srvs > 0);
-   const bool needGsSsbos = (gs && gs->bindings.num_ssbos > 0 && desc->num_buf_srvs > 0);
-   const bool needHsSsbos = (hs && ds && hs->bindings.num_ssbos > 0 && desc->num_buf_srvs > 0);
-   const bool needDsSsbos = (hs && ds && ds->bindings.num_ssbos > 0 && desc->num_buf_srvs > 0);
-   if (needPsBindings || needVsSsbos || needGsSsbos || needHsSsbos || needDsSsbos) {
-      for (uint32_t i = 0; i < desc->num_buf_srvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-         const auto &s = desc->buf_srvs[i];
-         if (!s.cpu_ptr || !s.size_bytes || s.is_typed) continue;
-         drawBufSrvRes[i] = GetCachedBuffer(c, s.cpu_ptr, s.size_bytes, PIPE_BIND_SHADER_BUFFER);
-      }
-      for (uint32_t i = 0; i < desc->num_buf_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-         const auto &u = desc->buf_uavs[i];
-         if (!u.cpu_ptr || !u.size_bytes) continue;
-         unsigned bind = u.is_typed ? PIPE_BIND_SHADER_IMAGE : PIPE_BIND_SHADER_BUFFER;
-         drawBufUavRes[i] = CreateUploadBuffer(pipe, u.cpu_ptr, u.size_bytes, bind);
-      }
-      for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-         const auto &tu = desc->tex_uavs[i];
-         if (!tu.cpu_ptr || !tu.width || !tu.height || tu.slot >= 8u) continue;
-         drawTexUavRes[i] = CreateUploadTex2D(pipe, tu, PIPE_BIND_SHADER_IMAGE | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
-      }
-      if (needPsBindings && pipe->set_shader_images) {
-         struct pipe_image_view psImgs[8] = {};
-         for (uint32_t i = 0; i < desc->num_buf_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-            const auto &u = desc->buf_uavs[i];
-            if (!u.is_typed || !drawBufUavRes[i] || u.slot >= 8u) continue;
-            psImgs[u.slot].resource = drawBufUavRes[i];
-            psImgs[u.slot].format = FormatTranslate((DXGI_FORMAT)u.dxgi_format, false);
-            psImgs[u.slot].access = PIPE_IMAGE_ACCESS_READ_WRITE;
-            psImgs[u.slot].shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
-            psImgs[u.slot].u.buf.offset = 0;
-            psImgs[u.slot].u.buf.size = (unsigned)u.size_bytes;
-         }
-         for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-            const auto &tu = desc->tex_uavs[i];
-            if (!drawTexUavRes[i] || tu.slot >= 8u) continue;
-            psImgs[tu.slot].resource = drawTexUavRes[i];
-            psImgs[tu.slot].format = drawTexUavRes[i]->format;
-            psImgs[tu.slot].access = PIPE_IMAGE_ACCESS_READ_WRITE;
-            psImgs[tu.slot].shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
-            const uint32_t lvl = tu.most_detailed_mip <= drawTexUavRes[i]->last_level ? tu.most_detailed_mip : 0u;
-            psImgs[tu.slot].u.tex.level = lvl;
-            const uint32_t maxLayers = (drawTexUavRes[i]->target == PIPE_TEXTURE_3D)
-               ? ((drawTexUavRes[i]->depth0 >> lvl) ? (drawTexUavRes[i]->depth0 >> lvl) : 1u)
-               : drawTexUavRes[i]->array_size;
-            const uint32_t firstL = tu.first_array_slice < maxLayers ? tu.first_array_slice : 0u;
-            uint32_t lastL = maxLayers - 1u;
-            if (tu.view_array_size && tu.view_array_size != 0xFFFFFFFFu) {
-               uint32_t ll = firstL + tu.view_array_size - 1u;
-               if (ll < lastL) lastL = ll;
-            }
-            psImgs[tu.slot].u.tex.first_layer = firstL;
-            psImgs[tu.slot].u.tex.last_layer = lastL;
-         }
-         pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 8, 0, psImgs);
-      }
-      auto bindStageSsbos = [&](mesa_shader_stage st, const PvrD12Shader *sh) {
-         if (!pipe->set_shader_buffers || !sh || sh->bindings.num_ssbos == 0) return;
-         struct pipe_shader_buffer ssbos[DXBC_NIR_MAX_SSBOS] = {};
-         unsigned writable = 0;
-         for (unsigned k = 0; k < sh->bindings.num_ssbos && k < DXBC_NIR_MAX_SSBOS; ++k) {
-            unsigned reg = sh->bindings.ssbo_reg[k];
-            if (sh->bindings.ssbo_srv[k]) {
-               for (uint32_t i = 0; i < desc->num_buf_srvs && i < SUNXI_D12_MAX_SRVS; ++i) {
-                  if (desc->buf_srvs[i].slot == reg && drawBufSrvRes[i]) {
-                     ssbos[k].buffer = drawBufSrvRes[i];
-                     ssbos[k].buffer_offset = 0;
-                     ssbos[k].buffer_size = (unsigned)desc->buf_srvs[i].size_bytes;
-                     break;
-                  }
-               }
-            } else {
-               for (uint32_t i = 0; i < desc->num_buf_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-                  if (desc->buf_uavs[i].slot == reg && drawBufUavRes[i]) {
-                     ssbos[k].buffer = drawBufUavRes[i];
-                     ssbos[k].buffer_offset = 0;
-                     ssbos[k].buffer_size = (unsigned)desc->buf_uavs[i].size_bytes;
-                     writable |= 1u << k;
-                     break;
-                  }
-               }
-            }
-         }
-         pipe->set_shader_buffers(pipe, st, 0, DXBC_NIR_MAX_SSBOS, ssbos, writable);
-      };
-      bindStageSsbos(MESA_SHADER_FRAGMENT, ps);
-      bindStageSsbos(MESA_SHADER_VERTEX, vs);
-      if (needGsSsbos) bindStageSsbos(MESA_SHADER_GEOMETRY, gs);
-      if (needHsSsbos) bindStageSsbos(MESA_SHADER_TESS_CTRL, hs);
-      if (needDsSsbos) bindStageSsbos(MESA_SHADER_TESS_EVAL, ds);
-   }
-
-   void *tesCso = NULL;
-   if (hs && ds) {
-      tesCso = GetOrCreateTesCso(pipe, ds, hs);
-      if (!tesCso) {
-         LeaveCriticalSection(&c->lock);
-         return -7;
-      }
-   }
-
-   void *fsCso = IsDualSrcBlend(desc) ? GetOrCreateDualSrcFsCso(pipe, ps) : ps->cso;
-   pipe->bind_vs_state(pipe, vs->cso);
-   if (pipe->bind_tcs_state) pipe->bind_tcs_state(pipe, (hs && ds) ? hs->cso : NULL);
-   if (pipe->bind_tes_state) pipe->bind_tes_state(pipe, (hs && ds) ? tesCso : NULL);
-   if (pipe->bind_gs_state) pipe->bind_gs_state(pipe, gs ? gs->cso : NULL);
-   pipe->bind_fs_state(pipe, fsCso);
-
-   if (desc->topology >= 33u && desc->topology <= 64u && pipe->set_patch_vertices) {
-      pipe->set_patch_vertices(pipe, (uint8_t)(desc->topology - 32u));
-   }
-
-   struct pipe_draw_info info = {};
-   info.mode = TranslateTopology(desc->topology);
-   info.instance_count = desc->instance_count ? desc->instance_count : 1;
-   info.start_instance = desc->start_instance;
-   struct pipe_draw_start_count_bias draw = {};
-   draw.start = desc->start;
-   draw.count = desc->count;
-   draw.index_bias = desc->base_vertex;
-
-   if (desc->indexed && desc->ib_cpu_ptr && desc->ib_size_bytes) {
-      info.index_size = (desc->ib_dxgi_format == 57 /* DXGI_FORMAT_R16_UINT */) ? 2 : 4;
-      info.index.resource = GetCachedBuffer(c, desc->ib_cpu_ptr, desc->ib_size_bytes, PIPE_BIND_INDEX_BUFFER);
-      info.index_bounds_valid = false;
-   }
-
-   pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
-
-   if (hasDsvSlot && c->tex_cache[dsvSlot].res == dsv) {
-      c->tex_cache[dsvSlot].gpu_depth_valid = true;
-   }
-
-   const bool doReadback = !deferReadback || hasDrawUavs;
-   if (hasDrawUavs) {
-      pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
-      for (uint32_t i = 0; i < desc->num_buf_uavs && i < SUNXI_D12_MAX_UAVS; ++i) {
-         if (drawBufUavRes[i] && desc->buf_uavs[i].cpu_ptr && desc->buf_uavs[i].size_bytes) {
-            pipe_buffer_read(pipe, drawBufUavRes[i], 0, (unsigned)desc->buf_uavs[i].size_bytes, desc->buf_uavs[i].cpu_ptr);
-            InvalidateCacheForPtr(c, desc->buf_uavs[i].cpu_ptr);
-         }
-      }
-      for (uint32_t i = 0; i < desc->num_tex_uavs && i < SUNXI_D12_MAX_TEX_UAVS; ++i) {
-         if (drawTexUavRes[i]) {
-            ReadbackTex2D(pipe, drawTexUavRes[i], desc->tex_uavs[i]);
-            InvalidateCacheForPtr(c, desc->tex_uavs[i].cpu_ptr);
-         }
-      }
-   }
-
-   if (doReadback && !isMsaa) {
-      if (numRtvs == 0 && !hasDrawUavs) {
-         UnbindBoundFb(c);
-         pipe->flush(pipe, NULL, 0);
-      }
-      for (uint32_t i = 0; i < numRtvs; ++i) {
-         const auto &r = desc->rtvs[i];
-         if (!rts[i] || !r.cpu_ptr) continue;
-         struct pipe_box rbox;
-         u_box_2d_zslice(0, 0, r.first_array_slice, r.width, r.height, &rbox);
-         struct pipe_transfer *xfer = NULL;
-         void *mapped = pipe->texture_map(pipe, rts[i], r.mip_slice, PIPE_MAP_READ, &rbox, &xfer);
-         if (mapped && xfer) {
-            const unsigned rowBytes = r.width * util_format_get_blocksize(rts[i]->format);
-            uint8_t *dstBase = (uint8_t *)r.cpu_ptr + r.subres_offset;
-            if (r.row_pitch == (uint32_t)xfer->stride && rowBytes <= (uint32_t)xfer->stride) {
-               memcpy(dstBase, mapped, (size_t)r.height * r.row_pitch);
-            } else {
-               for (uint32_t y = 0; y < r.height; ++y) {
-                  memcpy(dstBase + (size_t)y * r.row_pitch,
-                         (const uint8_t *)mapped + (size_t)y * xfer->stride, rowBytes);
-               }
-            }
-            pipe->texture_unmap(pipe, xfer);
-            InvalidateCacheForPtr(c, r.cpu_ptr);
-         }
-         if (hasRtSlot[i] && c->tex_cache[rtSlots[i]].res == rts[i]) {
-            c->tex_cache[rtSlots[i]].gpu_dirty = false;
-            c->tex_cache[rtSlots[i]].dirty_mask = 0;
-         }
-      }
-   } else if (!isMsaa) {
-      for (uint32_t i = 0; i < numRtvs; ++i) {
-         if (hasRtSlot[i] && c->tex_cache[rtSlots[i]].res == rts[i]) {
-            auto &re = c->tex_cache[rtSlots[i]];
-            const auto &r = desc->rtvs[i];
-            const uint32_t mips = re.mip_levels ? re.mip_levels : 1u;
-            const uint32_t subIdx = r.first_array_slice * mips + r.mip_slice;
-            re.gpu_dirty = true;
-            re.gpu_valid = true;
-            re.dirty_mask |= (subIdx < 64u) ? (1ULL << subIdx) : ~0ULL;
-         }
-      }
-   }
-
-   /* Release only per-draw sampler views & temporary UAVs; cached CSOs & BOs stay resident across frames! */
-   if (doReadback && !isMsaa) {
-      UnbindBoundFb(c);
-   }
-   if (pipe->bind_gs_state && gs) pipe->bind_gs_state(pipe, NULL);
-   if (pipe->bind_tcs_state && hs) pipe->bind_tcs_state(pipe, NULL);
-   if (pipe->bind_tes_state && ds) pipe->bind_tes_state(pipe, NULL);
-   UnbindStageTex(pipe, MESA_SHADER_FRAGMENT, psSvs, psMaxTex);
-   UnbindStageTex(pipe, MESA_SHADER_VERTEX, vsSvs, vsMaxTex);
-   UnbindStageTex(pipe, MESA_SHADER_GEOMETRY, gsSvs, gsMaxTex);
-   UnbindStageTex(pipe, MESA_SHADER_TESS_CTRL, hsSvs, hsMaxTex);
-   UnbindStageTex(pipe, MESA_SHADER_TESS_EVAL, dsSvs, dsMaxTex);
-   if (needPsBindings) {
-      if (pipe->set_shader_images) pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 8, 0, NULL);
-      if (pipe->set_shader_buffers) pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   }
-   if (needVsSsbos && pipe->set_shader_buffers) {
-      pipe->set_shader_buffers(pipe, MESA_SHADER_VERTEX, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   }
-   if (needGsSsbos && pipe->set_shader_buffers) {
-      pipe->set_shader_buffers(pipe, MESA_SHADER_GEOMETRY, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   }
-   if (needHsSsbos && pipe->set_shader_buffers) {
-      pipe->set_shader_buffers(pipe, MESA_SHADER_TESS_CTRL, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   }
-   if (needDsSsbos && pipe->set_shader_buffers) {
-      pipe->set_shader_buffers(pipe, MESA_SHADER_TESS_EVAL, 0, DXBC_NIR_MAX_SSBOS, NULL, 0);
-   }
-   for (uint32_t i = 0; i < SUNXI_D12_MAX_UAVS; ++i) pipe_resource_reference(&drawBufUavRes[i], NULL);
-   for (uint32_t i = 0; i < SUNXI_D12_MAX_TEX_UAVS; ++i) pipe_resource_reference(&drawTexUavRes[i], NULL);
-   for (uint32_t i = 0; i < desc->num_cbvs && i < SUNXI_D12_MAX_CBVS; ++i) {
-      pipe->set_constant_buffer(pipe, MESA_SHADER_VERTEX, desc->cbvs[i].slot, NULL);
-      pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT, desc->cbvs[i].slot, NULL);
-      if (gs) pipe->set_constant_buffer(pipe, MESA_SHADER_GEOMETRY, desc->cbvs[i].slot, NULL);
-      if (hs && ds) {
-         pipe->set_constant_buffer(pipe, MESA_SHADER_TESS_CTRL, desc->cbvs[i].slot, NULL);
-         pipe->set_constant_buffer(pipe, MESA_SHADER_TESS_EVAL, desc->cbvs[i].slot, NULL);
-      }
-   }
-
-   LeaveCriticalSection(&c->lock);
-   return 0;
-}
-
-extern "C" int __stdcall SunxiPvrD12SyncCpu(void *ctx, void *cpu_ptr, uint32_t invalidate_after)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe) return -1;
-   EnterCriticalSection(&c->lock);
-   if (!cpu_ptr) {
-      FlushDirtyBuffers(c, true);
-      for (size_t i = 0; i < kBufCacheSlots; ++i) {
-         auto &b = c->buf_cache[i];
-         if (b.res && b.gpu_only) {
-            if (b.cpu_ptr && b.size_bytes) {
-               c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-               pipe_buffer_read(c->pipe, b.res, 0, (unsigned)b.size_bytes, b.cpu_ptr);
-               b.hash = QuickHash(b.cpu_ptr, (size_t)b.size_bytes);
-            }
-            b.gpu_only = false;
-         }
-      }
-      FlushDirtyTextures(c, NULL);
-      if (invalidate_after) {
-         for (size_t i = 0; i < kBufCacheSlots; ++i) {
-            if (c->buf_cache[i].res) {
-               c->buf_cache[i].gpu_only = false;
-               c->buf_cache[i].hash ^= 0x9e3779b97f4a7c15ULL;
-            }
-         }
-         for (size_t i = 0; i < kTexCacheSlots; ++i) {
-            if (c->tex_cache[i].res && !c->tex_cache[i].share_imported) {
-               c->tex_cache[i].gpu_dirty = false;
-               c->tex_cache[i].gpu_valid = false;
-               c->tex_cache[i].gpu_only = false;
-               c->tex_cache[i].gpu_depth_valid = false;
-               c->tex_cache[i].dirty_mask = 0;
-               c->tex_cache[i].hash ^= 0x9e3779b97f4a7c15ULL;
-            }
-         }
-      }
-   } else {
-      /* Flush any dirty or gpu_only buffer overlapping cpu_ptr */
-      bool needBufFlush = false;
-      for (size_t i = 0; i < kBufCacheSlots; ++i) {
-         const auto &b = c->buf_cache[i];
-         if (b.res && (b.gpu_dirty || b.gpu_only) &&
-             (b.cpu_ptr == cpu_ptr || RangesOverlap(b.cpu_ptr, b.size_bytes, cpu_ptr, 64u))) {
-            needBufFlush = true;
-            break;
-         }
-      }
-      if (needBufFlush) {
-         c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-         for (size_t i = 0; i < kBufCacheSlots; ++i) {
-            auto &b = c->buf_cache[i];
-            if (b.res && (b.gpu_dirty || b.gpu_only) &&
-                (b.cpu_ptr == cpu_ptr || RangesOverlap(b.cpu_ptr, b.size_bytes, cpu_ptr, 64u))) {
-               if (!invalidate_after && b.cpu_ptr && b.size_bytes) {
-                  pipe_buffer_read(c->pipe, b.res, 0, (unsigned)b.size_bytes, b.cpu_ptr);
-                  b.hash = QuickHash(b.cpu_ptr, (size_t)b.size_bytes);
-               }
-               b.gpu_dirty = false;
-               b.gpu_only = false;
-            }
-         }
-      }
-
-      /* Flush matching GPU-dirty textures (including imported shared textures when CPU reads them) */
-      for (size_t i = 0; i < kTexCacheSlots; ++i) {
-         auto &e = c->tex_cache[i];
-         if (!e.res || e.cpu_ptr != cpu_ptr) continue;
-         if (e.gpu_dirty || e.share_imported) {
-            const bool wasImp = e.share_imported;
-            if (wasImp) e.gpu_dirty = true;
-            FlushTexEntry(c, e);
-            if (wasImp) {
-               e.share_imported = true;
-               e.gpu_dirty = false;
-            }
-         }
-         if (invalidate_after && !e.share_imported) {
-            if (IsResInBoundFb(c, e.res)) UnbindBoundFb(c);
-            e.gpu_dirty = false;
-            e.gpu_valid = false;
-            e.gpu_only = false;
-            e.gpu_depth_valid = false;
-            e.dirty_mask = 0;
-            e.hash ^= 0x9e3779b97f4a7c15ULL;
-         }
-      }
-      if (invalidate_after) {
-         for (size_t i = 0; i < kBufCacheSlots; ++i) {
-            if (c->buf_cache[i].res &&
-                (c->buf_cache[i].cpu_ptr == cpu_ptr ||
-                 RangesOverlap(c->buf_cache[i].cpu_ptr, c->buf_cache[i].size_bytes, cpu_ptr, 64u))) {
-               c->buf_cache[i].gpu_only = false;
-               c->buf_cache[i].hash ^= 0x9e3779b97f4a7c15ULL;
-            }
-         }
-      }
-   }
-   LeaveCriticalSection(&c->lock);
-   return 0;
-}
-
-extern "C" void __stdcall SunxiPvrD12EvictPtr(void *ctx, void *cpu_ptr)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !cpu_ptr) return;
-   EnterCriticalSection(&c->lock);
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr) {
-         if (IsResInBoundFb(c, e.res)) UnbindBoundFb(c);
-         pipe_resource_reference(&e.res, NULL);
-         memset(&e, 0, sizeof(e));
-      }
-   }
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      auto &b = c->buf_cache[i];
-      if (b.res && b.cpu_ptr == cpu_ptr) {
-         pipe_resource_reference(&b.res, NULL);
-         memset(&b, 0, sizeof(b));
-      }
-   }
-   LeaveCriticalSection(&c->lock);
-}
-
-/* TBDR discard hint (D3D12 RenderPass DISCARD / DiscardResource): invokes
- * pipe_context::invalidate_resource (PowerVR pvr_native_discard_fragment_zs)
- * to omit off-chip DRAM load/store and drops stale CPU readback flag. */
-extern "C" void __stdcall SunxiPvrD12InvalidateTex(void *ctx, void *cpu_ptr)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !cpu_ptr) return;
-   EnterCriticalSection(&c->lock);
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr) {
-         if (c->pipe->invalidate_resource)
-            c->pipe->invalidate_resource(c->pipe, e.res);
-         e.gpu_dirty = false;
-      }
-   }
-   LeaveCriticalSection(&c->lock);
-}
-
-extern "C" int __stdcall SunxiPvrD12CopyTex(void *ctx, const SunxiPvrD12CopyTexDesc *d)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !d || !d->src_cpu_ptr || !d->dst_cpu_ptr || !d->width || !d->height)
-      return -1;
-   EnterCriticalSection(&c->lock);
-   /* Only accelerate GPU-to-GPU copy when source is already resident on GPU */
-   size_t srcSlot = kTexCacheSlots;
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      const auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == d->src_cpu_ptr && (e.gpu_dirty || e.gpu_valid || e.share_imported) &&
-          e.sample_count == 1u && e.width == d->src_width && e.height == d->src_height) {
-         srcSlot = i;
-         break;
-      }
-   }
-   if (srcSlot == kTexCacheSlots) {
-      LeaveCriticalSection(&c->lock);
-      return -2; /* caller falls back to CPU path */
-   }
-
-   struct pipe_resource *srcRes = c->tex_cache[srcSlot].res;
-   if (IsResInBoundFb(c, srcRes)) UnbindBoundFb(c);
-
-   const uint32_t dstMips = d->dst_mip_levels ? d->dst_mip_levels : 1u;
-   const uint32_t dstArr = d->dst_depth_or_array ? d->dst_depth_or_array : 1u;
-   const enum pipe_texture_target dstTarget = (dstArr > 1u) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
-   const bool fullOverwrite = (d->dst_x == 0u && d->dst_y == 0u &&
-                               d->width == d->dst_width && d->height == d->dst_height &&
-                               dstMips == 1u && dstArr == 1u);
-   const unsigned dstBind = (dstMips > 1u || dstArr > 1u)
-      ? (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)
-      : (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
-   size_t dstSlot = 0;
-   struct pipe_resource *dstRes = GetCachedTex(
-      c, d->dst_cpu_ptr, dstTarget, d->dst_width, d->dst_height, 1u, dstArr, dstMips,
-      d->dst_row_pitch, d->dst_dxgi_format, dstBind, false, !fullOverwrite, false,
-      0ULL, PIPE_USAGE_DEFAULT, 1u, &dstSlot);
-   if (!dstRes) {
-      LeaveCriticalSection(&c->lock);
-      return -3;
-   }
-   if (IsResInBoundFb(c, dstRes)) UnbindBoundFb(c);
-
-   struct pipe_blit_info blit = {};
-   blit.src.resource = srcRes;
-   blit.src.level = d->src_mip;
-   blit.src.format = srcRes->format;
-   blit.src.box.x = (int)d->src_x;
-   blit.src.box.y = (int)d->src_y;
-   blit.src.box.z = (int)(d->src_slice + d->src_z);
-   blit.src.box.width = (int)d->width;
-   blit.src.box.height = (int)d->height;
-   blit.src.box.depth = (int)(d->depth ? d->depth : 1u);
-   blit.dst.resource = dstRes;
-   blit.dst.level = d->dst_mip;
-   blit.dst.format = dstRes->format;
-   blit.dst.box.x = (int)d->dst_x;
-   blit.dst.box.y = (int)d->dst_y;
-   blit.dst.box.z = (int)(d->dst_slice + d->dst_z);
-   blit.dst.box.width = (int)d->width;
-   blit.dst.box.height = (int)d->height;
-   blit.dst.box.depth = (int)(d->depth ? d->depth : 1u);
-   blit.mask = PIPE_MASK_RGBA;
-   blit.filter = PIPE_TEX_FILTER_NEAREST;
-   c->pipe->blit(c->pipe, &blit);
-
-   auto &de = c->tex_cache[dstSlot];
-   if (de.res == dstRes) {
-      const uint32_t subIdx = d->dst_slice * dstMips + d->dst_mip;
-      de.gpu_dirty = true;
-      de.gpu_valid = true;
-      if (fullOverwrite) de.gpu_only = true;
-      de.dirty_mask |= (subIdx < 64u) ? (1ULL << subIdx) : ~0ULL;
-   }
-   LeaveCriticalSection(&c->lock);
-   return 0;
-}
-
-extern "C" int __stdcall SunxiPvrD12ShareExport(
-   void *ctx, void *cpu_ptr, uint64_t share_token,
-   uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t dxgi_format,
-   uint32_t is_presentable)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !c->screen || !cpu_ptr || !share_token || !width || !height)
-      return -1;
-   if (!pvr_native_owns_screen(c->screen))
-      return -2;
-   EnterCriticalSection(&c->lock);
-   const unsigned bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
-   const unsigned flags = is_presentable ? SUNXI_D12_RESOURCE_FLAG_ENGINE : 0u;
-   size_t slot = 0;
-   struct pipe_resource *res = GetCachedTex(
-      c, cpu_ptr, PIPE_TEXTURE_2D, width, height, 1u, 1u, 1u,
-      row_pitch, dxgi_format, bind, false, false, false,
-      0ULL, PIPE_USAGE_DEFAULT, 1u, &slot, flags);
-   if (!res) {
-      LeaveCriticalSection(&c->lock);
-      return -3;
-   }
-   UnbindBoundFb(c);
-   const bool ok = pvr_native_share_export(c->pipe, res, share_token);
-   if (ok) {
-      c->tex_cache[slot].share_exported = true;
-      c->tex_cache[slot].share_token = share_token;
-      c->tex_cache[slot].gpu_valid = true;
-   }
-   LeaveCriticalSection(&c->lock);
-   return ok ? 0 : -4;
-}
-
-extern "C" int __stdcall SunxiPvrD12ShareImport(
-   void *ctx, void *cpu_ptr, uint64_t share_token,
-   uint32_t width, uint32_t height, uint32_t share_pitch, uint32_t row_pitch,
-   uint32_t dxgi_format)
-{
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !c->screen || !cpu_ptr || !share_token || !width || !height)
-      return -1;
-   if (!pvr_native_owns_screen(c->screen))
-      return -2;
-   enum pipe_format fmt = FormatTranslate((DXGI_FORMAT)dxgi_format, false);
-   if (fmt == PIPE_FORMAT_NONE) fmt = PIPE_FORMAT_B8G8R8A8_UNORM;
-   const unsigned cpp = util_format_get_blocksize(fmt);
-   const unsigned stride = share_pitch ? share_pitch : ((width * cpp + 63u) & ~63u);
-
-   EnterCriticalSection(&c->lock);
-   /* Reuse if already imported for this cpu_ptr/token */
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr && e.share_imported && e.share_token == share_token) {
-         e.lru = ++c->lru_clock;
-         LeaveCriticalSection(&c->lock);
-         return 0;
-      }
-   }
-
-   struct pipe_resource templ = {};
-   templ.target = PIPE_TEXTURE_2D;
-   templ.format = fmt;
-   templ.width0 = width;
-   templ.height0 = height;
-   templ.depth0 = 1;
-   templ.array_size = 1;
-   templ.last_level = 0;
-   templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
-   templ.usage = PIPE_USAGE_DEFAULT;
-   struct pipe_resource *res = pvr_native_share_import(c->screen, &templ, share_token, stride);
-   if (!res) {
-      LeaveCriticalSection(&c->lock);
-      return -3;
-   }
-
-   /* Pick a free or LRU cache slot */
-   size_t victim = 0;
-   uint64_t oldest = UINT64_MAX;
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      auto &e = c->tex_cache[i];
-      if (!e.res) { victim = i; oldest = 0; break; }
-      if (e.cpu_ptr == cpu_ptr) { victim = i; break; }
-      if (e.lru < oldest) { oldest = e.lru; victim = i; }
-   }
-   auto &slot = c->tex_cache[victim];
-   if (slot.res && slot.gpu_dirty && !slot.share_imported) FlushTexEntry(c, slot);
-   if (slot.res && IsResInBoundFb(c, slot.res)) UnbindBoundFb(c);
-   pipe_resource_reference(&slot.res, NULL);
-
-   slot.res = res;
-   slot.cpu_ptr = cpu_ptr;
-   slot.target = PIPE_TEXTURE_2D;
-   slot.width = width;
-   slot.height = height;
-   slot.depth0 = 1;
-   slot.array_size = 1;
-   slot.mip_levels = 1;
-   slot.row_pitch = row_pitch ? row_pitch : ((width * cpp + 255u) & ~255u);
-   slot.dxgi_format = dxgi_format;
-   slot.sample_count = 1;
-   slot.alloc_bytes = (uint64_t)slot.row_pitch * height;
-   slot.bind = templ.bind;
-   slot.hash = 0;
-   slot.lru = ++c->lru_clock;
-   slot.gpu_depth_valid = false;
-   slot.gpu_dirty = false;
-   slot.gpu_valid = true;
-   slot.share_exported = false;
-   slot.share_imported = true;
-   slot.share_token = share_token;
-   slot.dirty_mask = 0;
-   LeaveCriticalSection(&c->lock);
-   return 0;
-}
-
-extern "C" int __stdcall SunxiPvrD12Present(
-   void *ctx, void *cpu_ptr, uint64_t share_token,
-   uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t dxgi_format,
-   uint32_t force_wait, uint64_t *out_seq)
-{
-   if (out_seq) *out_seq = 0;
-   auto *c = (PvrD12Ctx *)ctx;
-   if (!c || !c->pipe || !c->screen || !cpu_ptr || !share_token || !width || !height)
-      return 0;
-   if (!pvr_native_owns_screen(c->screen))
-      return 0;
-   EnterCriticalSection(&c->lock);
-   UnbindBoundFb(c);
-
-   /* Find existing GPU-resident texture for cpu_ptr (or upload once if CPU-written) */
-   size_t found = kTexCacheSlots;
-   for (size_t i = 0; i < kTexCacheSlots; ++i) {
-      const auto &e = c->tex_cache[i];
-      if (e.res && e.cpu_ptr == cpu_ptr && e.target == PIPE_TEXTURE_2D &&
-          e.width == width && e.height == height && e.sample_count == 1u) {
-         found = i;
-         break;
-      }
-   }
-   struct pipe_resource *res = NULL;
-   if (found < kTexCacheSlots) {
-      c->tex_cache[found].lru = ++c->lru_clock;
-      res = c->tex_cache[found].res;
-   } else {
-      const unsigned bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
-      res = GetCachedTex(c, cpu_ptr, PIPE_TEXTURE_2D, width, height, 1u, 1u, 1u,
-                         row_pitch, dxgi_format, bind, false, true, false,
-                         0ULL, PIPE_USAGE_DEFAULT, 1u, &found, SUNXI_D12_RESOURCE_FLAG_ENGINE);
-   }
-   if (!res) {
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   int rc = 0;
-   if (!force_wait) {
-      uint64_t seq = 0;
-      if (pvr_native_share_flush(c->pipe, res, share_token, &seq)) {
-         c->tex_cache[found].share_exported = true;
-         c->tex_cache[found].share_token = share_token;
-         if (out_seq) *out_seq = seq;
-         rc = 1;
-      }
-   }
-   if (rc == 0) {
-      if (pvr_native_share_export(c->pipe, res, share_token) &&
-          pvr_native_share_present(c->pipe, res)) {
-         c->tex_cache[found].share_exported = true;
-         c->tex_cache[found].share_token = share_token;
-         if (out_seq) *out_seq = 0;
-         rc = 2;
-      }
-   }
-   LeaveCriticalSection(&c->lock);
-   return rc;
 }
 
 extern "C" void __stdcall SunxiPvrD12CacheControl(uint32_t flags)
@@ -3726,108 +3577,3 @@ extern "C" int __stdcall SunxiPvrD12VideoDecodeFrame(
    return rc;
 }
 
-extern "C" int __stdcall SunxiPvrD12CopyBuf(void *ctx, const SunxiPvrD12CopyBufDesc *d)
-{
-   auto *c = static_cast<PvrD12Ctx *>(ctx);
-   if (!c || !c->pipe || !d || !d->dst_cpu_ptr || !d->src_cpu_ptr || d->copy_bytes == 0ULL)
-      return -1;
-   if (d->dst_offset + d->copy_bytes > d->dst_total_bytes ||
-       d->src_offset + d->copy_bytes > d->src_total_bytes)
-      return -1;
-
-   EnterCriticalSection(&c->lock);
-
-   const bool srcDef = (d->flags & SUNXI_D12_COPYBUF_SRC_DEFAULT) != 0u;
-   const bool dstDef = (d->flags & SUNXI_D12_COPYBUF_DST_DEFAULT) != 0u;
-   const bool srcUpl = (d->flags & SUNXI_D12_COPYBUF_SRC_UPLOAD) != 0u;
-   const bool dstRb  = (d->flags & SUNXI_D12_COPYBUF_DST_READBACK) != 0u;
-
-   /* Find if src is already resident in GPU buffer cache */
-   size_t srcSlot = kBufCacheSlots;
-   for (size_t i = 0; i < kBufCacheSlots; ++i) {
-      const auto &e = c->buf_cache[i];
-      if (e.res && e.cpu_ptr == d->src_cpu_ptr && e.size_bytes == d->src_total_bytes) {
-         srcSlot = i;
-         break;
-      }
-   }
-
-   /* Case 1: UPLOAD (CPU) -> DEFAULT (GPU BO direct upload without touching dst->CpuBase) */
-   if (srcUpl && dstDef) {
-      const bool fullWrite = (d->dst_offset == 0ULL && d->copy_bytes == d->dst_total_bytes);
-      size_t dstSlot = 0;
-      struct pipe_resource *dstRes = GetCachedBufferSlot(
-         c, d->dst_cpu_ptr, d->dst_total_bytes,
-         kStorageBufBind | PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER,
-         &dstSlot, fullWrite);
-      if (!dstRes) {
-         LeaveCriticalSection(&c->lock);
-         return -2;
-      }
-      if (c->buf_cache[dstSlot].gpu_dirty) {
-         c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-         c->buf_cache[dstSlot].gpu_dirty = false;
-      }
-      c->pipe->buffer_subdata(c->pipe, dstRes, PIPE_MAP_WRITE,
-                              static_cast<unsigned>(d->dst_offset),
-                              static_cast<unsigned>(d->copy_bytes),
-                              static_cast<const uint8_t *>(d->src_cpu_ptr) + d->src_offset);
-      c->buf_cache[dstSlot].gpu_only = true;
-      c->buf_cache[dstSlot].lru = ++c->lru_clock;
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   /* Case 2: DEFAULT (GPU) -> DEFAULT (GPU) hardware resource_copy_region (zero CPU readback) */
-   if (srcDef && dstDef && srcSlot < kBufCacheSlots) {
-      struct pipe_resource *srcRes = c->buf_cache[srcSlot].res;
-      if (c->buf_cache[srcSlot].gpu_dirty) {
-         c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-         c->buf_cache[srcSlot].gpu_dirty = false;
-      }
-      const bool fullWrite = (d->dst_offset == 0ULL && d->copy_bytes == d->dst_total_bytes);
-      size_t dstSlot = 0;
-      struct pipe_resource *dstRes = GetCachedBufferSlot(
-         c, d->dst_cpu_ptr, d->dst_total_bytes,
-         kStorageBufBind | PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER,
-         &dstSlot, fullWrite);
-      if (!dstRes) {
-         LeaveCriticalSection(&c->lock);
-         return -2;
-      }
-      /* Re-validate srcRes in case GetCachedBufferSlot evicted something else */
-      if (c->buf_cache[srcSlot].res != srcRes) {
-         LeaveCriticalSection(&c->lock);
-         return -2;
-      }
-      struct pipe_box box;
-      u_box_1d(static_cast<int>(d->src_offset), static_cast<int>(d->copy_bytes), &box);
-      c->pipe->resource_copy_region(c->pipe, dstRes, 0,
-                                    static_cast<unsigned>(d->dst_offset), 0, 0,
-                                    srcRes, 0, &box);
-      c->buf_cache[dstSlot].gpu_dirty = true;
-      c->buf_cache[dstSlot].gpu_only = true;
-      c->buf_cache[dstSlot].lru = ++c->lru_clock;
-      c->buf_cache[srcSlot].lru = ++c->lru_clock;
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   /* Case 3: DEFAULT (GPU) -> READBACK (CPU) direct pipe_buffer_read without touching src->CpuBase */
-   if (srcDef && dstRb && srcSlot < kBufCacheSlots &&
-       (c->buf_cache[srcSlot].gpu_dirty || c->buf_cache[srcSlot].gpu_only)) {
-      if (c->buf_cache[srcSlot].gpu_dirty) {
-         c->pipe->memory_barrier(c->pipe, PIPE_BARRIER_ALL);
-      }
-      pipe_buffer_read(c->pipe, c->buf_cache[srcSlot].res,
-                       static_cast<unsigned>(d->src_offset),
-                       static_cast<unsigned>(d->copy_bytes),
-                       static_cast<uint8_t *>(d->dst_cpu_ptr) + d->dst_offset);
-      c->buf_cache[srcSlot].lru = ++c->lru_clock;
-      LeaveCriticalSection(&c->lock);
-      return 0;
-   }
-
-   LeaveCriticalSection(&c->lock);
-   return -2; /* caller falls back to CPU path */
-}
