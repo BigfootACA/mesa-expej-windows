@@ -419,7 +419,7 @@ typedef struct {
     uint64_t size_bytes;
 } SUNXI_VIDMM_BO_ENTRY;
 
-#define SUNXI_VIDMM_TABLE_CAP 4096u
+#define SUNXI_VIDMM_TABLE_CAP 16384u
 
 struct SUNXI_WDDM_ADAPTER {
     HMODULE gdi32;
@@ -1053,34 +1053,29 @@ static void VidMmShutdown(SUNXI_WDDM_ADAPTER *a)
     a->vidmm_ready = 0;
 }
 
-#define SUNXI_VIDMM_TOMBSTONE 0xFFFFFFFFu
+/*
+ * Where the search for a handle starts. The low bits of a handle are its place
+ * in the kernel's table of 16384 (SUNXI_GPU_BO_INDEX_BITS), so live handles
+ * start at different places.
+ */
+static uint32_t VidMmHome(uint32_t boHandle)
+{
+    return boHandle & (SUNXI_VIDMM_TABLE_CAP - 1u);
+}
 
 static int VidMmInsert(SUNXI_WDDM_ADAPTER *a, const SUNXI_VIDMM_BO_ENTRY *e)
 {
-    if (!a || !a->vidmm_table || !e || !e->bo_handle || e->bo_handle == SUNXI_VIDMM_TOMBSTONE) return 0;
+    if (!a || !a->vidmm_table || !e || !e->bo_handle) return 0;
     const uint32_t mask = SUNXI_VIDMM_TABLE_CAP - 1u;
-    uint32_t idx = (e->bo_handle * 2654435761u) & mask;
-    SUNXI_VIDMM_BO_ENTRY *firstTomb = NULL;
+    const uint32_t idx = VidMmHome(e->bo_handle);
     AcquireSRWLockExclusive(&a->vidmm_lock);
     for (uint32_t i = 0u; i < SUNXI_VIDMM_TABLE_CAP; ++i) {
         SUNXI_VIDMM_BO_ENTRY *slot = &a->vidmm_table[(idx + i) & mask];
-        if (slot->bo_handle == e->bo_handle) {
+        if (slot->bo_handle == 0u || slot->bo_handle == e->bo_handle) {
             *slot = *e;
             ReleaseSRWLockExclusive(&a->vidmm_lock);
             return 1;
         }
-        if (slot->bo_handle == SUNXI_VIDMM_TOMBSTONE && !firstTomb) {
-            firstTomb = slot;
-        } else if (slot->bo_handle == 0u) {
-            *(firstTomb ? firstTomb : slot) = *e;
-            ReleaseSRWLockExclusive(&a->vidmm_lock);
-            return 1;
-        }
-    }
-    if (firstTomb) {
-        *firstTomb = *e;
-        ReleaseSRWLockExclusive(&a->vidmm_lock);
-        return 1;
     }
     ReleaseSRWLockExclusive(&a->vidmm_lock);
     return 0;
@@ -1088,9 +1083,9 @@ static int VidMmInsert(SUNXI_WDDM_ADAPTER *a, const SUNXI_VIDMM_BO_ENTRY *e)
 
 static int VidMmLookup(SUNXI_WDDM_ADAPTER *a, uint32_t boHandle, SUNXI_VIDMM_BO_ENTRY *out)
 {
-    if (!a || !a->vidmm_ready || !a->vidmm_table || !boHandle || boHandle == SUNXI_VIDMM_TOMBSTONE) return 0;
+    if (!a || !a->vidmm_ready || !a->vidmm_table || !boHandle) return 0;
     const uint32_t mask = SUNXI_VIDMM_TABLE_CAP - 1u;
-    uint32_t idx = (boHandle * 2654435761u) & mask;
+    const uint32_t idx = VidMmHome(boHandle);
     AcquireSRWLockShared(&a->vidmm_lock);
     for (uint32_t i = 0u; i < SUNXI_VIDMM_TABLE_CAP; ++i) {
         const SUNXI_VIDMM_BO_ENTRY *slot = &a->vidmm_table[(idx + i) & mask];
@@ -1107,23 +1102,36 @@ static int VidMmLookup(SUNXI_WDDM_ADAPTER *a, uint32_t boHandle, SUNXI_VIDMM_BO_
 
 static int VidMmRemove(SUNXI_WDDM_ADAPTER *a, uint32_t boHandle, SUNXI_VIDMM_BO_ENTRY *out)
 {
-    if (!a || !a->vidmm_ready || !a->vidmm_table || !boHandle || boHandle == SUNXI_VIDMM_TOMBSTONE) return 0;
+    if (!a || !a->vidmm_ready || !a->vidmm_table || !boHandle) return 0;
     const uint32_t mask = SUNXI_VIDMM_TABLE_CAP - 1u;
-    uint32_t idx = (boHandle * 2654435761u) & mask;
+    uint32_t hole = VidMmHome(boHandle), i;
     AcquireSRWLockExclusive(&a->vidmm_lock);
-    for (uint32_t i = 0u; i < SUNXI_VIDMM_TABLE_CAP; ++i) {
-        SUNXI_VIDMM_BO_ENTRY *slot = &a->vidmm_table[(idx + i) & mask];
-        if (slot->bo_handle == 0u) break;
-        if (slot->bo_handle == boHandle) {
-            if (out) *out = *slot;
-            memset(slot, 0, sizeof(*slot));
-            slot->bo_handle = SUNXI_VIDMM_TOMBSTONE;
-            ReleaseSRWLockExclusive(&a->vidmm_lock);
-            return 1;
+    for (i = 0u; i < SUNXI_VIDMM_TABLE_CAP; ++i, hole = (hole + 1u) & mask) {
+        if (a->vidmm_table[hole].bo_handle == 0u || a->vidmm_table[hole].bo_handle == boHandle) break;
+    }
+    if (i == SUNXI_VIDMM_TABLE_CAP || a->vidmm_table[hole].bo_handle == 0u) {
+        ReleaseSRWLockExclusive(&a->vidmm_lock);
+        return 0;
+    }
+    if (out) *out = a->vidmm_table[hole];
+    /*
+     * Later entries of the same run move into the hole, so that a search still
+     * may stop at the first empty place. An entry can move when its home is not
+     * between the hole (excluded) and its place.
+     */
+    uint32_t next = hole;
+    for (i = 1u; i < SUNXI_VIDMM_TABLE_CAP; ++i) {
+        next = (next + 1u) & mask;
+        const SUNXI_VIDMM_BO_ENTRY *e = &a->vidmm_table[next];
+        if (e->bo_handle == 0u) break;
+        if (((next - VidMmHome(e->bo_handle)) & mask) >= ((next - hole) & mask)) {
+            a->vidmm_table[hole] = *e;
+            hole = next;
         }
     }
+    memset(&a->vidmm_table[hole], 0, sizeof(a->vidmm_table[hole]));
     ReleaseSRWLockExclusive(&a->vidmm_lock);
-    return 0;
+    return 1;
 }
 
 static int VidMmTryBoCreate(

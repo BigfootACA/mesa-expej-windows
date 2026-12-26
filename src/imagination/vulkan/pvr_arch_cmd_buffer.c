@@ -6345,6 +6345,53 @@ static bool pvr_ubo_preload_addr(const struct pvr_descriptor_state *desc_state,
    return true;
 }
 
+/* Memory with one block for every shader instance the GPU can run at a time,
+ * for spilled registers and shader scratch. The shader picks its block by the
+ * instance number, so all draws or dispatches of one stage in a command buffer
+ * can use the same memory. A new one is made only for a larger block size; the
+ * old one stays in the command buffer's list for the work recorded with it.
+ */
+static VkResult pvr_cmd_get_instance_mem(struct pvr_cmd_buffer *cmd_buffer,
+                                         struct pvr_instance_mem *mem,
+                                         uint32_t block_size,
+                                         pvr_dev_addr_t *info_addr_out)
+{
+   if (mem->block_size < block_size) {
+      const struct pvr_device_info *dev_info =
+         &cmd_buffer->device->pdevice->dev_info;
+      struct pvr_suballoc_bo *mem_bo;
+      struct pvr_suballoc_bo *info_bo;
+      VkResult result;
+
+      result = pvr_arch_cmd_buffer_upload_general(
+         cmd_buffer,
+         NULL,
+         (size_t)block_size * rogue_get_total_instance_count(dev_info),
+         &mem_bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const uint32_t info[3] = {
+         [0] = mem_bo->dev_addr.addr & 0xffffffff,
+         [1] = mem_bo->dev_addr.addr >> 32,
+         [2] = block_size,
+      };
+
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                  info,
+                                                  sizeof(info),
+                                                  &info_bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      mem->block_size = block_size;
+      mem->info_addr = info_bo->dev_addr;
+   }
+
+   *info_addr_out = mem->info_addr;
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -6782,78 +6829,41 @@ static VkResult pvr_setup_descriptor_mappings(
          }
 
          case PVR_BUFFER_TYPE_SPILL_INFO: {
-            unsigned spill_block_size =
-               data->common.spilled_temps * sizeof(uint32_t);
-            spill_block_size = spill_block_size ? spill_block_size
-                                                : sizeof(uint32_t);
+            /* The compiler reserves the info even for shaders that do not
+             * spill.
+             */
+            const uint32_t block_size =
+               MAX2(data->common.spilled_temps, 1U) * sizeof(uint32_t);
+            pvr_dev_addr_t info_addr;
 
-            size_t total_spill_mem_size =
-               spill_block_size * rogue_get_total_instance_count(
-                                     &cmd_buffer->device->pdevice->dev_info);
-            struct pvr_suballoc_bo *spill_buffer_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        NULL,
-                                                        total_spill_mem_size,
-                                                        &spill_buffer_bo);
-
-            if (result != VK_SUCCESS)
-               return result;
-
-            uint32_t spill_info[3] = {
-               [0] = spill_buffer_bo->dev_addr.addr & 0xffffffff,
-               [1] = spill_buffer_bo->dev_addr.addr >> 32,
-               [2] = spill_block_size,
-            };
-
-            struct pvr_suballoc_bo *spill_info_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        spill_info,
-                                                        sizeof(spill_info),
-                                                        &spill_info_bo);
-
+            result = pvr_cmd_get_instance_mem(cmd_buffer,
+                                              &cmd_buffer->state.spill_mem[stage],
+                                              block_size,
+                                              &info_addr);
             if (result != VK_SUCCESS)
                return result;
 
             PVR_WRITE(qword_buffer,
-                      spill_info_bo->dev_addr.addr,
+                      info_addr.addr,
                       special_buff_entry->const_offset,
                       pds_info->data_size_in_dwords);
             break;
          }
 
          case PVR_BUFFER_TYPE_SCRATCH_INFO: {
+            pvr_dev_addr_t info_addr;
+
             assert(data->common.scratch);
-            unsigned scratch_block_size = data->common.scratch;
-
-            size_t total_scratch_mem_size =
-               scratch_block_size * rogue_get_total_instance_count(
-                                       &cmd_buffer->device->pdevice->dev_info);
-            struct pvr_suballoc_bo *scratch_buffer_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        NULL,
-                                                        total_scratch_mem_size,
-                                                        &scratch_buffer_bo);
-
-            if (result != VK_SUCCESS)
-               return result;
-
-            uint32_t scratch_info[3] = {
-               [0] = scratch_buffer_bo->dev_addr.addr & 0xffffffff,
-               [1] = scratch_buffer_bo->dev_addr.addr >> 32,
-               [2] = scratch_block_size,
-            };
-
-            struct pvr_suballoc_bo *scratch_info_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        scratch_info,
-                                                        sizeof(scratch_info),
-                                                        &scratch_info_bo);
-
+            result =
+               pvr_cmd_get_instance_mem(cmd_buffer,
+                                        &cmd_buffer->state.scratch_mem[stage],
+                                        data->common.scratch,
+                                        &info_addr);
             if (result != VK_SUCCESS)
                return result;
 
             PVR_WRITE(qword_buffer,
-                      scratch_info_bo->dev_addr.addr,
+                      info_addr.addr,
                       special_buff_entry->const_offset,
                       pds_info->data_size_in_dwords);
             break;

@@ -503,6 +503,12 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_query_pool *pool;
 };
 
+/* Per-instance shader memory shared by the draws of a command buffer. */
+struct pvr_instance_mem {
+   uint32_t block_size; /* Bytes for each instance; 0 = not allocated. */
+   pvr_dev_addr_t info_addr; /* Address low, address high, block size. */
+};
+
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
@@ -534,6 +540,9 @@ struct pvr_cmd_buffer_state {
    struct pvr_descriptor_state compute_desc_state;
 
    struct pvr_push_constants push_consts[PVR_STAGE_ALLOCATION_COUNT];
+
+   struct pvr_instance_mem spill_mem[PVR_STAGE_ALLOCATION_COUNT];
+   struct pvr_instance_mem scratch_mem[PVR_STAGE_ALLOCATION_COUNT];
 
    VkFormat depth_format;
 
